@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "87692319da82fee8b84d6cb3a5fdf1da",
+    "identityHash": "b4f2a5d7f692dc66457cbb8b8f79ee80",
     "entities": [
       {
         "tableName": "runtime_command",
@@ -280,7 +280,7 @@
       },
       {
         "tableName": "download_commit",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`itemID` TEXT NOT NULL, `externalAllocationKey` TEXT NOT NULL, `sinkType` TEXT NOT NULL, `targetDescriptor` TEXT NOT NULL, `stagingUriOrPath` TEXT, `finalUri` TEXT, `commitPhase` TEXT NOT NULL, `verifiedSize` INTEGER, `verifiedHash` TEXT, PRIMARY KEY(`itemID`), FOREIGN KEY(`itemID`) REFERENCES `download_item`(`itemID`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`itemID` TEXT NOT NULL, `externalAllocationKey` TEXT NOT NULL, `sinkType` TEXT NOT NULL, `targetDescriptor` TEXT NOT NULL, `stagingUriOrPath` TEXT, `finalUri` TEXT, `commitPhase` TEXT NOT NULL, `phaseVersion` INTEGER NOT NULL, `verifiedSize` INTEGER, `verifiedHash` TEXT, PRIMARY KEY(`itemID`), FOREIGN KEY(`itemID`) REFERENCES `download_item`(`itemID`) ON UPDATE NO ACTION ON DELETE CASCADE )",
         "fields": [
           {
             "fieldPath": "itemID",
@@ -322,6 +322,12 @@
             "fieldPath": "commitPhase",
             "columnName": "commitPhase",
             "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "phaseVersion",
+            "columnName": "phaseVersion",
+            "affinity": "INTEGER",
             "notNull": true
           },
           {
@@ -417,7 +423,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '87692319da82fee8b84d6cb3a5fdf1da')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b4f2a5d7f692dc66457cbb8b8f79ee80')"
     ]
   }
 }

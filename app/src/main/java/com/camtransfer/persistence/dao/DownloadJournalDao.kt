@@ -2,9 +2,12 @@ package com.camtransfer.persistence.dao
 
 import androidx.room.Dao
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.camtransfer.persistence.entity.DownloadBatchEntity
+import com.camtransfer.persistence.entity.DownloadCommitEntity
 import com.camtransfer.persistence.entity.DownloadItemEntity
+import com.camtransfer.persistence.entity.DownloadedMediaEntity
 
 @Dao
 interface DownloadJournalDao {
@@ -30,6 +33,9 @@ interface DownloadJournalDao {
     @Query("SELECT * FROM download_item WHERE itemID = :itemID LIMIT 1")
     suspend fun findItem(itemID: String): DownloadItemEntity?
 
+    @Query("SELECT * FROM download_item WHERE batchID = :batchID ORDER BY ordinal ASC")
+    suspend fun findItems(batchID: String): List<DownloadItemEntity>
+
     @Query(
         """
         UPDATE download_item
@@ -47,4 +53,50 @@ interface DownloadJournalDao {
         bytesTransferred: Long,
         updatedAtEpochMillis: Long,
     ): Int
+
+    @Insert
+    suspend fun insertCommit(commit: DownloadCommitEntity)
+
+    @Query("SELECT * FROM download_commit WHERE itemID = :itemID LIMIT 1")
+    suspend fun findCommit(itemID: String): DownloadCommitEntity?
+
+    @Query(
+        """
+        UPDATE download_commit
+        SET commitPhase = :newPhase,
+            phaseVersion = phaseVersion + 1,
+            stagingUriOrPath = :stagingUriOrPath,
+            finalUri = :finalUri,
+            verifiedSize = :verifiedSize,
+            verifiedHash = :verifiedHash
+        WHERE itemID = :itemID AND phaseVersion = :expectedPhaseVersion
+        """,
+    )
+    suspend fun compareAndSetCommitPhase(
+        itemID: String,
+        expectedPhaseVersion: Long,
+        newPhase: String,
+        stagingUriOrPath: String?,
+        finalUri: String?,
+        verifiedSize: Long?,
+        verifiedHash: String?,
+    ): Int
+
+    @Query("DELETE FROM download_batch WHERE batchID = :batchID AND state IN (:states)")
+    suspend fun deleteBatchInStates(batchID: String, states: List<String>): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDownloadedMedia(media: DownloadedMediaEntity)
+
+    @Query(
+        """
+        SELECT * FROM downloaded_media
+        WHERE cameraID = :cameraID AND mediaKey = :mediaKey
+        LIMIT 1
+        """,
+    )
+    suspend fun findDownloadedMedia(
+        cameraID: String,
+        mediaKey: String,
+    ): DownloadedMediaEntity?
 }

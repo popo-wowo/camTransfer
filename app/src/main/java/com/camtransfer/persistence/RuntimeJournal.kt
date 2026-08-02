@@ -65,6 +65,36 @@ data class DownloadItemJournalRecord(
     val updatedAtEpochMillis: Long,
 )
 
+enum class DownloadCommitJournalPhase {
+    INTENT_PERSISTED,
+    SINK_ALLOCATED,
+    BYTES_COMPLETE,
+    COMMIT_STARTED,
+    PROVIDER_COMMITTED,
+    COMPLETED,
+}
+
+data class DownloadCommitJournalRecord(
+    val itemID: UUID,
+    val externalAllocationKey: String,
+    val sinkType: String,
+    val targetDescriptor: String,
+    val stagingUriOrPath: String?,
+    val finalUri: String?,
+    val phase: DownloadCommitJournalPhase,
+    val phaseVersion: Long,
+    val verifiedSize: Long?,
+    val verifiedHash: String?,
+)
+
+data class DownloadedMediaJournalRecord(
+    val cameraID: String,
+    val mediaKey: String,
+    val uri: String,
+    val downloadedAtEpochMillis: Long,
+    val eligibleForCrossSessionHistory: Boolean,
+)
+
 interface RuntimeJournal {
     suspend fun acceptCommand(
         envelope: CameraRuntimeCommandEnvelope,
@@ -92,5 +122,30 @@ interface RuntimeJournal {
 
     suspend fun downloadItem(itemID: UUID): DownloadItemJournalRecord?
 
+    suspend fun downloadItems(batchID: UUID): List<DownloadItemJournalRecord>
+
+    suspend fun persistDownloadCommit(commit: DownloadCommitJournalRecord)
+
+    suspend fun compareAndSetDownloadCommitPhase(
+        itemID: UUID,
+        expectedPhaseVersion: Long,
+        newPhase: DownloadCommitJournalPhase,
+        stagingUriOrPath: String?,
+        finalUri: String?,
+        verifiedSize: Long?,
+        verifiedHash: String?,
+    ): Boolean
+
+    suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord?
+
     suspend fun findRecoverableBatch(): DownloadBatchJournalRecord?
+
+    suspend fun discardRecoverableBatch(batchID: UUID): Boolean
+
+    suspend fun recordDownloadedMedia(media: DownloadedMediaJournalRecord)
+
+    suspend fun downloadedMedia(
+        cameraID: String,
+        mediaKey: String,
+    ): DownloadedMediaJournalRecord?
 }

@@ -2,7 +2,9 @@ package com.camtransfer.persistence
 
 import androidx.room.withTransaction
 import com.camtransfer.persistence.entity.DownloadBatchEntity
+import com.camtransfer.persistence.entity.DownloadCommitEntity
 import com.camtransfer.persistence.entity.DownloadItemEntity
+import com.camtransfer.persistence.entity.DownloadedMediaEntity
 import com.camtransfer.persistence.entity.RuntimeCommandEntity
 import com.camtransfer.runtime.AcceptedCameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
@@ -132,8 +134,63 @@ class RoomRuntimeJournal(
     override suspend fun downloadItem(itemID: UUID): DownloadItemJournalRecord? =
         downloadDao.findItem(itemID.toString())?.toRecord()
 
+    override suspend fun downloadItems(batchID: UUID): List<DownloadItemJournalRecord> =
+        downloadDao.findItems(batchID.toString()).map { it.toRecord() }
+
+    override suspend fun persistDownloadCommit(commit: DownloadCommitJournalRecord) {
+        require(commit.phase == DownloadCommitJournalPhase.INTENT_PERSISTED) {
+            "new download commit must start at intentPersisted"
+        }
+        require(commit.phaseVersion == 0L) { "new download commit phaseVersion must be zero" }
+        downloadDao.insertCommit(commit.toEntity())
+    }
+
+    override suspend fun compareAndSetDownloadCommitPhase(
+        itemID: UUID,
+        expectedPhaseVersion: Long,
+        newPhase: DownloadCommitJournalPhase,
+        stagingUriOrPath: String?,
+        finalUri: String?,
+        verifiedSize: Long?,
+        verifiedHash: String?,
+    ): Boolean = database.withTransaction {
+        val current = downloadDao.findCommit(itemID.toString()) ?: return@withTransaction false
+        if (current.phaseVersion != expectedPhaseVersion) return@withTransaction false
+        val currentPhase = DownloadCommitJournalPhase.valueOf(current.commitPhase)
+        require(newPhase.ordinal == currentPhase.ordinal + 1) {
+            "download commit phase must advance exactly one boundary"
+        }
+        downloadDao.compareAndSetCommitPhase(
+            itemID = itemID.toString(),
+            expectedPhaseVersion = expectedPhaseVersion,
+            newPhase = newPhase.name,
+            stagingUriOrPath = stagingUriOrPath,
+            finalUri = finalUri,
+            verifiedSize = verifiedSize,
+            verifiedHash = verifiedHash,
+        ) == 1
+    }
+
+    override suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord? =
+        downloadDao.findCommit(itemID.toString())?.toRecord()
+
     override suspend fun findRecoverableBatch(): DownloadBatchJournalRecord? =
         downloadDao.findFirstBatchInStates(RECOVERABLE_BATCH_STATES)?.toRecord()
+
+    override suspend fun discardRecoverableBatch(batchID: UUID): Boolean =
+        downloadDao.deleteBatchInStates(batchID.toString(), RECOVERABLE_BATCH_STATES) == 1
+
+    override suspend fun recordDownloadedMedia(media: DownloadedMediaJournalRecord) {
+        require(media.cameraID.isNotBlank()) { "cameraID must not be blank" }
+        require(media.mediaKey.isNotBlank()) { "mediaKey must not be blank" }
+        downloadDao.upsertDownloadedMedia(media.toEntity())
+    }
+
+    override suspend fun downloadedMedia(
+        cameraID: String,
+        mediaKey: String,
+    ): DownloadedMediaJournalRecord? =
+        downloadDao.findDownloadedMedia(cameraID, mediaKey)?.toRecord()
 
     private fun DownloadBatchJournalRecord.toEntity(): DownloadBatchEntity = DownloadBatchEntity(
         batchID = batchID.toString(),
@@ -187,6 +244,52 @@ class RoomRuntimeJournal(
             bytesTransferred = bytesTransferred,
             expectedBytes = expectedBytes,
             updatedAtEpochMillis = updatedAtEpochMillis,
+        )
+
+    private fun DownloadCommitJournalRecord.toEntity(): DownloadCommitEntity =
+        DownloadCommitEntity(
+            itemID = itemID.toString(),
+            externalAllocationKey = externalAllocationKey,
+            sinkType = sinkType,
+            targetDescriptor = targetDescriptor,
+            stagingUriOrPath = stagingUriOrPath,
+            finalUri = finalUri,
+            commitPhase = phase.name,
+            phaseVersion = phaseVersion,
+            verifiedSize = verifiedSize,
+            verifiedHash = verifiedHash,
+        )
+
+    private fun DownloadCommitEntity.toRecord(): DownloadCommitJournalRecord =
+        DownloadCommitJournalRecord(
+            itemID = UUID.fromString(itemID),
+            externalAllocationKey = externalAllocationKey,
+            sinkType = sinkType,
+            targetDescriptor = targetDescriptor,
+            stagingUriOrPath = stagingUriOrPath,
+            finalUri = finalUri,
+            phase = DownloadCommitJournalPhase.valueOf(commitPhase),
+            phaseVersion = phaseVersion,
+            verifiedSize = verifiedSize,
+            verifiedHash = verifiedHash,
+        )
+
+    private fun DownloadedMediaJournalRecord.toEntity(): DownloadedMediaEntity =
+        DownloadedMediaEntity(
+            cameraID = cameraID,
+            mediaKey = mediaKey,
+            uri = uri,
+            downloadedAtEpochMillis = downloadedAtEpochMillis,
+            eligibleForCrossSessionHistory = eligibleForCrossSessionHistory,
+        )
+
+    private fun DownloadedMediaEntity.toRecord(): DownloadedMediaJournalRecord =
+        DownloadedMediaJournalRecord(
+            cameraID = cameraID,
+            mediaKey = mediaKey,
+            uri = uri,
+            downloadedAtEpochMillis = downloadedAtEpochMillis,
+            eligibleForCrossSessionHistory = eligibleForCrossSessionHistory,
         )
 
     private companion object {

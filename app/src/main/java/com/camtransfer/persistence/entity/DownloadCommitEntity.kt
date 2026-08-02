@@ -25,6 +25,7 @@ data class DownloadCommitEntity(
     val stagingUriOrPath: String?,
     val finalUri: String?,
     val commitPhase: String,
+    val phaseVersion: Long,
     val verifiedSize: Long?,
     val verifiedHash: String?,
 )

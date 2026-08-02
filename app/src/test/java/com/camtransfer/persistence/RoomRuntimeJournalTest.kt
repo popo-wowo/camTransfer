@@ -195,6 +195,86 @@ class RoomRuntimeJournalTest {
         assertEquals(fixture.batch, reconstructed.findRecoverableBatch())
     }
 
+    @Test
+    fun staleCommitPhaseCannotOverwriteNewerExternalSideEffect() = runBlocking {
+        val fixture = createBatchFixture()
+        val itemID = fixture.items.single().itemID
+        journal.createDownloadBatch(fixture.batch, fixture.items)
+        journal.persistDownloadCommit(
+            DownloadCommitJournalRecord(
+                itemID = itemID,
+                externalAllocationKey = "allocation-$itemID",
+                sinkType = "MEDIA_STORE",
+                targetDescriptor = "Pictures/CamTransfer/DSCF0001.JPG",
+                stagingUriOrPath = null,
+                finalUri = null,
+                phase = DownloadCommitJournalPhase.INTENT_PERSISTED,
+                phaseVersion = 0,
+                verifiedSize = null,
+                verifiedHash = null,
+            ),
+        )
+
+        assertTrue(
+            journal.compareAndSetDownloadCommitPhase(
+                itemID = itemID,
+                expectedPhaseVersion = 0,
+                newPhase = DownloadCommitJournalPhase.SINK_ALLOCATED,
+                stagingUriOrPath = "content://pending/1",
+                finalUri = null,
+                verifiedSize = null,
+                verifiedHash = null,
+            ),
+        )
+        assertFalse(
+            journal.compareAndSetDownloadCommitPhase(
+                itemID = itemID,
+                expectedPhaseVersion = 0,
+                newPhase = DownloadCommitJournalPhase.COMPLETED,
+                stagingUriOrPath = null,
+                finalUri = "content://final/stale",
+                verifiedSize = 1024,
+                verifiedHash = "stale",
+            ),
+        )
+
+        assertEquals(
+            DownloadCommitJournalPhase.SINK_ALLOCATED,
+            journal.downloadCommit(itemID)?.phase,
+        )
+        assertEquals(1L, journal.downloadCommit(itemID)?.phaseVersion)
+    }
+
+    @Test
+    fun discardingRecoveryDeletesPendingBatchButPreservesCompletedHistory() = runBlocking {
+        val fixture = createBatchFixture()
+        journal.createDownloadBatch(fixture.batch, fixture.items)
+        journal.recordDownloadedMedia(
+            DownloadedMediaJournalRecord(
+                cameraID = "camera-a",
+                mediaKey = "stable-completed",
+                uri = "content://completed/1",
+                downloadedAtEpochMillis = 50,
+                eligibleForCrossSessionHistory = true,
+            ),
+        )
+
+        assertTrue(journal.discardRecoverableBatch(fixture.batch.batchID))
+
+        assertEquals(null, journal.findRecoverableBatch())
+        assertEquals(emptyList<DownloadItemJournalRecord>(), journal.downloadItems(fixture.batch.batchID))
+        assertEquals(
+            DownloadedMediaJournalRecord(
+                cameraID = "camera-a",
+                mediaKey = "stable-completed",
+                uri = "content://completed/1",
+                downloadedAtEpochMillis = 50,
+                eligibleForCrossSessionHistory = true,
+            ),
+            journal.downloadedMedia("camera-a", "stable-completed"),
+        )
+    }
+
     private fun commandEnvelope(
         key: String,
         fingerprint: String,
