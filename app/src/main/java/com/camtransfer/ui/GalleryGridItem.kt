@@ -58,11 +58,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -126,21 +126,18 @@ internal fun GalleryGridItem(
                 thumbnailSize = thumb.size,
                 maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
             )
-            val bitmap by produceState<Bitmap?>(
-                initialValue = decodedThumbnailCache.get(cacheKey),
-                cacheKey,
-                thumb,
-                decodedThumbnailCache,
-            ) {
-                if (value == null) {
-                    value = withContext(Dispatchers.Default) {
+            var bitmap by remember(cacheKey, decodedThumbnailCache) {
+                mutableStateOf(decodedThumbnailCache.get(cacheKey))
+            }
+            LaunchedEffect(cacheKey, thumb, decodedThumbnailCache) {
+                bitmap = decodedThumbnailCache.get(cacheKey)
+                if (bitmap == null) {
+                    bitmap = withContext(Dispatchers.Default) {
                         decodeThumbnailBitmapForDisplay(
                             file = file,
                             data = thumb,
                             maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-                        )?.also { decoded ->
-                            decodedThumbnailCache.put(cacheKey, decoded)
-                        }
+                        )?.also { decoded -> decodedThumbnailCache.put(cacheKey, decoded) }
                     }
                 }
             }

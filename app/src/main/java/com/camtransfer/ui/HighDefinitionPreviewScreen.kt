@@ -32,7 +32,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -471,12 +470,9 @@ private fun HighDefinitionPreviewImage(
     file: CameraFile,
     previewImage: ByteArray,
 ) {
-    val displayBitmap by produceState<Bitmap?>(
-        initialValue = null,
-        file.info,
-        previewImage,
-    ) {
-        value = withContext(Dispatchers.Default) {
+    var displayBitmap by remember(file.info, previewImage) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(file.info, previewImage) {
+        displayBitmap = withContext(Dispatchers.Default) {
             val decoded = decodeThumbnailBitmap(
                 data = previewImage,
                 maxDecodedSide = GalleryPreviewImagePolicy.FULL_IMAGE_MAX_DECODED_SIDE,
