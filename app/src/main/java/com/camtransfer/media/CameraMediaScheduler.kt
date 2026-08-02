@@ -35,7 +35,9 @@ internal class CameraMediaScheduler(
     private val admissionMutex = Mutex()
     private val downloadLeaseMutex = Mutex()
     private val galleryJobs = mutableSetOf<Job>()
+    private val activeJobs = mutableSetOf<Job>()
     private var exclusiveRelease: CompletableDeferred<Unit>? = null
+    private var closed = false
 
     val catalogGateway: CatalogMediaGateway = object : CatalogMediaGateway {
         override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
@@ -119,9 +121,10 @@ internal class CameraMediaScheduler(
 
     suspend fun close(reason: String): PhysicalCleanupOutcome {
         val jobs = admissionMutex.withLock {
+            closed = true
             exclusiveRelease?.complete(Unit)
             exclusiveRelease = null
-            galleryJobs.toList()
+            activeJobs.toList()
         }
         jobs.forEach(Job::cancel)
         withContext(NonCancellable) { jobs.joinAll() }
@@ -138,8 +141,10 @@ internal class CameraMediaScheduler(
         }
         while (true) {
             val gate = admissionMutex.withLock {
+                check(!closed) { "camera media session is closed" }
                 exclusiveRelease?.also { return@withLock it } ?: run {
                     galleryJobs += job
+                    activeJobs += job
                     null
                 }
             }
@@ -149,7 +154,10 @@ internal class CameraMediaScheduler(
         try {
             return runPhysicalCommand(operation, priority, block)
         } finally {
-            admissionMutex.withLock { galleryJobs -= job }
+            admissionMutex.withLock {
+                galleryJobs -= job
+                activeJobs -= job
+            }
         }
     }
 
@@ -160,11 +168,13 @@ internal class CameraMediaScheduler(
         val currentJob = checkNotNull(currentCoroutineContext()[Job])
         val release = CompletableDeferred<Unit>()
         val jobsToStop = admissionMutex.withLock {
+            check(!closed) { "camera media session is closed" }
             check(exclusiveRelease == null) { "download exclusive lease already active" }
             check(currentJob !in galleryJobs) {
                 "download exclusive lease cannot be requested reentrantly from gallery work"
             }
             exclusiveRelease = release
+            activeJobs += currentJob
             galleryJobs.toList()
         }
         try {
@@ -179,6 +189,7 @@ internal class CameraMediaScheduler(
         } finally {
             admissionMutex.withLock {
                 if (exclusiveRelease === release) exclusiveRelease = null
+                activeJobs -= currentJob
             }
             release.complete(Unit)
         }

@@ -9,7 +9,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -127,6 +129,57 @@ class CameraMediaSchedulerTest {
         assertEquals(emptyList<String>(), script.calls)
     }
 
+    @Test
+    fun closeCancelsAndJoinsActiveDownloadBeforeClosingTransport() = runBlocking {
+        val script = FakeTransportScript()
+            .enqueueSuspending("download:7")
+            .enqueue("drain:WRITE_ORIGINAL", PhysicalCleanupOutcome.DRAINED)
+            .enqueue("close", PhysicalCleanupOutcome.CLOSED)
+        val identity = sessionIdentity()
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = ScriptedTransportOperations(script, identity),
+        )
+        val download = launch {
+            session.downloadGateway.writeOriginal(
+                mediaReference(7, identity.sessionID),
+                NoOpDownloadSink,
+            )
+        }
+        script.awaitCallStarted("download:7")
+
+        assertEquals(PhysicalCleanupOutcome.CLOSED, session.close("disconnect"))
+
+        download.join()
+        assertTrue(download.isCancelled)
+        assertEquals(
+            listOf("download:7", "drain:WRITE_ORIGINAL", "close"),
+            script.calls,
+        )
+    }
+
+    @Test
+    fun closedSessionRejectsNewGatewayAdmission() = runBlocking {
+        val script = FakeTransportScript()
+            .enqueue("close", PhysicalCleanupOutcome.CLOSED)
+        val identity = sessionIdentity()
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = ScriptedTransportOperations(script, identity),
+        )
+
+        session.close("disconnect")
+        val failure = runCatching {
+            session.galleryGateway.readThumbnail(mediaReference(1, identity.sessionID))
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertTrue(failure?.message.orEmpty().contains("closed"))
+        assertFalse(script.calls.contains("thumbnail:1"))
+    }
+
     private fun schedulerFixture(script: FakeTransportScript): SchedulerFixture {
         val identity = sessionIdentity()
         val operations = ScriptedTransportOperations(script, identity)
@@ -183,6 +236,9 @@ class CameraMediaSchedulerTest {
             context: CameraCommandContext,
             query: CameraCatalogQuery,
         ): CameraCatalogSnapshot = CameraCatalogSnapshot(query.identity, emptyList())
+
+        override suspend fun close(reason: String): PhysicalCleanupOutcome =
+            script.execute("close")
     }
 
     private open class StubTransportOperations : CameraTransportOperations {

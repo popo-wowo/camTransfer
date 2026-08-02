@@ -12,12 +12,14 @@ import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.ble.CameraVendorConnectedDeviceNameStore
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
+import com.camtransfer.media.wifi.VendorWifiCameraSessionFactory
 import com.camtransfer.protocol.CameraVendorPtpIdentityPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.service.connection.CameraGalleryConnectionCoordinator
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.service.pairing.CameraPairingService
+import com.camtransfer.runtime.CameraSessionFactory
 import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
 import com.camtransfer.wifi.WifiConnector
 import kotlinx.coroutines.delay
@@ -219,6 +221,15 @@ class CameraService(override val context: Context) : CameraFileSource {
             CameraSessionKeepAlive.stop(context)
         }.getOrThrow()
     }
+
+    internal fun runtimeSessionFactory(): CameraSessionFactory =
+        VendorWifiCameraSessionFactory.production(
+            coordinator = galleryConnectionCoordinator,
+            connection = connection,
+            gallerySource = gallerySource,
+            currentCameraID = { rememberedPairing()?.cameraId },
+            closeTransport = { disconnect() },
+        )
 
     suspend fun resetGalleryConnectionBeforeRetry() {
         DiagnosticLog.append(context, TAG, "Reset gallery connection before retry")
