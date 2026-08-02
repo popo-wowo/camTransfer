@@ -1,0 +1,66 @@
+package com.camtransfer.runtime
+
+import java.util.UUID
+
+enum class CameraRuntimeCommandType {
+    CONNECT,
+    DISCONNECT,
+    LOAD_GALLERY,
+    START_MANUAL_DOWNLOAD,
+    PAUSE_DOWNLOAD,
+    CANCEL_DOWNLOAD,
+    CONFIRM_RECOVERY,
+    DISCARD_RECOVERY,
+}
+
+sealed interface CameraRuntimeCommand {
+    val type: CameraRuntimeCommandType
+
+    data class Connect(val cameraID: String) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.CONNECT
+    }
+
+    data class Disconnect(val reason: String) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.DISCONNECT
+    }
+
+    data class LoadGallery(val queryFingerprint: String) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.LOAD_GALLERY
+    }
+
+    data class StartManualDownload(
+        val batchID: UUID,
+        val mediaKeys: List<String>,
+    ) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType =
+            CameraRuntimeCommandType.START_MANUAL_DOWNLOAD
+    }
+
+    data class PauseDownload(val batchID: UUID) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.PAUSE_DOWNLOAD
+    }
+
+    data class CancelDownload(val batchID: UUID) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.CANCEL_DOWNLOAD
+    }
+
+    data class ConfirmRecovery(val batchID: UUID) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.CONFIRM_RECOVERY
+    }
+
+    data class DiscardRecovery(val batchID: UUID) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.DISCARD_RECOVERY
+    }
+}
+
+data class CameraRuntimeCommandEnvelope(
+    val commandID: UUID,
+    val idempotencyKey: String,
+    val payloadFingerprint: String,
+    val command: CameraRuntimeCommand,
+) {
+    init {
+        require(idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
+        require(payloadFingerprint.isNotBlank()) { "payloadFingerprint must not be blank" }
+    }
+}
