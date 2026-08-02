@@ -34,7 +34,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
         <service
-            android:name=".service.CameraSessionKeepAliveService"
+            android:name=".runtime.service.CameraRuntimeService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <activity
