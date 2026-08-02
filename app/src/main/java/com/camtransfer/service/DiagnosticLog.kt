@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import com.camtransfer.BuildConfig
 import com.camtransfer.model.CameraFile
 import com.camtransfer.protocol.PtpObjectFormat
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -47,6 +48,14 @@ object DiagnosticLog {
             tag = "Crash",
             message = DiagnosticCrashLogPolicy.entry(thread.name, throwable),
         )
+    }
+
+    fun appendRuntime(
+        context: Context,
+        event: CameraRuntimeLogEvent,
+        throwable: Throwable? = null,
+    ) {
+        append(context, "CameraRuntime", event.render(), throwable)
     }
 
     fun appendFileSummary(context: Context, files: List<CameraFile>) {
