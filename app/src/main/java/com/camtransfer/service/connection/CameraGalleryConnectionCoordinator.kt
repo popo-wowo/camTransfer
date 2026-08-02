@@ -412,9 +412,10 @@ class CameraGalleryConnectionCoordinator(
         result: ScanResult,
         remembered: CameraVendorPairedCameraRecord,
     ): Boolean {
-        val name = result.device.name ?: result.scanRecord?.deviceName ?: ""
-        val address = result.device.address
-        return address == remembered.bluetoothAddress ||
+        val identity = CameraBluetoothPermissionPolicy.readableIdentity(context, result.device)
+        val name = identity.name ?: result.scanRecord?.deviceName.orEmpty()
+        val address = identity.address
+        return address != null && address == remembered.bluetoothAddress ||
             name.isNotBlank() && name == remembered.deviceName
     }
 

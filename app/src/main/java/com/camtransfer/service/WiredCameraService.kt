@@ -11,7 +11,7 @@ import android.hardware.usb.UsbManager
 import android.mtp.MtpConstants
 import android.mtp.MtpDevice
 import android.mtp.MtpObjectInfo
-import android.os.Build
+import androidx.core.content.ContextCompat
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.TransferDownloadMode
@@ -121,12 +121,12 @@ class WiredCameraService(override val context: Context) : CameraFileSource {
                 }
             }
             val filter = IntentFilter(WIRED_USB_PERMISSION_ACTION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                context.registerReceiver(receiver, filter)
-            }
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
             continuation.invokeOnCancellation { runCatching { context.unregisterReceiver(receiver) } }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             val permissionIntent = PendingIntent.getBroadcast(

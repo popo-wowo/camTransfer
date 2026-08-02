@@ -39,7 +39,12 @@ class CameraPairingService(
         val scanResult = withTimeout(15_000) {
             scanner.scanAll().first()
         }
-        Log.d(TAG, "Found camera: ${scanResult.device.name ?: scanResult.device.address}")
+        val identity = CameraBluetoothPermissionPolicy.readableIdentity(context, scanResult.device)
+        val displayName = identity.name
+            ?: scanResult.scanRecord?.deviceName
+            ?: identity.address
+            ?: "unknown camera"
+        Log.d(TAG, "Found camera: $displayName")
         DiagnosticLog.append(context, TAG, "Found camera")
         ensureNoStaleSystemBondBeforeFreshPairing(scanResult.device)
 
