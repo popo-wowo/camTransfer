@@ -1,0 +1,150 @@
+package com.camtransfer.gallery
+
+import com.camtransfer.catalog.CameraGallerySnapshot
+import com.camtransfer.media.CameraMediaIdentity
+import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraMediaLocator
+import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraObjectDetails
+import com.camtransfer.media.GalleryMediaGateway
+import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraTransportKind
+import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CameraGallerySessionTest {
+
+    @Test
+    fun thumbnailAndHighDefinitionCachesAreIndependentAndModeGated() = runBlocking {
+        val fixture = fixture()
+
+        assertTrue(fixture.gallery.loadThumbnail(fixture.media))
+        assertFalse(fixture.gallery.loadHighDefinitionPreview(fixture.media))
+        fixture.gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
+        assertFalse(fixture.gallery.loadThumbnail(fixture.media))
+        assertTrue(fixture.gallery.loadHighDefinitionPreview(fixture.media))
+
+        assertArrayEquals(byteArrayOf(1), fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
+        assertArrayEquals(byteArrayOf(2), fixture.gallery.highDefinitionPreviews.value[fixture.media.locator.objectHandle])
+        assertEquals(listOf("thumbnail:1", "preview:1"), fixture.gateway.calls)
+    }
+
+    @Test
+    fun staleCatalogIdentityCannotPublishLateThumbnail() = runBlocking {
+        val fixture = fixture()
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fixture.gateway.thumbnailBlock = {
+            started.complete(Unit)
+            release.await()
+            byteArrayOf(9)
+        }
+        val load = async { fixture.gallery.loadThumbnail(fixture.media) }
+        started.await()
+        fixture.currentCatalog = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID())
+        release.complete(Unit)
+
+        assertFalse(load.await())
+        assertNull(fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
+    }
+
+    @Test
+    fun exitRequestsRuntimeDisconnectWithoutClosingGateway() = runBlocking {
+        val fixture = fixture()
+        var disconnectReason: String? = null
+        val gallery = CameraGallerySession(
+            snapshot = fixture.snapshot,
+            gateway = fixture.gateway,
+            isCurrentCatalog = { true },
+            requestDisconnect = { disconnectReason = it },
+        )
+
+        gallery.exit("gallery-exit")
+
+        assertEquals("gallery-exit", disconnectReason)
+        assertEquals(0, fixture.gateway.closeCalls)
+    }
+
+    private fun fixture(): Fixture {
+        val session = CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = CameraTransportKind.WIFI_PTP,
+            generation = 1,
+        )
+        val media = media(session)
+        val snapshot = CameraGallerySnapshot(
+            identity = CameraCatalogIdentity(
+                cameraID = session.cameraID,
+                sessionID = session.sessionID,
+                catalogGeneration = 1,
+                snapshotID = UUID.randomUUID(),
+                queryFingerprint = "all",
+            ),
+            media = listOf(media),
+        )
+        val gateway = FakeGalleryGateway(session)
+        lateinit var fixture: Fixture
+        val gallery = CameraGallerySession(
+            snapshot = snapshot,
+            gateway = gateway,
+            isCurrentCatalog = { it == fixture.currentCatalog },
+            requestDisconnect = {},
+        )
+        fixture = Fixture(snapshot, media, gateway, gallery, snapshot.identity)
+        return fixture
+    }
+
+    private data class Fixture(
+        val snapshot: CameraGallerySnapshot,
+        val media: CameraMediaReference,
+        val gateway: FakeGalleryGateway,
+        val gallery: CameraGallerySession,
+        var currentCatalog: CameraCatalogIdentity,
+    )
+
+    private class FakeGalleryGateway(
+        override val identity: CameraSessionIdentity,
+    ) : GalleryMediaGateway {
+        val calls = mutableListOf<String>()
+        var closeCalls = 0
+        var thumbnailBlock: suspend () -> ByteArray = { byteArrayOf(1) }
+
+        override suspend fun readObjectInfo(media: CameraMediaReference): CameraObjectDetails =
+            CameraObjectDetails(media.identity.filename, media.identity.size)
+
+        override suspend fun readThumbnail(media: CameraMediaReference): ByteArray {
+            calls += "thumbnail:${media.locator.objectHandle}"
+            return thumbnailBlock()
+        }
+
+        override suspend fun readPreview(media: CameraMediaReference): ByteArray {
+            calls += "preview:${media.locator.objectHandle}"
+            return byteArrayOf(2)
+        }
+    }
+
+    private fun media(session: CameraSessionIdentity) = CameraMediaReference(
+        identity = CameraMediaIdentity(
+            cameraID = session.cameraID,
+            storageIdentity = "1",
+            persistentObjectUID = null,
+            parentPathFingerprint = "dcim/100_fuji",
+            format = 0x3801,
+            size = 10,
+            captureDate = "20260802T100000",
+            filename = "DSCF0001.JPG",
+            strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
+        ),
+        locator = CameraMediaLocator(session.sessionID, 1, 1),
+    )
+}
