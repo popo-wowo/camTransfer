@@ -1,0 +1,423 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "87692319da82fee8b84d6cb3a5fdf1da",
+    "entities": [
+      {
+        "tableName": "runtime_command",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`commandID` TEXT NOT NULL, `commandType` TEXT NOT NULL, `idempotencyKey` TEXT NOT NULL, `payloadFingerprint` TEXT NOT NULL, `state` TEXT NOT NULL, `resultReference` TEXT, `acceptedAtEpochMillis` INTEGER NOT NULL, `completedAtEpochMillis` INTEGER, PRIMARY KEY(`commandID`))",
+        "fields": [
+          {
+            "fieldPath": "commandID",
+            "columnName": "commandID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "commandType",
+            "columnName": "commandType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "idempotencyKey",
+            "columnName": "idempotencyKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "payloadFingerprint",
+            "columnName": "payloadFingerprint",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "resultReference",
+            "columnName": "resultReference",
+            "affinity": "TEXT",
+            "notNull": false
+          },
+          {
+            "fieldPath": "acceptedAtEpochMillis",
+            "columnName": "acceptedAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedAtEpochMillis",
+            "columnName": "completedAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": false
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "commandID"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_runtime_command_commandType_idempotencyKey",
+            "unique": true,
+            "columnNames": [
+              "commandType",
+              "idempotencyKey"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_runtime_command_commandType_idempotencyKey` ON `${TABLE_NAME}` (`commandType`, `idempotencyKey`)"
+          }
+        ],
+        "foreignKeys": []
+      },
+      {
+        "tableName": "download_batch",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`batchID` TEXT NOT NULL, `cameraID` TEXT NOT NULL, `origin` TEXT NOT NULL, `completionPolicy` TEXT NOT NULL, `entitlementLeaseID` TEXT NOT NULL, `state` TEXT NOT NULL, `stateVersion` INTEGER NOT NULL, `createdAtEpochMillis` INTEGER NOT NULL, `updatedAtEpochMillis` INTEGER NOT NULL, PRIMARY KEY(`batchID`))",
+        "fields": [
+          {
+            "fieldPath": "batchID",
+            "columnName": "batchID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cameraID",
+            "columnName": "cameraID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "origin",
+            "columnName": "origin",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completionPolicy",
+            "columnName": "completionPolicy",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "entitlementLeaseID",
+            "columnName": "entitlementLeaseID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stateVersion",
+            "columnName": "stateVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMillis",
+            "columnName": "createdAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMillis",
+            "columnName": "updatedAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "batchID"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_download_batch_state_createdAtEpochMillis",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "createdAtEpochMillis"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_download_batch_state_createdAtEpochMillis` ON `${TABLE_NAME}` (`state`, `createdAtEpochMillis`)"
+          }
+        ],
+        "foreignKeys": []
+      },
+      {
+        "tableName": "download_item",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`itemID` TEXT NOT NULL, `batchID` TEXT NOT NULL, `ordinal` INTEGER NOT NULL, `batchMediaKey` TEXT NOT NULL, `stableMediaKey` TEXT, `identityStrength` TEXT NOT NULL, `state` TEXT NOT NULL, `stateVersion` INTEGER NOT NULL, `bytesTransferred` INTEGER NOT NULL, `expectedBytes` INTEGER NOT NULL, `updatedAtEpochMillis` INTEGER NOT NULL, PRIMARY KEY(`itemID`), FOREIGN KEY(`batchID`) REFERENCES `download_batch`(`batchID`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "itemID",
+            "columnName": "itemID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "batchID",
+            "columnName": "batchID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ordinal",
+            "columnName": "ordinal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "batchMediaKey",
+            "columnName": "batchMediaKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stableMediaKey",
+            "columnName": "stableMediaKey",
+            "affinity": "TEXT",
+            "notNull": false
+          },
+          {
+            "fieldPath": "identityStrength",
+            "columnName": "identityStrength",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stateVersion",
+            "columnName": "stateVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bytesTransferred",
+            "columnName": "bytesTransferred",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedBytes",
+            "columnName": "expectedBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMillis",
+            "columnName": "updatedAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "itemID"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_download_item_batchID",
+            "unique": false,
+            "columnNames": [
+              "batchID"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_download_item_batchID` ON `${TABLE_NAME}` (`batchID`)"
+          },
+          {
+            "name": "index_download_item_batchID_ordinal",
+            "unique": true,
+            "columnNames": [
+              "batchID",
+              "ordinal"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_download_item_batchID_ordinal` ON `${TABLE_NAME}` (`batchID`, `ordinal`)"
+          },
+          {
+            "name": "index_download_item_batchID_batchMediaKey",
+            "unique": true,
+            "columnNames": [
+              "batchID",
+              "batchMediaKey"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_download_item_batchID_batchMediaKey` ON `${TABLE_NAME}` (`batchID`, `batchMediaKey`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "download_batch",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "batchID"
+            ],
+            "referencedColumns": [
+              "batchID"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "download_commit",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`itemID` TEXT NOT NULL, `externalAllocationKey` TEXT NOT NULL, `sinkType` TEXT NOT NULL, `targetDescriptor` TEXT NOT NULL, `stagingUriOrPath` TEXT, `finalUri` TEXT, `commitPhase` TEXT NOT NULL, `verifiedSize` INTEGER, `verifiedHash` TEXT, PRIMARY KEY(`itemID`), FOREIGN KEY(`itemID`) REFERENCES `download_item`(`itemID`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "itemID",
+            "columnName": "itemID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "externalAllocationKey",
+            "columnName": "externalAllocationKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sinkType",
+            "columnName": "sinkType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetDescriptor",
+            "columnName": "targetDescriptor",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stagingUriOrPath",
+            "columnName": "stagingUriOrPath",
+            "affinity": "TEXT",
+            "notNull": false
+          },
+          {
+            "fieldPath": "finalUri",
+            "columnName": "finalUri",
+            "affinity": "TEXT",
+            "notNull": false
+          },
+          {
+            "fieldPath": "commitPhase",
+            "columnName": "commitPhase",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "verifiedSize",
+            "columnName": "verifiedSize",
+            "affinity": "INTEGER",
+            "notNull": false
+          },
+          {
+            "fieldPath": "verifiedHash",
+            "columnName": "verifiedHash",
+            "affinity": "TEXT",
+            "notNull": false
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "itemID"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_download_commit_externalAllocationKey",
+            "unique": true,
+            "columnNames": [
+              "externalAllocationKey"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_download_commit_externalAllocationKey` ON `${TABLE_NAME}` (`externalAllocationKey`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "download_item",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "itemID"
+            ],
+            "referencedColumns": [
+              "itemID"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "downloaded_media",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`cameraID` TEXT NOT NULL, `mediaKey` TEXT NOT NULL, `uri` TEXT NOT NULL, `downloadedAtEpochMillis` INTEGER NOT NULL, `eligibleForCrossSessionHistory` INTEGER NOT NULL, PRIMARY KEY(`cameraID`, `mediaKey`))",
+        "fields": [
+          {
+            "fieldPath": "cameraID",
+            "columnName": "cameraID",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaKey",
+            "columnName": "mediaKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "uri",
+            "columnName": "uri",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "downloadedAtEpochMillis",
+            "columnName": "downloadedAtEpochMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eligibleForCrossSessionHistory",
+            "columnName": "eligibleForCrossSessionHistory",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "cameraID",
+            "mediaKey"
+          ]
+        },
+        "indices": [],
+        "foreignKeys": []
+      }
+    ],
+    "views": [],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '87692319da82fee8b84d6cb3a5fdf1da')"
+    ]
+  }
+}
