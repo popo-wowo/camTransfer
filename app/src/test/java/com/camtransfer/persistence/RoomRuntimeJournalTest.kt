@@ -161,6 +161,30 @@ class RoomRuntimeJournalTest {
         )
     }
 
+    @Test
+    fun staleBatchStateVersionCannotOverwriteCompletedBatch() = runBlocking {
+        val fixture = createBatchFixture()
+        journal.createDownloadBatch(fixture.batch, fixture.items)
+
+        assertTrue(
+            journal.compareAndSetDownloadBatchState(
+                batchID = fixture.batch.batchID,
+                expectedStateVersion = 0,
+                newState = DownloadBatchJournalState.COMPLETED,
+                updatedAtEpochMillis = 200,
+            ),
+        )
+        assertFalse(
+            journal.compareAndSetDownloadBatchState(
+                batchID = fixture.batch.batchID,
+                expectedStateVersion = 0,
+                newState = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                updatedAtEpochMillis = 300,
+            ),
+        )
+        assertEquals(null, journal.findRecoverableBatch())
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun duplicateBatchOrdinalIsRejectedBeforeRoomWrite() = runBlocking {
         val fixture = createBatchFixture()

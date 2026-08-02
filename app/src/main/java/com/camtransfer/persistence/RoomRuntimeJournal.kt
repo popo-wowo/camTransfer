@@ -131,6 +131,18 @@ class RoomRuntimeJournal(
         ) == 1
     }
 
+    override suspend fun compareAndSetDownloadBatchState(
+        batchID: UUID,
+        expectedStateVersion: Long,
+        newState: DownloadBatchJournalState,
+        updatedAtEpochMillis: Long,
+    ): Boolean = downloadDao.compareAndSetBatchState(
+        batchID = batchID.toString(),
+        expectedStateVersion = expectedStateVersion,
+        newState = newState.name,
+        updatedAtEpochMillis = updatedAtEpochMillis,
+    ) == 1
+
     override suspend fun downloadItem(itemID: UUID): DownloadItemJournalRecord? =
         downloadDao.findItem(itemID.toString())?.toRecord()
 

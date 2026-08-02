@@ -112,6 +112,13 @@ interface RuntimeJournal {
         items: List<DownloadItemJournalRecord>,
     )
 
+    suspend fun compareAndSetDownloadBatchState(
+        batchID: UUID,
+        expectedStateVersion: Long,
+        newState: DownloadBatchJournalState,
+        updatedAtEpochMillis: Long,
+    ): Boolean
+
     suspend fun compareAndSetDownloadItemState(
         itemID: UUID,
         expectedStateVersion: Long,
