@@ -41,7 +41,7 @@ class CameraDownloadRuntime(
         }
 
         val now = clock()
-        val batchID = uuidFactory()
+        val batchID = request.batchID ?: uuidFactory()
         val itemRecords = request.items.mapIndexed { ordinal, item ->
             val stableKey = DownloadRecoveryPolicy.stableMediaKey(item.media.identity)
             DownloadItemJournalRecord(

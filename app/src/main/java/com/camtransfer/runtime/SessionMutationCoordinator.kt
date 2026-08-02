@@ -19,17 +19,24 @@ fun interface ActiveSessionChildren {
 
 class SessionMutationCoordinator(
     private val sessionFactory: CameraSessionFactory,
-    private val children: ActiveSessionChildren = ActiveSessionChildren.None,
+    children: ActiveSessionChildren = ActiveSessionChildren.None,
     private val sessionIDFactory: () -> UUID = UUID::randomUUID,
 ) {
     private val mutationMutex = Mutex()
     private val generation = AtomicLong(0)
+    @Volatile
+    private var children: ActiveSessionChildren = children
 
     @Volatile
     private var activeSession: ActiveCameraSession? = null
     private var lastTermination: PhysicalCleanupOutcome = PhysicalCleanupOutcome.CLOSED
 
     fun currentSession(): ActiveCameraSession? = activeSession
+
+    internal fun installChildrenOwner(owner: ActiveSessionChildren) {
+        check(activeSession == null) { "session children owner must be installed before connecting" }
+        children = owner
+    }
 
     fun isCurrent(identity: CameraSessionIdentity): Boolean =
         generation.get() == identity.generation && activeSession?.identity == identity

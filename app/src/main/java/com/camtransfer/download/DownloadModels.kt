@@ -25,6 +25,7 @@ data class DownloadItemRequest(
 )
 
 data class DownloadBatchRequest(
+    val batchID: UUID? = null,
     val origin: DownloadBatchOrigin,
     val completionPolicy: DownloadCompletionPolicy,
     val entitlementLeaseID: String,
