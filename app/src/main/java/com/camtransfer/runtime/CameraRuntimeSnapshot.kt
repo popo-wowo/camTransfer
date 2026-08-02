@@ -42,6 +42,7 @@ sealed interface CameraDownloadState {
     data class Paused(val batchID: UUID) : CameraDownloadState
     data class Recovering(val batchID: UUID) : CameraDownloadState
     data class Completed(val batchID: UUID) : CameraDownloadState
+    data class Cancelled(val batchID: UUID) : CameraDownloadState
     data class Failed(val batchID: UUID, val recoverable: Boolean) : CameraDownloadState
 
     val ownsExclusiveMediaLane: Boolean

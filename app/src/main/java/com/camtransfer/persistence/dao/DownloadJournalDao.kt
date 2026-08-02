@@ -30,6 +30,9 @@ interface DownloadJournalDao {
     )
     suspend fun findFirstBatchInStates(states: List<String>): DownloadBatchEntity?
 
+    @Query("SELECT * FROM download_batch WHERE batchID = :batchID LIMIT 1")
+    suspend fun findBatch(batchID: String): DownloadBatchEntity?
+
     @Query(
         """
         UPDATE download_batch
@@ -75,6 +78,9 @@ interface DownloadJournalDao {
 
     @Query("SELECT * FROM download_commit WHERE itemID = :itemID LIMIT 1")
     suspend fun findCommit(itemID: String): DownloadCommitEntity?
+
+    @Query("DELETE FROM download_commit WHERE itemID = :itemID")
+    suspend fun deleteCommit(itemID: String): Int
 
     @Query(
         """

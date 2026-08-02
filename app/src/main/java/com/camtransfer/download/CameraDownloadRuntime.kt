@@ -1,5 +1,6 @@
 package com.camtransfer.download
 
+import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.DownloadMediaGateway
 import com.camtransfer.persistence.DownloadBatchJournalRecord
 import com.camtransfer.persistence.DownloadBatchJournalState
@@ -10,12 +11,15 @@ import com.camtransfer.persistence.DownloadItemJournalState
 import com.camtransfer.persistence.DownloadedMediaJournalRecord
 import com.camtransfer.persistence.RuntimeJournal
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class CameraDownloadRuntime(
     private val journal: RuntimeJournal,
@@ -23,6 +27,7 @@ class CameraDownloadRuntime(
     private val uuidFactory: () -> UUID = UUID::randomUUID,
 ) {
     private val executionMutex = Mutex()
+    private val stopRequests = ConcurrentHashMap<UUID, DownloadStopDisposition>()
     private val _state = MutableStateFlow<DownloadRuntimeState>(DownloadRuntimeState.Idle)
     val state: StateFlow<DownloadRuntimeState> = _state.asStateFlow()
 
@@ -30,18 +35,11 @@ class CameraDownloadRuntime(
         gateway: DownloadMediaGateway,
         request: DownloadBatchRequest,
         sink: DownloadSink,
+        onAccepted: suspend (UUID) -> Unit = {},
     ): UUID = executionMutex.withLock {
-        require(request.items.isNotEmpty()) { "download batch must not be empty" }
-        require(request.entitlementLeaseID.isNotBlank()) { "download entitlement lease must not be blank" }
-        require(request.items.all { it.media.identity.cameraID == gateway.identity.cameraID }) {
-            "download batch contains media from another camera"
-        }
-        require(request.items.all { it.media.locator.sessionID == gateway.identity.sessionID }) {
-            "download batch contains stale media locators"
-        }
-
-        val now = clock()
+        validateRequest(gateway, request)
         val batchID = request.batchID ?: uuidFactory()
+        val now = clock()
         val itemRecords = request.items.mapIndexed { ordinal, item ->
             val stableKey = DownloadRecoveryPolicy.stableMediaKey(item.media.identity)
             DownloadItemJournalRecord(
@@ -51,6 +49,7 @@ class CameraDownloadRuntime(
                 batchMediaKey = stableKey ?: "session:${gateway.identity.sessionID}:${item.media.locator.objectHandle}",
                 stableMediaKey = stableKey,
                 identityStrength = item.media.identity.strength.name,
+                transferMode = item.mode.name,
                 state = DownloadItemJournalState.QUEUED,
                 stateVersion = 0,
                 bytesTransferred = 0,
@@ -73,49 +72,147 @@ class CameraDownloadRuntime(
             items = itemRecords,
         )
         _state.value = DownloadRuntimeState.Queued(batchID)
-        check(journal.compareAndSetDownloadBatchState(batchID, 0, DownloadBatchJournalState.ACTIVE, clock()))
+        onAccepted(batchID)
+        transitionBatch(batchID, DownloadBatchJournalState.ACTIVE)
 
-        try {
-            request.items.zip(itemRecords).forEach { (item, record) ->
-                _state.value = DownloadRuntimeState.Active(batchID, record.ordinal)
-                executeItem(gateway, item, record, sink)
+        runBatch(
+            gateway = gateway,
+            batchID = batchID,
+            items = request.items.zip(itemRecords),
+            sink = sink,
+        )
+    }
+
+    suspend fun resume(
+        gateway: DownloadMediaGateway,
+        batch: DownloadBatchJournalRecord,
+        mediaByStableKey: Map<String, CameraMediaReference>,
+        sink: DownloadSink,
+        onAccepted: suspend (UUID) -> Unit = {},
+    ): UUID = executionMutex.withLock {
+        require(batch.cameraID == gateway.identity.cameraID) { "recovery camera identity does not match" }
+        val records = journal.downloadItems(batch.batchID)
+        require(records.isNotEmpty()) { "recoverable batch has no items" }
+        val requests = records.map { record ->
+            val stableKey = requireNotNull(record.stableMediaKey) {
+                "session-only media cannot be recovered automatically"
             }
-            check(journal.compareAndSetDownloadBatchState(batchID, 1, DownloadBatchJournalState.COMPLETED, clock()))
+            val media = requireNotNull(mediaByStableKey[stableKey]) {
+                "recoverable media is not present in the current catalog: $stableKey"
+            }
+            require(media.locator.sessionID == gateway.identity.sessionID) { "recovery media locator is stale" }
+            DownloadItemRequest(media, DownloadTransferMode.valueOf(record.transferMode))
+        }
+        transitionBatch(batch.batchID, DownloadBatchJournalState.RECOVERING)
+        _state.value = DownloadRuntimeState.Queued(batch.batchID)
+        onAccepted(batch.batchID)
+        transitionBatch(batch.batchID, DownloadBatchJournalState.ACTIVE)
+        runBatch(gateway, batch.batchID, requests.zip(records), sink)
+    }
+
+    suspend fun requestStop(
+        batchID: UUID,
+        disposition: DownloadStopDisposition,
+    ): Boolean {
+        val batch = journal.downloadBatch(batchID) ?: return false
+        if (batch.state in TERMINAL_BATCH_STATES) return false
+        stopRequests[batchID] = disposition
+        if (batch.state != DownloadBatchJournalState.STOPPING) {
+            check(
+                journal.compareAndSetDownloadBatchState(
+                    batchID,
+                    batch.stateVersion,
+                    DownloadBatchJournalState.STOPPING,
+                    clock(),
+                ),
+            ) { "download batch changed while requesting stop" }
+        }
+        _state.value = DownloadRuntimeState.Stopping(batchID)
+        return true
+    }
+
+    suspend fun discard(batchID: UUID, sink: DownloadSink): Boolean {
+        journal.downloadItems(batchID).forEach { item ->
+            journal.downloadCommit(item.itemID)?.let { commit ->
+                sink.discard(commit.externalAllocationKey, commit.stagingUriOrPath, commit.finalUri)
+            }
+        }
+        return journal.discardRecoverableBatch(batchID)
+    }
+
+    private suspend fun runBatch(
+        gateway: DownloadMediaGateway,
+        batchID: UUID,
+        items: List<Pair<DownloadItemRequest, DownloadItemJournalRecord>>,
+        sink: DownloadSink,
+    ): UUID {
+        try {
+            items.forEach { (item, originalRecord) ->
+                val record = checkNotNull(journal.downloadItem(originalRecord.itemID))
+                if (record.state == DownloadItemJournalState.COMPLETED) return@forEach
+                _state.value = DownloadRuntimeState.Active(batchID, record.ordinal)
+                reconcileOrExecuteItem(gateway, item, record, sink)
+            }
+            transitionBatch(batchID, DownloadBatchJournalState.COMPLETED)
+            stopRequests.remove(batchID)
             _state.value = DownloadRuntimeState.Completed(batchID)
-            batchID
+            return batchID
         } catch (cancelled: CancellationException) {
-            journal.compareAndSetDownloadBatchState(batchID, 1, DownloadBatchJournalState.PAUSED, clock())
-            _state.value = DownloadRuntimeState.Paused(batchID)
+            withContext(NonCancellable) { finishStoppedBatch(batchID) }
             throw cancelled
         } catch (error: Throwable) {
-            journal.compareAndSetDownloadBatchState(
-                batchID,
-                1,
-                DownloadBatchJournalState.FAILED_RECOVERABLE,
-                clock(),
-            )
+            markItems(batchID, DownloadItemJournalState.FAILED_RECOVERABLE)
+            transitionBatch(batchID, DownloadBatchJournalState.FAILED_RECOVERABLE)
+            stopRequests.remove(batchID)
             _state.value = DownloadRuntimeState.Failed(batchID, recoverable = true)
             throw error
         }
+    }
+
+    private suspend fun reconcileOrExecuteItem(
+        gateway: DownloadMediaGateway,
+        request: DownloadItemRequest,
+        record: DownloadItemJournalRecord,
+        sink: DownloadSink,
+    ) {
+        val intent = sinkIntent(record, request.media)
+        val existingCommit = journal.downloadCommit(record.itemID)
+        if (existingCommit != null) {
+            when (
+                val reconciliation = sink.reconcile(
+                    intent,
+                    existingCommit.phase,
+                    existingCommit.stagingUriOrPath,
+                    existingCommit.finalUri,
+                )
+            ) {
+                is DownloadReconciliation.AlreadyCommitted -> {
+                    completeReconciledItem(gateway, request.media, record, existingCommit, reconciliation.finalUri)
+                    return
+                }
+                DownloadReconciliation.Allocate,
+                is DownloadReconciliation.Adopt,
+                -> {
+                    sink.discard(
+                        existingCommit.externalAllocationKey,
+                        existingCommit.stagingUriOrPath,
+                        existingCommit.finalUri,
+                    )
+                    check(journal.deleteDownloadCommit(record.itemID))
+                }
+            }
+        }
+        executeItem(gateway, request, checkNotNull(journal.downloadItem(record.itemID)), intent, sink)
     }
 
     private suspend fun executeItem(
         gateway: DownloadMediaGateway,
         request: DownloadItemRequest,
         record: DownloadItemJournalRecord,
+        intent: DownloadSinkIntent,
         sink: DownloadSink,
     ) {
-        check(journal.compareAndSetDownloadItemState(
-            record.itemID, 0, DownloadItemJournalState.TRANSFERRING, 0, clock(),
-        ))
-        val intent = DownloadSinkIntent(
-            itemID = record.itemID,
-            ordinal = record.ordinal,
-            externalAllocationKey = "${record.batchID}:${record.ordinal}",
-            displayName = request.media.identity.filename,
-            mimeType = mimeType(request.media.identity.filename),
-            relativePath = "Pictures/CamTransfer",
-        )
+        transitionItem(record.itemID, DownloadItemJournalState.TRANSFERRING, 0)
         journal.persistDownloadCommit(
             DownloadCommitJournalRecord(
                 itemID = record.itemID,
@@ -132,48 +229,130 @@ class CameraDownloadRuntime(
         )
 
         val allocation = sink.acquire(intent)
-        advanceCommit(record.itemID, DownloadCommitJournalPhase.SINK_ALLOCATED, allocation.stagingDescriptor)
-        val bytes = when (request.mode) {
-            DownloadTransferMode.ORIGINAL -> gateway.writeOriginal(request.media, allocation)
-            DownloadTransferMode.COMPRESSED -> gateway.writeCompressed(request.media, allocation)
+        var providerCommitted = false
+        try {
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.SINK_ALLOCATED, allocation.stagingDescriptor)
+            val bytes = when (request.mode) {
+                DownloadTransferMode.ORIGINAL -> gateway.writeOriginal(request.media, allocation)
+                DownloadTransferMode.COMPRESSED -> gateway.writeCompressed(request.media, allocation)
+            }
+            transitionItem(record.itemID, DownloadItemJournalState.TRANSFERRING, bytes)
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.BYTES_COMPLETE, allocation.stagingDescriptor, bytes)
+            transitionItem(record.itemID, DownloadItemJournalState.COMMITTING, bytes)
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_STARTED, allocation.stagingDescriptor, bytes)
+            val committed = allocation.commit(bytes)
+            providerCommitted = true
+            advanceCommit(
+                record.itemID,
+                DownloadCommitJournalPhase.PROVIDER_COMMITTED,
+                allocation.stagingDescriptor,
+                committed.verifiedSize,
+                committed.finalUri,
+                committed.verifiedHash,
+            )
+            recordDownloaded(gateway, request.media, record, committed.finalUri)
+            advanceCommit(
+                record.itemID,
+                DownloadCommitJournalPhase.COMPLETED,
+                allocation.stagingDescriptor,
+                committed.verifiedSize,
+                committed.finalUri,
+                committed.verifiedHash,
+            )
+            transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, bytes)
+        } catch (error: Throwable) {
+            if (!providerCommitted) runCatching { allocation.abort() }
+            throw error
         }
-        check(journal.compareAndSetDownloadItemState(
-            record.itemID, 1, DownloadItemJournalState.TRANSFERRING, bytes, clock(),
-        ))
-        advanceCommit(record.itemID, DownloadCommitJournalPhase.BYTES_COMPLETE, allocation.stagingDescriptor, bytes)
-        check(journal.compareAndSetDownloadItemState(
-            record.itemID, 2, DownloadItemJournalState.COMMITTING, bytes, clock(),
-        ))
-        advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_STARTED, allocation.stagingDescriptor, bytes)
-        val committed = allocation.commit(bytes)
-        advanceCommit(
-            record.itemID,
-            DownloadCommitJournalPhase.PROVIDER_COMMITTED,
-            allocation.stagingDescriptor,
-            committed.verifiedSize,
-            committed.finalUri,
-            committed.verifiedHash,
-        )
+    }
+
+    private suspend fun completeReconciledItem(
+        gateway: DownloadMediaGateway,
+        media: CameraMediaReference,
+        record: DownloadItemJournalRecord,
+        commit: DownloadCommitJournalRecord,
+        finalUri: String,
+    ) {
+        var current = commit
+        while (current.phase != DownloadCommitJournalPhase.COMPLETED) {
+            val next = DownloadCommitJournalPhase.entries[current.phase.ordinal + 1]
+            advanceCommit(
+                record.itemID,
+                next,
+                current.stagingUriOrPath,
+                current.verifiedSize ?: record.expectedBytes,
+                finalUri,
+                current.verifiedHash,
+            )
+            current = checkNotNull(journal.downloadCommit(record.itemID))
+        }
+        recordDownloaded(gateway, media, record, finalUri)
+        transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, record.expectedBytes)
+    }
+
+    private suspend fun finishStoppedBatch(batchID: UUID) {
+        val disposition = stopRequests.remove(batchID) ?: DownloadStopDisposition.PAUSE
+        val itemState = when (disposition) {
+            DownloadStopDisposition.PAUSE -> DownloadItemJournalState.PAUSED
+            DownloadStopDisposition.CANCEL -> DownloadItemJournalState.CANCELLED
+        }
+        markItems(batchID, itemState)
+        val batchState = when (disposition) {
+            DownloadStopDisposition.PAUSE -> DownloadBatchJournalState.PAUSED
+            DownloadStopDisposition.CANCEL -> DownloadBatchJournalState.CANCELLED
+        }
+        transitionBatch(batchID, batchState)
+        _state.value = when (disposition) {
+            DownloadStopDisposition.PAUSE -> DownloadRuntimeState.Paused(batchID)
+            DownloadStopDisposition.CANCEL -> DownloadRuntimeState.Cancelled(batchID)
+        }
+    }
+
+    private suspend fun markItems(batchID: UUID, state: DownloadItemJournalState) {
+        journal.downloadItems(batchID).forEach { item ->
+            if (item.state !in TERMINAL_ITEM_STATES) {
+                journal.compareAndSetDownloadItemState(
+                    item.itemID,
+                    item.stateVersion,
+                    state,
+                    item.bytesTransferred,
+                    clock(),
+                )
+            }
+        }
+    }
+
+    private suspend fun transitionBatch(batchID: UUID, state: DownloadBatchJournalState) {
+        val current = checkNotNull(journal.downloadBatch(batchID))
+        if (current.state == state) return
+        check(journal.compareAndSetDownloadBatchState(batchID, current.stateVersion, state, clock())) {
+            "download batch state changed concurrently: $batchID"
+        }
+    }
+
+    private suspend fun transitionItem(itemID: UUID, state: DownloadItemJournalState, bytes: Long) {
+        val current = checkNotNull(journal.downloadItem(itemID))
+        if (current.state == state && current.bytesTransferred == bytes) return
+        check(journal.compareAndSetDownloadItemState(itemID, current.stateVersion, state, bytes, clock())) {
+            "download item state changed concurrently: $itemID"
+        }
+    }
+
+    private suspend fun recordDownloaded(
+        gateway: DownloadMediaGateway,
+        media: CameraMediaReference,
+        record: DownloadItemJournalRecord,
+        uri: String,
+    ) {
         journal.recordDownloadedMedia(
             DownloadedMediaJournalRecord(
                 cameraID = gateway.identity.cameraID,
                 mediaKey = record.stableMediaKey ?: record.batchMediaKey,
-                uri = committed.finalUri,
+                uri = uri,
                 downloadedAtEpochMillis = clock(),
                 eligibleForCrossSessionHistory = record.stableMediaKey != null,
             ),
         )
-        advanceCommit(
-            record.itemID,
-            DownloadCommitJournalPhase.COMPLETED,
-            allocation.stagingDescriptor,
-            committed.verifiedSize,
-            committed.finalUri,
-            committed.verifiedHash,
-        )
-        check(journal.compareAndSetDownloadItemState(
-            record.itemID, 3, DownloadItemJournalState.COMPLETED, bytes, clock(),
-        ))
     }
 
     private suspend fun advanceCommit(
@@ -185,16 +364,38 @@ class CameraDownloadRuntime(
         verifiedHash: String? = null,
     ) {
         val current = checkNotNull(journal.downloadCommit(itemID))
-        check(journal.compareAndSetDownloadCommitPhase(
-            itemID = itemID,
-            expectedPhaseVersion = current.phaseVersion,
-            newPhase = phase,
-            stagingUriOrPath = stagingDescriptor,
-            finalUri = finalUri,
-            verifiedSize = verifiedSize,
-            verifiedHash = verifiedHash,
-        ))
+        check(
+            journal.compareAndSetDownloadCommitPhase(
+                itemID = itemID,
+                expectedPhaseVersion = current.phaseVersion,
+                newPhase = phase,
+                stagingUriOrPath = stagingDescriptor,
+                finalUri = finalUri,
+                verifiedSize = verifiedSize,
+                verifiedHash = verifiedHash,
+            ),
+        )
     }
+
+    private fun validateRequest(gateway: DownloadMediaGateway, request: DownloadBatchRequest) {
+        require(request.items.isNotEmpty()) { "download batch must not be empty" }
+        require(request.entitlementLeaseID.isNotBlank()) { "download entitlement lease must not be blank" }
+        require(request.items.all { it.media.identity.cameraID == gateway.identity.cameraID }) {
+            "download batch contains media from another camera"
+        }
+        require(request.items.all { it.media.locator.sessionID == gateway.identity.sessionID }) {
+            "download batch contains stale media locators"
+        }
+    }
+
+    private fun sinkIntent(record: DownloadItemJournalRecord, media: CameraMediaReference) = DownloadSinkIntent(
+        itemID = record.itemID,
+        ordinal = record.ordinal,
+        externalAllocationKey = "${record.batchID}:${record.ordinal}",
+        displayName = media.identity.filename,
+        mimeType = mimeType(media.identity.filename),
+        relativePath = "Pictures/CamTransfer",
+    )
 
     private fun mimeType(filename: String): String = when (filename.substringAfterLast('.', "").lowercase()) {
         "jpg", "jpeg" -> "image/jpeg"
@@ -202,5 +403,18 @@ class CameraDownloadRuntime(
         "mov" -> "video/quicktime"
         "mp4" -> "video/mp4"
         else -> "application/octet-stream"
+    }
+
+    private companion object {
+        val TERMINAL_BATCH_STATES = setOf(
+            DownloadBatchJournalState.COMPLETED,
+            DownloadBatchJournalState.FAILED_TERMINAL,
+            DownloadBatchJournalState.CANCELLED,
+        )
+        val TERMINAL_ITEM_STATES = setOf(
+            DownloadItemJournalState.COMPLETED,
+            DownloadItemJournalState.FAILED_TERMINAL,
+            DownloadItemJournalState.CANCELLED,
+        )
     }
 }

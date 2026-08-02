@@ -9,6 +9,7 @@ import com.camtransfer.download.DownloadReconciliation
 import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadSinkIntent
 import com.camtransfer.download.DownloadSinkType
+import com.camtransfer.download.DownloadTransferMode
 import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraCatalogSnapshot
 import com.camtransfer.media.CameraCommandContext
@@ -27,6 +28,9 @@ import com.camtransfer.persistence.RoomRuntimeJournal
 import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -106,11 +110,13 @@ class DefaultCameraSessionRuntimeTest {
                 CameraRuntimeCommand.StartManualDownload(
                     batchID = batchID,
                     mediaKeys = listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                    mode = DownloadTransferMode.ORIGINAL,
                 ),
                 "download",
                 batchID.toString(),
             ),
         )
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
         assertEquals(CameraDownloadState.Completed(batchID), runtime.snapshot.value.download)
         assertEquals(1, operations.maxConcurrentCalls)
 
@@ -119,6 +125,98 @@ class DefaultCameraSessionRuntimeTest {
         assertNull(runtime.gallerySession.value)
         assertEquals(1, operations.closeCount)
         runtime.close()
+    }
+
+    @Test
+    fun compressedManualDownloadRunsAsRuntimeOwnedChildWithoutBlockingPause() = runBlocking {
+        val operations = FakeOperations().apply {
+            downloadGate = CompletableDeferred()
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "connect-child", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "gallery-child", "all"))
+        val batchID = UUID.randomUUID()
+
+        val start = withTimeout(1_000) {
+            runtime.send(
+                envelope(
+                    CameraRuntimeCommand.StartManualDownload(
+                        batchID = batchID,
+                        mediaKeys = listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                        mode = DownloadTransferMode.COMPRESSED,
+                    ),
+                    "download-child",
+                    "compressed:$batchID",
+                ),
+            )
+        }
+        awaitDownloadState(runtime) { it is CameraDownloadState.Active }
+        withTimeout(1_000) { while (operations.compressedWrites == 0) delay(1) }
+        val pause = withTimeout(1_000) {
+            runtime.send(envelope(CameraRuntimeCommand.PauseDownload(batchID), "pause-child", batchID.toString()))
+        }
+
+        assertTrue(start is CameraRuntimeCommandResult.Completed)
+        assertTrue(pause is CameraRuntimeCommandResult.Completed)
+        assertEquals(CameraDownloadState.Paused(batchID), runtime.snapshot.value.download)
+        assertEquals(0, operations.originalWrites)
+        assertEquals(1, operations.compressedWrites)
+        runtime.close()
+    }
+
+    @Test
+    fun reconstructedRuntimeOffersAndConfirmsPersistedRecoveryOnANewSession() = runBlocking {
+        val firstOperations = FakeOperations().apply { downloadGate = CompletableDeferred() }
+        val factoryOperations = mutableListOf(firstOperations)
+        val factory = CameraSessionFactory { context ->
+            val operations = factoryOperations.removeFirstOrNull() ?: FakeOperations()
+            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+        }
+        val first = DefaultCameraSessionRuntime(journal, SessionMutationCoordinator(factory), sink = NoOpSink)
+        first.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "recovery-connect", "camera-a"))
+        val firstSessionID = (first.snapshot.value.session as CameraSessionState.TransportReady).identity.sessionID
+        first.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "recovery-gallery", "all"))
+        val batchID = UUID.randomUUID()
+        first.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    batchID,
+                    listOf(CameraRuntimeMediaKey.forMedia(firstOperations.media)),
+                    DownloadTransferMode.ORIGINAL,
+                ),
+                "recovery-download",
+                batchID.toString(),
+            ),
+        )
+        awaitDownloadState(first) { it is CameraDownloadState.Active }
+        first.send(envelope(CameraRuntimeCommand.PauseDownload(batchID), "recovery-pause", batchID.toString()))
+        first.close()
+
+        val resumedOperations = FakeOperations()
+        factoryOperations += resumedOperations
+        val reconstructed = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(factory),
+            sink = NoOpSink,
+        )
+        awaitRecoveryState(reconstructed) { it is CameraRecoveryState.OfferAvailable }
+
+        reconstructed.send(
+            envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "confirm-recovery", batchID.toString()),
+        )
+        awaitDownloadState(reconstructed) { it is CameraDownloadState.Completed }
+
+        val newSessionID = (reconstructed.snapshot.value.session as CameraSessionState.TransportReady).identity.sessionID
+        assertFalse(firstSessionID == newSessionID)
+        assertEquals(CameraRecoveryState.None, reconstructed.snapshot.value.recovery)
+        assertNull(journal.findRecoverableBatch())
+        reconstructed.close()
     }
 
     @Test
@@ -155,10 +253,27 @@ class DefaultCameraSessionRuntimeTest {
         fingerprint: String,
     ) = CameraRuntimeCommandEnvelope(UUID.randomUUID(), key, fingerprint, command)
 
+    private suspend fun awaitDownloadState(
+        runtime: DefaultCameraSessionRuntime,
+        predicate: (CameraDownloadState) -> Boolean,
+    ) = withTimeout(2_000) {
+        while (!predicate(runtime.snapshot.value.download)) delay(1)
+    }
+
+    private suspend fun awaitRecoveryState(
+        runtime: DefaultCameraSessionRuntime,
+        predicate: (CameraRecoveryState) -> Boolean,
+    ) = withTimeout(2_000) {
+        while (!predicate(runtime.snapshot.value.recovery)) delay(1)
+    }
+
     private class FakeOperations : CameraTransportOperations {
         private var concurrentCalls = 0
         var maxConcurrentCalls = 0
         var closeCount = 0
+        var originalWrites = 0
+        var compressedWrites = 0
+        var downloadGate: CompletableDeferred<Unit>? = null
         lateinit var session: CameraSessionIdentity
         lateinit var media: CameraMediaReference
 
@@ -192,12 +307,22 @@ class DefaultCameraSessionRuntimeTest {
             media: CameraMediaReference,
             sink: CameraDownloadSink,
         ): Long = call {
+            originalWrites += 1
+            downloadGate?.await()
             sink.withOutputStream { it.write(byteArrayOf(1, 2, 3)); 3L }
         }
 
         override suspend fun readObjectInfo(context: CameraCommandContext, media: CameraMediaReference): CameraObjectDetails = error("unused")
         override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
-        override suspend fun writeCompressed(context: CameraCommandContext, media: CameraMediaReference, sink: CameraDownloadSink): Long = error("unused")
+        override suspend fun writeCompressed(
+            context: CameraCommandContext,
+            media: CameraMediaReference,
+            sink: CameraDownloadSink,
+        ): Long = call {
+            compressedWrites += 1
+            downloadGate?.await()
+            sink.withOutputStream { it.write(byteArrayOf(1, 2, 3)); 3L }
+        }
         override suspend fun drainCancelledCommand(context: CameraCommandContext): PhysicalCleanupOutcome = PhysicalCleanupOutcome.DRAINED
         override suspend fun close(reason: String): PhysicalCleanupOutcome {
             closeCount += 1

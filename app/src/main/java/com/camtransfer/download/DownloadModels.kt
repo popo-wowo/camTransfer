@@ -36,7 +36,14 @@ sealed interface DownloadRuntimeState {
     data object Idle : DownloadRuntimeState
     data class Queued(val batchID: UUID) : DownloadRuntimeState
     data class Active(val batchID: UUID, val ordinal: Int) : DownloadRuntimeState
+    data class Stopping(val batchID: UUID) : DownloadRuntimeState
     data class Paused(val batchID: UUID) : DownloadRuntimeState
     data class Completed(val batchID: UUID) : DownloadRuntimeState
+    data class Cancelled(val batchID: UUID) : DownloadRuntimeState
     data class Failed(val batchID: UUID, val recoverable: Boolean) : DownloadRuntimeState
+}
+
+enum class DownloadStopDisposition {
+    PAUSE,
+    CANCEL,
 }

@@ -52,6 +52,12 @@ interface DownloadSink {
         stagingDescriptor: String?,
         finalUri: String?,
     ): DownloadReconciliation
+
+    suspend fun discard(
+        externalAllocationKey: String,
+        stagingDescriptor: String?,
+        finalUri: String?,
+    ) = Unit
 }
 
 data class ProviderDownloadObject(
@@ -122,5 +128,14 @@ open class ProviderBackedDownloadSink(
             stagingDescriptor = objectRef.stagingDescriptor,
             finalUri = objectRef.finalUri,
         )
+    }
+
+    override suspend fun discard(
+        externalAllocationKey: String,
+        stagingDescriptor: String?,
+        finalUri: String?,
+    ) {
+        val objectRef = provider.find(externalAllocationKey, stagingDescriptor) ?: return
+        if (!objectRef.committed) provider.delete(objectRef)
     }
 }

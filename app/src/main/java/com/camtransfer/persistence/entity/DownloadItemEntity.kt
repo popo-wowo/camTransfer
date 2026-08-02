@@ -28,6 +28,7 @@ data class DownloadItemEntity(
     val batchMediaKey: String,
     val stableMediaKey: String?,
     val identityStrength: String,
+    val transferMode: String,
     val state: String,
     val stateVersion: Long,
     val bytesTransferred: Long,

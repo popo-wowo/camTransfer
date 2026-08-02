@@ -143,6 +143,9 @@ class RoomRuntimeJournal(
         updatedAtEpochMillis = updatedAtEpochMillis,
     ) == 1
 
+    override suspend fun downloadBatch(batchID: UUID): DownloadBatchJournalRecord? =
+        downloadDao.findBatch(batchID.toString())?.toRecord()
+
     override suspend fun downloadItem(itemID: UUID): DownloadItemJournalRecord? =
         downloadDao.findItem(itemID.toString())?.toRecord()
 
@@ -185,6 +188,9 @@ class RoomRuntimeJournal(
 
     override suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord? =
         downloadDao.findCommit(itemID.toString())?.toRecord()
+
+    override suspend fun deleteDownloadCommit(itemID: UUID): Boolean =
+        downloadDao.deleteCommit(itemID.toString()) == 1
 
     override suspend fun findRecoverableBatch(): DownloadBatchJournalRecord? =
         downloadDao.findFirstBatchInStates(RECOVERABLE_BATCH_STATES)?.toRecord()
@@ -236,6 +242,7 @@ class RoomRuntimeJournal(
         batchMediaKey = batchMediaKey,
         stableMediaKey = stableMediaKey,
         identityStrength = identityStrength,
+        transferMode = transferMode,
         state = state.name,
         stateVersion = stateVersion,
         bytesTransferred = bytesTransferred,
@@ -251,6 +258,7 @@ class RoomRuntimeJournal(
             batchMediaKey = batchMediaKey,
             stableMediaKey = stableMediaKey,
             identityStrength = identityStrength,
+            transferMode = transferMode,
             state = DownloadItemJournalState.valueOf(state),
             stateVersion = stateVersion,
             bytesTransferred = bytesTransferred,

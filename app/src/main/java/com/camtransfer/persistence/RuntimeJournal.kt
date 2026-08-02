@@ -58,6 +58,7 @@ data class DownloadItemJournalRecord(
     val batchMediaKey: String,
     val stableMediaKey: String?,
     val identityStrength: String,
+    val transferMode: String = "ORIGINAL",
     val state: DownloadItemJournalState,
     val stateVersion: Long,
     val bytesTransferred: Long,
@@ -119,6 +120,8 @@ interface RuntimeJournal {
         updatedAtEpochMillis: Long,
     ): Boolean
 
+    suspend fun downloadBatch(batchID: UUID): DownloadBatchJournalRecord?
+
     suspend fun compareAndSetDownloadItemState(
         itemID: UUID,
         expectedStateVersion: Long,
@@ -144,6 +147,8 @@ interface RuntimeJournal {
     ): Boolean
 
     suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord?
+
+    suspend fun deleteDownloadCommit(itemID: UUID): Boolean
 
     suspend fun findRecoverableBatch(): DownloadBatchJournalRecord?
 

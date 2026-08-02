@@ -1,5 +1,6 @@
 package com.camtransfer.runtime
 
+import com.camtransfer.download.DownloadTransferMode
 import java.util.UUID
 
 enum class CameraRuntimeCommandType {
@@ -36,6 +37,7 @@ sealed interface CameraRuntimeCommand {
     data class StartManualDownload(
         val batchID: UUID,
         val mediaKeys: List<String>,
+        val mode: DownloadTransferMode,
     ) : CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType =
             CameraRuntimeCommandType.START_MANUAL_DOWNLOAD

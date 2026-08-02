@@ -51,7 +51,7 @@ class CameraRuntimeService : LifecycleService() {
             applicationContext,
             CamTransferDatabase::class.java,
             DATABASE_NAME,
-        ).build()
+        ).addMigrations(CamTransferDatabase.MIGRATION_1_2).build()
         runtime = DefaultCameraSessionRuntime(
             journal = RoomRuntimeJournal(database),
             mutation = SessionMutationCoordinator(cameraService.runtimeSessionFactory()),

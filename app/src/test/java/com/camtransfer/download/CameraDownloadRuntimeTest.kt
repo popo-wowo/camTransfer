@@ -93,6 +93,25 @@ class CameraDownloadRuntimeTest {
         assertTrue(DownloadRecoveryPolicy.canAutomaticallyResume(strong.identity))
     }
 
+    @Test
+    fun persistsTransferModeForProcessDeathRecovery() = runBlocking {
+        val identity = sessionIdentity()
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+
+        val batchID = runtime.execute(
+            gateway = RecordingDownloadGateway(identity, mutableListOf()),
+            request = DownloadBatchRequest(
+                origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                entitlementLeaseID = "lease-compressed",
+                items = listOf(DownloadItemRequest(media(identity, 1), DownloadTransferMode.COMPRESSED)),
+            ),
+            sink = RecordingDownloadSink(mutableListOf()),
+        )
+
+        assertEquals("COMPRESSED", journal.downloadItems(batchID).single().transferMode)
+    }
+
     private class RecordingDownloadGateway(
         override val identity: CameraSessionIdentity,
         private val events: MutableList<String>,
