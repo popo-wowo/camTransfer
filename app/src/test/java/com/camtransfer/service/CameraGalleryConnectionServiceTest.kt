@@ -10,10 +10,54 @@ import com.camtransfer.service.connection.ReconnectPairedBleStep
 import com.camtransfer.service.connection.TransferAuthorizationStep
 import com.camtransfer.service.connection.WaitCameraWifiReadyStep
 import kotlinx.coroutines.runBlocking
+import java.io.File
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CameraGalleryConnectionServiceTest {
+    @Test
+    fun coordinatorPublishesTransportReadyBeforeCatalogLoad() {
+        val source = sourceFile(
+            "service/connection/CameraGalleryConnectionCoordinator.kt",
+        ).readText()
+        val openMethod = source.substring(
+            source.indexOf("suspend fun openMediaSession"),
+            source.indexOf("suspend fun connectToGallery"),
+        )
+        val galleryMethod = source.substring(
+            source.indexOf("suspend fun connectToGallery"),
+            source.indexOf("private suspend fun joinCameraWifi"),
+        )
+
+        assertTrue(openMethod.contains("connectTransport("))
+        assertFalse(openMethod.contains("loadCameraVendorGalleryObjectHandles"))
+        assertTrue(galleryMethod.contains("openMediaSession(onStatus, onStep)"))
+        assertTrue(galleryMethod.contains("loadGallery("))
+    }
+
+    @Test
+    fun transportReadyStopsBeforeCatalogLoad() = runBlocking {
+        val executed = mutableListOf<String>()
+        val service = CameraGalleryConnectionService()
+
+        service.connectTransport(
+            reconnectPairedBle = ReconnectPairedBleStep { executed += "ble" },
+            transferAuthorization = TransferAuthorizationStep { executed += "auth" },
+            activateCameraWifi = ActivateCameraWifiStep { executed += "activate" },
+            waitCameraWifiReady = WaitCameraWifiReadyStep { executed += "ready" },
+            joinCameraWifi = JoinCameraWifiStep { executed += "wifi" },
+            connectPtp = ConnectPtpStep { executed += "ptp" },
+            confirmGalleryMode = ConfirmGalleryModeStep { executed += "mode" },
+        )
+
+        assertEquals(
+            listOf("ble", "auth", "activate", "ready", "wifi", "ptp", "mode"),
+            executed,
+        )
+    }
+
     @Test
     fun connectionServiceRunsIndependentStepsInOfficialOrder() = runBlocking {
         val started = mutableListOf<CameraConnectionStep>()
@@ -62,4 +106,9 @@ class CameraGalleryConnectionServiceTest {
 
         assertEquals(listOf(CameraConnectionStep.ReconnectPairedBle to 75L), confirmed)
     }
+
+    private fun sourceFile(path: String): File = listOf(
+        File("src/main/java/com/camtransfer/$path"),
+        File("app/src/main/java/com/camtransfer/$path"),
+    ).first(File::exists)
 }

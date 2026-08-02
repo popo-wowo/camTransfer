@@ -101,11 +101,30 @@ class CameraMediaSchedulerTest {
         gallery = session.galleryGateway
 
         val failure = runCatching {
-            session.catalogGateway.queryCatalog(CameraCatalogQuery("all"))
+            session.catalogGateway.queryCatalog(
+                CameraCatalogQuery(catalogIdentity(identity, "all")),
+            )
         }.exceptionOrNull()
 
         assertTrue(failure is IllegalStateException)
         assertTrue(failure?.message.orEmpty().contains("reentrant"))
+    }
+
+    @Test
+    fun catalogRuntimeOwnedIdentityMustMatchActiveSessionBeforeTransportCall() = runBlocking {
+        val script = FakeTransportScript()
+        val fixture = schedulerFixture(script)
+        val staleIdentity = catalogIdentity(
+            fixture.identity.copy(sessionID = UUID.randomUUID()),
+            fingerprint = "all",
+        )
+
+        val failure = runCatching {
+            fixture.catalog.queryCatalog(CameraCatalogQuery(staleIdentity))
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalArgumentException)
+        assertEquals(emptyList<String>(), script.calls)
     }
 
     private fun schedulerFixture(script: FakeTransportScript): SchedulerFixture {
@@ -163,7 +182,7 @@ class CameraMediaSchedulerTest {
         override suspend fun queryCatalog(
             context: CameraCommandContext,
             query: CameraCatalogQuery,
-        ): CameraCatalogSnapshot = catalogSnapshot(identity, query.fingerprint)
+        ): CameraCatalogSnapshot = CameraCatalogSnapshot(query.identity, emptyList())
     }
 
     private open class StubTransportOperations : CameraTransportOperations {
@@ -246,14 +265,19 @@ class CameraMediaSchedulerTest {
         identity: CameraSessionIdentity,
         fingerprint: String,
     ): CameraCatalogSnapshot = CameraCatalogSnapshot(
-        identity = CameraCatalogIdentity(
+        identity = catalogIdentity(identity, fingerprint),
+        media = emptyList(),
+    )
+
+    private fun catalogIdentity(
+        identity: CameraSessionIdentity,
+        fingerprint: String,
+    ): CameraCatalogIdentity = CameraCatalogIdentity(
             cameraID = identity.cameraID,
             sessionID = identity.sessionID,
             catalogGeneration = 1,
             snapshotID = UUID.randomUUID(),
             queryFingerprint = fingerprint,
-        ),
-        media = emptyList(),
     )
 
 }

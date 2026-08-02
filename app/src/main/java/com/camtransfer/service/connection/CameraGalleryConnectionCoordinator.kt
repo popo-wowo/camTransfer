@@ -76,14 +76,14 @@ class CameraGalleryConnectionCoordinator(
         }
     }
 
-    suspend fun connectToGallery(
+    suspend fun openMediaSession(
         onStatus: (String) -> Unit = {},
         onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
+    ): CameraGalleryConnectionService {
         var connectedHandshake: CameraVendorBleHandshake? = null
         var wifiConfigurations: List<CameraVendorWifiNetworkConfiguration> = emptyList()
         val preferCompressedDownloads = preferCompressedDownloads()
-        CameraGalleryConnectionService(
+        val connectionService = CameraGalleryConnectionService(
             onStepStarted = { step ->
                 onStep(step)
                 DiagnosticLog.append(context, TAG, "Official gallery step started step=$step")
@@ -91,7 +91,8 @@ class CameraGalleryConnectionCoordinator(
             onStepConfirmed = { step, elapsedMs ->
                 DiagnosticLog.append(context, TAG, "Official gallery step confirmed step=$step elapsedMs=$elapsedMs")
             },
-        ).connect(
+        )
+        connectionService.connectTransport(
             reconnectPairedBle = ReconnectPairedBleStep {
                 val remembered = rememberedPairing()
                 val existingHandshake = currentHandshake()
@@ -140,12 +141,25 @@ class CameraGalleryConnectionCoordinator(
                 onStatus("正在确认相机已经进入相册模式")
                 connection.confirmCameraVendorGalleryMode()
             },
-            loadGallery = LoadGalleryStep {
+        )
+
+        onStatus("相机媒体会话已建立")
+        Log.d(TAG, "Camera media transport established")
+        DiagnosticLog.append(context, TAG, "Camera media transport established")
+        return connectionService
+    }
+
+    suspend fun connectToGallery(
+        onStatus: (String) -> Unit = {},
+        onStep: (CameraConnectionStep) -> Unit = {},
+    ) {
+        val connectionService = openMediaSession(onStatus, onStep)
+        connectionService.loadGallery(
+            LoadGalleryStep {
                 onStatus("正在读取相机照片数量")
                 connection.loadCameraVendorGalleryObjectHandles()
             },
         )
-
         onStatus("已连接")
         Log.d(TAG, "Full connection established")
         DiagnosticLog.append(context, TAG, "Full connection established")

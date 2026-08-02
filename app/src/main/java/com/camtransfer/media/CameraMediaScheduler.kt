@@ -41,20 +41,24 @@ internal class CameraMediaScheduler(
         override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
         override val capabilities: CameraMediaCapabilities = this@CameraMediaScheduler.capabilities
 
-        override suspend fun queryCatalog(query: CameraCatalogQuery): CameraCatalogSnapshot =
-            runGalleryCommand(
+        override suspend fun queryCatalog(query: CameraCatalogQuery): CameraCatalogSnapshot {
+            require(query.identity.cameraID == identity.cameraID) {
+                "catalog query camera identity does not match active session"
+            }
+            require(query.identity.sessionID == identity.sessionID) {
+                "catalog query session identity does not match active session"
+            }
+            return runGalleryCommand(
                 operation = CameraMediaCommandOperation.QUERY_CATALOG,
                 priority = CameraMediaCommandPriority.CATALOG_MUTATION_EXCLUSIVE,
             ) { context ->
                 operations.queryCatalog(context, query).also { snapshot ->
-                    check(snapshot.identity.cameraID == identity.cameraID) {
-                        "catalog camera identity does not match active session"
-                    }
-                    check(snapshot.identity.sessionID == identity.sessionID) {
-                        "catalog session identity does not match active session"
+                    check(snapshot.identity == query.identity) {
+                        "transport changed the CatalogRuntime-owned query identity"
                     }
                 }
             }
+        }
     }
 
     val galleryGateway: GalleryMediaGateway = object : GalleryMediaGateway {

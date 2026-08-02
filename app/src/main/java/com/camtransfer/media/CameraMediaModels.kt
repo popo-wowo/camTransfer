@@ -62,11 +62,9 @@ data class CameraMediaReference(
 )
 
 data class CameraCatalogQuery(
-    val fingerprint: String,
+    val identity: CameraCatalogIdentity,
 ) {
-    init {
-        require(fingerprint.isNotBlank()) { "catalog query fingerprint must not be blank" }
-    }
+    val fingerprint: String get() = identity.queryFingerprint
 }
 
 data class CameraCatalogSnapshot(

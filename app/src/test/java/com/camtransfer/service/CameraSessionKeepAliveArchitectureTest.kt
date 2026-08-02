@@ -235,7 +235,7 @@ class CameraSessionKeepAliveArchitectureTest {
         val coordinatorSource = sourceFile("service/connection/CameraGalleryConnectionCoordinator.kt").readText()
         val coordinatorMethod = coordinatorSource.substring(
             coordinatorSource.indexOf("suspend fun refreshRememberedCameraBleOnlineStatus"),
-            coordinatorSource.indexOf("fun connectToGallery"),
+            coordinatorSource.indexOf("suspend fun openMediaSession"),
         )
 
         assertTrue(serviceMethod.contains("galleryConnectionCoordinator.refreshRememberedCameraBleOnlineStatus(onStatus)"))
