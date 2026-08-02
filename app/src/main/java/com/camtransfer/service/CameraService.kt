@@ -85,12 +85,20 @@ class CameraService(override val context: Context) : CameraFileSource {
     }
 
     fun registrationConsistencyIssue(): CameraConnectionIssue? {
-        val canReadSystemBonds = CameraBluetoothPermissionPolicy.canReadSystemBonds(context)
-        if (!canReadSystemBonds) {
-            DiagnosticLog.append(context, TAG, "Skipped registration consistency check: missing BLUETOOTH_CONNECT")
+        val systemBondRead = systemBluetoothBondRead()
+        val systemBonds = when (systemBondRead) {
+            is CameraBluetoothRead.Available -> systemBondRead.value
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped registration consistency check: bluetoothRead=${systemBondRead.reason}",
+                )
+                emptyList()
+            }
         }
+        val canReadSystemBonds = systemBondRead is CameraBluetoothRead.Available
         val savedRegistration = pairingStore.load()
-        val systemBonds = systemBluetoothBonds()
         DiagnosticLog.append(
             context,
             TAG,
@@ -125,20 +133,26 @@ class CameraService(override val context: Context) : CameraFileSource {
         return issue
     }
 
-    @SuppressLint("MissingPermission")
     private fun systemBluetoothBonds(): List<CameraVendorSystemBluetoothBond> {
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return emptyList()
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        return manager.adapter.bondedDevices
-            ?.map { device ->
-                CameraVendorSystemBluetoothBond(
-                    name = device.name.orEmpty(),
-                    address = device.address.orEmpty(),
-                    bondState = device.bondState,
-                )
-            }
-            .orEmpty()
+        return when (val read = systemBluetoothBondRead()) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> emptyList()
+        }
     }
+
+    private fun systemBluetoothBondRead(): CameraBluetoothRead<List<CameraVendorSystemBluetoothBond>> =
+        when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> CameraBluetoothRead.Available(
+                read.value.map { bonded ->
+                    CameraVendorSystemBluetoothBond(
+                        name = bonded.snapshot.name.orEmpty(),
+                        address = bonded.snapshot.address.orEmpty(),
+                        bondState = bonded.snapshot.bondState ?: BluetoothDevice.BOND_NONE,
+                    )
+                }
+            )
+            is CameraBluetoothRead.Unavailable -> read
+        }
 
     suspend fun connectToCamera(
         onStatus: (String) -> Unit = {},
@@ -297,24 +311,25 @@ class CameraService(override val context: Context) : CameraFileSource {
         return record
     }
 
-    @SuppressLint("MissingPermission")
     private fun rememberedBluetoothAddressCandidates(
         remembered: CameraVendorPairedCameraRecord,
     ): List<String> {
-        val systemBonds = if (CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) {
-            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            manager.adapter.bondedDevices
-                ?.map { device ->
-                    CameraVendorBleEndpointPolicy.SystemBond(
-                        name = device.name.orEmpty(),
-                        address = device.address.orEmpty(),
-                        type = device.type,
-                    )
-                }
-                .orEmpty()
-        } else {
-            DiagnosticLog.append(context, TAG, "Skipped system BLE endpoint candidates: missing BLUETOOTH_CONNECT")
-            emptyList()
+        val systemBonds = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value.map { bonded ->
+                CameraVendorBleEndpointPolicy.SystemBond(
+                    name = bonded.snapshot.name.orEmpty(),
+                    address = bonded.snapshot.address.orEmpty(),
+                    type = bonded.snapshot.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN,
+                )
+            }
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped system BLE endpoint candidates: bluetoothRead=${read.reason}",
+                )
+                emptyList()
+            }
         }
         val candidates = CameraVendorBleEndpointPolicy.identityVerifiedCandidates(
             remembered = remembered,
@@ -440,12 +455,23 @@ class CameraService(override val context: Context) : CameraFileSource {
             return normalizedAddresses.toList()
         }
 
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        manager.adapter.bondedDevices
-            ?.filter { device ->
-                CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(device.address) in normalizedAddresses
+        val bondedDevices = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped system BLE bond removal: bluetoothRead=${read.reason}",
+                )
+                return normalizedAddresses.toList()
             }
-            ?.forEach { device ->
+        }
+        bondedDevices.filter { bonded ->
+            val address = bonded.snapshot.address ?: return@filter false
+            CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(address) in normalizedAddresses
+        }
+            .forEach { bonded ->
+                val device = bonded.device
                 runCatching { removeSystemBluetoothBond(device) }
                     .onSuccess { removed ->
                         DiagnosticLog.append(context, TAG, "System BLE bond remove requested success=$removed")
@@ -469,9 +495,13 @@ class CameraService(override val context: Context) : CameraFileSource {
     }
 
     private fun remainingSystemBondAddresses(normalizedAddresses: Set<String>): List<String> {
+        val systemBonds = when (val read = systemBluetoothBondRead()) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> return normalizedAddresses.toList()
+        }
         return CameraVendorPairingForgetPolicy.remainingSystemBondAddresses(
             requestedAddresses = normalizedAddresses,
-            systemBonds = systemBluetoothBonds(),
+            systemBonds = systemBonds,
         )
     }
 

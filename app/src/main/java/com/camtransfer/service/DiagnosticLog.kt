@@ -255,6 +255,10 @@ object DiagnosticCrashLogPolicy {
 
 object DiagnosticLogRedactor {
     private val patterns = listOf(
+        Regex(
+            """(?i)\b([a-z][a-z0-9_-]*token|set-cookie|cookie|csrf(?:[-_]?token)?|authorization|customer[_-]?note)\s*([=:：])(\s*)([^\n\r]+)"""
+        ),
+        Regex("""(?i)(/s/)([A-Za-z0-9._~-]{8,})"""),
         Regex("""(?i)(密码\s*[:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)(passphrase\s*[=:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)(password\s*[=:：]\s*)([^\n\r]+)"""),

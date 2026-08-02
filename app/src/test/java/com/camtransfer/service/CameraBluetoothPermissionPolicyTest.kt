@@ -77,4 +77,64 @@ class CameraBluetoothPermissionPolicyTest {
             identity,
         )
     }
+
+    @Test
+    fun revokedBluetoothPermissionDuringBondSnapshotReturnsEmptySnapshot() {
+        val snapshot = CameraBluetoothPermissionPolicy.readableSnapshot(
+            sdkInt = Build.VERSION_CODES.S,
+            hasBluetoothConnectPermission = true,
+            readName = { "X-T5" },
+            readAddress = { "AA:BB:CC:DD:EE:FF" },
+            readBondState = { throw SecurityException("revoked") },
+            readType = { 2 },
+        )
+
+        assertEquals(CameraBluetoothDeviceSnapshot(), snapshot)
+    }
+
+    @Test
+    fun nonPermissionSnapshotFailureIsNotMisreportedAsRevocation() {
+        try {
+            CameraBluetoothPermissionPolicy.readableSnapshot(
+                sdkInt = Build.VERSION_CODES.S,
+                hasBluetoothConnectPermission = true,
+                readName = { throw IllegalStateException("adapter defect") },
+                readAddress = { "AA:BB:CC:DD:EE:FF" },
+                readBondState = { 12 },
+                readType = { 2 },
+            )
+            throw AssertionError("Expected non-permission failure")
+        } catch (error: IllegalStateException) {
+            assertEquals("adapter defect", error.message)
+        }
+    }
+
+    @Test
+    fun revokedBluetoothPermissionDuringBondEnumerationIsExplicitlyUnavailable() {
+        val result = CameraBluetoothPermissionPolicy.readableBondedDevices(
+            sdkInt = Build.VERSION_CODES.S,
+            hasBluetoothConnectPermission = true,
+            readDevices = { listOf("bond") },
+            readSnapshot = { throw SecurityException("revoked") },
+        )
+
+        assertEquals(
+            CameraBluetoothRead.Unavailable(
+                CameraBluetoothUnavailableReason.PermissionRevoked,
+            ),
+            result,
+        )
+    }
+
+    @Test
+    fun emptyBondEnumerationRemainsAvailable() {
+        val result = CameraBluetoothPermissionPolicy.readableBondedDevices(
+            sdkInt = Build.VERSION_CODES.S,
+            hasBluetoothConnectPermission = true,
+            readDevices = { emptyList<String>() },
+            readSnapshot = { CameraBluetoothDeviceSnapshot() },
+        )
+
+        assertEquals(CameraBluetoothRead.Available(emptyList<CameraBluetoothDeviceSnapshot>()), result)
+    }
 }

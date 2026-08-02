@@ -55,6 +55,44 @@ class DiagnosticLogTest {
     }
 
     @Test
+    fun redactsRuntimeBillingProofingAndCustomerSecrets() {
+        val raw = """
+            purchaseToken=play-token-123
+            billingToken: billing-token-456
+            proofing_token=proof-token-789
+            sessionToken=session-token-012
+            oneTimeToken=one-time-token-345
+            Cookie: proofing_session=session-cookie
+            Set-Cookie: proofing_session=new-cookie
+            X-CSRF-Token: csrf-secret
+            Authorization: Bearer bearer-secret
+            customerNote=客户要求保留这张照片
+            proofingUrl=https://proofing.example/s/proofing-path-token-678
+        """.trimIndent()
+
+        val redacted = DiagnosticLogRedactor.redacted(raw)
+
+        listOf(
+            "play-token-123",
+            "billing-token-456",
+            "proof-token-789",
+            "session-token-012",
+            "one-time-token-345",
+            "session-cookie",
+            "new-cookie",
+            "csrf-secret",
+            "bearer-secret",
+            "客户要求保留这张照片",
+            "proofing-path-token-678",
+        ).forEach { secret -> assertFalse(redacted.contains(secret)) }
+        assertTrue(redacted.contains("purchaseToken=[redacted]"))
+        assertTrue(redacted.contains("Cookie: [redacted]"))
+        assertTrue(redacted.contains("X-CSRF-Token: [redacted]"))
+        assertTrue(redacted.contains("customerNote=[redacted]"))
+        assertTrue(redacted.contains("/s/[redacted]"))
+    }
+
+    @Test
     fun headerContainsAndroidDiagnosticTitle() {
         val header = DiagnosticLogHeader.build()
 

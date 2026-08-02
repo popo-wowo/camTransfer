@@ -121,11 +121,13 @@ internal fun GalleryGridItem(
     ) {
         val thumb = thumbnail
         if (thumb != null) {
-            val cacheKey = GalleryDecodedThumbnailCache.key(
-                file = file,
-                thumbnailSize = thumb.size,
-                maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-            )
+            val cacheKey = remember(file.info, thumb) {
+                GalleryDecodedThumbnailCache.key(
+                    file = file,
+                    thumbnail = thumb,
+                    maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
+                )
+            }
             var bitmap by remember(cacheKey, decodedThumbnailCache) {
                 mutableStateOf(decodedThumbnailCache.get(cacheKey))
             }

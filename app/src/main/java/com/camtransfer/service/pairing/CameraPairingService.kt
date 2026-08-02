@@ -1,14 +1,13 @@
 package com.camtransfer.service.pairing
 
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.util.Log
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
 import com.camtransfer.ble.CameraVendorCameraPairingConfirmationPolicy
 import com.camtransfer.service.CameraBluetoothPermissionPolicy
+import com.camtransfer.service.CameraBluetoothRead
 import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraPairingGuidance
 import com.camtransfer.service.CameraVendorPairedCameraRecord
@@ -85,38 +84,46 @@ class CameraPairingService(
         onStatus("配对成功")
     }
 
-    @SuppressLint("MissingPermission")
     private fun ensureNoStaleSystemBondBeforeFreshPairing(device: BluetoothDevice) {
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) {
-            DiagnosticLog.append(context, TAG, "Skipped stale BLE bond check: missing BLUETOOTH_CONNECT")
-            return
+        val scannedDevice = when (val read = CameraBluetoothPermissionPolicy.readableSnapshotResult(context, device)) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped stale BLE bond check: deviceRead=${read.reason}",
+                )
+                return
+            }
+        }
+        val systemBonds = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value.map { bonded ->
+                CameraVendorSystemBluetoothBond(
+                    name = bonded.snapshot.name.orEmpty(),
+                    address = bonded.snapshot.address.orEmpty(),
+                    bondState = bonded.snapshot.bondState ?: BluetoothDevice.BOND_NONE,
+                )
+            }
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped stale BLE bond check: bondRead=${read.reason}",
+                )
+                return
+            }
         }
         val issue = CameraVendorPairingRegistrationPolicy.freshPairingIssueForScannedCamera(
-            scannedDeviceName = device.name,
-            scannedDeviceAddress = device.address,
-            systemBonds = systemBluetoothBonds(),
+            scannedDeviceName = scannedDevice.name,
+            scannedDeviceAddress = scannedDevice.address,
+            systemBonds = systemBonds,
             canReadSystemBonds = true,
         ) ?: return
         DiagnosticLog.append(
             context,
             TAG,
-            "Fresh pairing blocked by existing system BLE bond address=${device.address}",
+            "Fresh pairing blocked by existing system BLE bond address=${scannedDevice.address.orEmpty()}",
         )
         throw IllegalStateException(issue.detail)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun systemBluetoothBonds(): List<CameraVendorSystemBluetoothBond> {
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return emptyList()
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        return manager.adapter.bondedDevices
-            ?.map { device ->
-                CameraVendorSystemBluetoothBond(
-                    name = device.name.orEmpty(),
-                    address = device.address.orEmpty(),
-                    bondState = device.bondState,
-                )
-            }
-            .orEmpty()
     }
 }

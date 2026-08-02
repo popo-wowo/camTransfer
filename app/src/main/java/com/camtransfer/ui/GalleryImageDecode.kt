@@ -98,6 +98,7 @@ import com.camtransfer.viewmodel.BrowseViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.LinkedHashMap
@@ -176,7 +177,13 @@ internal data class GalleryDecodedThumbnailKey(
     val format: Int,
     val compressedSize: Int,
     val filename: String,
+    val orientation: Int?,
+    val imagePixelWidth: Int,
+    val imagePixelHeight: Int,
+    val thumbnailPixelWidth: Int,
+    val thumbnailPixelHeight: Int,
     val thumbnailSize: Int,
+    val thumbnailContentDigest: String,
     val maxDecodedSide: Int,
 )
 
@@ -208,7 +215,7 @@ internal class GalleryDecodedThumbnailCache<T>(
 
         fun key(
             file: CameraFile,
-            thumbnailSize: Int,
+            thumbnail: ByteArray,
             maxDecodedSide: Int,
         ): GalleryDecodedThumbnailKey =
             GalleryDecodedThumbnailKey(
@@ -216,7 +223,16 @@ internal class GalleryDecodedThumbnailCache<T>(
                 format = file.info.format,
                 compressedSize = file.info.compressedSize,
                 filename = file.info.filename,
-                thumbnailSize = thumbnailSize,
+                orientation = file.info.orientation,
+                imagePixelWidth = file.info.imagePixWidth,
+                imagePixelHeight = file.info.imagePixHeight,
+                thumbnailPixelWidth = file.info.thumbPixWidth,
+                thumbnailPixelHeight = file.info.thumbPixHeight,
+                thumbnailSize = thumbnail.size,
+                thumbnailContentDigest = MessageDigest
+                    .getInstance("SHA-256")
+                    .digest(thumbnail)
+                    .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) },
                 maxDecodedSide = maxDecodedSide,
             )
     }

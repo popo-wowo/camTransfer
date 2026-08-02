@@ -20,7 +20,7 @@ class FakeTransportScript {
 
     private val lock = Any()
     private val steps = ArrayDeque<Step>()
-    private val suspendedByOperation = mutableMapOf<String, Outcome.Suspended>()
+    private val suspendedByOperation = mutableMapOf<String, ArrayDeque<Outcome.Suspended>>()
     private val mutableCalls = mutableListOf<String>()
     private var activeCalls = 0
     private var mutableMaxConcurrentCalls = 0
@@ -46,9 +46,7 @@ class FakeTransportScript {
     fun enqueueSuspending(operation: String): FakeTransportScript = apply {
         synchronized(lock) {
             val outcome = Outcome.Suspended()
-            check(suspendedByOperation.put(operation, outcome) == null) {
-                "Suspended transport step already exists for $operation"
-            }
+            suspendedByOperation.getOrPut(operation) { ArrayDeque() }.addLast(outcome)
             steps.addLast(Step(operation, outcome))
         }
     }
@@ -56,13 +54,14 @@ class FakeTransportScript {
     @Suppress("UNCHECKED_CAST")
     suspend fun <T> execute(operation: String): T {
         val step = synchronized(lock) {
-            val next = (if (steps.isEmpty()) null else steps.removeFirst())
+            val next = steps.peekFirst()
                 ?: throw AssertionError("Unexpected transport call actual=$operation expected=<none>")
             if (next.operation != operation) {
                 throw AssertionError(
                     "Unexpected transport call actual=$operation expected=${next.operation}"
                 )
             }
+            steps.removeFirst()
             mutableCalls += operation
             activeCalls += 1
             mutableMaxConcurrentCalls = maxOf(mutableMaxConcurrentCalls, activeCalls)
@@ -81,13 +80,21 @@ class FakeTransportScript {
         } finally {
             synchronized(lock) {
                 activeCalls -= 1
+                val suspended = step.outcome as? Outcome.Suspended
+                if (suspended != null) {
+                    val operationQueue = suspendedByOperation[operation]
+                    operationQueue?.remove(suspended)
+                    if (operationQueue?.isEmpty() == true) {
+                        suspendedByOperation.remove(operation)
+                    }
+                }
             }
         }
     }
 
     suspend fun awaitCallStarted(operation: String) {
         val outcome = synchronized(lock) {
-            suspendedByOperation[operation]
+            suspendedByOperation[operation]?.peekFirst()
                 ?: throw AssertionError("No suspended transport step for $operation")
         }
         outcome.started.await()
@@ -95,16 +102,34 @@ class FakeTransportScript {
 
     fun resume(operation: String, value: Any?) {
         val outcome = synchronized(lock) {
-            suspendedByOperation.remove(operation)
+            val operationQueue = suspendedByOperation[operation]
                 ?: throw AssertionError("No suspended transport step for $operation")
+            val started = operationQueue.firstOrNull { it.started.isCompleted }
+                ?: throw AssertionError("No started suspended transport step for $operation")
+            operationQueue.remove(started)
+            if (operationQueue.isEmpty()) {
+                suspendedByOperation.remove(operation)
+            }
+            started
         }
         outcome.result.complete(value)
     }
 
     fun assertExhausted() {
-        val remaining = synchronized(lock) { steps.map { it.operation } }
-        if (remaining.isNotEmpty()) {
-            throw AssertionError("Unconsumed transport steps=$remaining")
+        val status = synchronized(lock) {
+            Triple(
+                steps.map { it.operation },
+                activeCalls,
+                suspendedByOperation.flatMap { (operation, queue) ->
+                    List(queue.size) { operation }
+                }.sorted(),
+            )
+        }
+        val (remaining, active, suspended) = status
+        if (remaining.isNotEmpty() || active != 0 || suspended.isNotEmpty()) {
+            throw AssertionError(
+                "Transport script not exhausted remaining=$remaining active=$active suspended=$suspended"
+            )
         }
     }
 }

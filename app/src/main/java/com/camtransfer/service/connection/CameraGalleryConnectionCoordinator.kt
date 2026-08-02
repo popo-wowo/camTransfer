@@ -16,6 +16,7 @@ import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.service.CameraBluetoothPermissionPolicy
+import com.camtransfer.service.CameraBluetoothRead
 import com.camtransfer.service.CameraConnectionCancellationPolicy
 import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraVendorBleEndpointPolicy
@@ -450,24 +451,25 @@ class CameraGalleryConnectionCoordinator(
         return null
     }
 
-    @SuppressLint("MissingPermission")
     private fun rememberedBluetoothAddressCandidates(
         remembered: CameraVendorPairedCameraRecord,
     ): List<String> {
-        val systemBonds = if (CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) {
-            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            manager.adapter.bondedDevices
-                ?.map { device ->
-                    CameraVendorBleEndpointPolicy.SystemBond(
-                        name = device.name.orEmpty(),
-                        address = device.address.orEmpty(),
-                        type = device.type,
-                    )
-                }
-                .orEmpty()
-        } else {
-            DiagnosticLog.append(context, TAG, "Skipped system BLE endpoint candidates: missing BLUETOOTH_CONNECT")
-            emptyList()
+        val systemBonds = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value.map { bonded ->
+                CameraVendorBleEndpointPolicy.SystemBond(
+                    name = bonded.snapshot.name.orEmpty(),
+                    address = bonded.snapshot.address.orEmpty(),
+                    type = bonded.snapshot.type ?: android.bluetooth.BluetoothDevice.DEVICE_TYPE_UNKNOWN,
+                )
+            }
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped system BLE endpoint candidates: bluetoothRead=${read.reason}",
+                )
+                emptyList()
+            }
         }
         val candidates = CameraVendorBleEndpointPolicy.identityVerifiedCandidates(
             remembered = remembered,
