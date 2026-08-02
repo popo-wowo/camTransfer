@@ -70,12 +70,12 @@ import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraPairingGuidance
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.viewmodel.ConnectionState
-import com.camtransfer.viewmodel.ConnectionViewModel
+import com.camtransfer.viewmodel.CameraRuntimeViewModel
 import kotlinx.coroutines.delay
 
 @Composable
 fun ConnectScreen(
-    viewModel: ConnectionViewModel,
+    viewModel: CameraRuntimeViewModel,
     onOpenWiredImport: () -> Unit,
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
@@ -1489,7 +1489,7 @@ private fun TransferModeOption(
 @Composable
 private fun ConnectionActions(
     state: ConnectionState,
-    viewModel: ConnectionViewModel,
+    viewModel: CameraRuntimeViewModel,
     issue: CameraConnectionIssue?,
     showPairedPrimaryAction: Boolean = true,
     onOpenWiredImport: () -> Unit,

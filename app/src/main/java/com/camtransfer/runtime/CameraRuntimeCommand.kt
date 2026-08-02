@@ -3,6 +3,7 @@ package com.camtransfer.runtime
 import java.util.UUID
 
 enum class CameraRuntimeCommandType {
+    PAIR_AND_CONNECT,
     CONNECT,
     DISCONNECT,
     LOAD_GALLERY,
@@ -15,6 +16,10 @@ enum class CameraRuntimeCommandType {
 
 sealed interface CameraRuntimeCommand {
     val type: CameraRuntimeCommandType
+
+    data object PairAndConnect : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.PAIR_AND_CONNECT
+    }
 
     data class Connect(val cameraID: String) : CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.CONNECT

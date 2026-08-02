@@ -56,6 +56,7 @@ class CameraRuntimeService : LifecycleService() {
             journal = RoomRuntimeJournal(database),
             mutation = SessionMutationCoordinator(cameraService.runtimeSessionFactory()),
             sink = MediaStoreDownloadSink(applicationContext),
+            pairNewCamera = cameraService::pairNewCameraForRuntime,
         )
         lifecycleScope.launch {
             runtime.snapshot.collectLatest(::applySnapshot)

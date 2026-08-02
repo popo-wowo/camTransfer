@@ -63,6 +63,16 @@ class CameraGallerySession(
         return true
     }
 
+    suspend fun loadExplicitPreview(media: CameraMediaReference): ByteArray {
+        validateMedia(media)
+        check(isCurrentCatalog(snapshot.identity)) { "Gallery snapshot is stale" }
+        val bytes = gateway.readPreview(media)
+        check(isCurrentCatalog(snapshot.identity)) { "Gallery snapshot became stale" }
+        _highDefinitionPreviews.value =
+            _highDefinitionPreviews.value + (media.locator.objectHandle to bytes)
+        return bytes
+    }
+
     suspend fun exit(reason: String) {
         requestDisconnect(reason)
     }

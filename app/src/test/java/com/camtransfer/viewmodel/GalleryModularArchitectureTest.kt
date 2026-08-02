@@ -7,37 +7,37 @@ import java.io.File
 
 class GalleryModularArchitectureTest {
     @Test
-    fun galleryControllersAreSplitByFeature() {
-        val controllerFiles = listOf(
+    fun galleryRuntimeOwnsPhysicalPipelinesWhilePresentationControllersRemainSplit() {
+        val presentationFiles = listOf(
             "viewmodel/gallery/GalleryBrowseModeController.kt",
             "viewmodel/gallery/GalleryRequestScheduler.kt",
-            "viewmodel/gallery/GalleryFilesController.kt",
-            "viewmodel/gallery/GalleryThumbnailController.kt",
-            "viewmodel/gallery/GalleryPreviewController.kt",
             "viewmodel/gallery/GallerySelectionController.kt",
             "viewmodel/gallery/HighDefinitionPreviewSession.kt",
+            "gallery/CameraGallerySession.kt",
+            "catalog/CameraCatalogRuntime.kt",
         )
 
-        controllerFiles.forEach { path ->
-            assertTrue("Missing gallery controller file: $path", sourceFile(path).exists())
+        presentationFiles.forEach { path ->
+            assertTrue("Missing terminal gallery file: $path", sourceFile(path).exists())
         }
+        assertFalse(sourceFile("viewmodel/gallery/GalleryFilesController.kt").exists())
+        assertFalse(sourceFile("viewmodel/gallery/GalleryThumbnailController.kt").exists())
+        assertFalse(sourceFile("viewmodel/gallery/GalleryPreviewController.kt").exists())
     }
 
     @Test
-    fun browseViewModelDelegatesGalleryFeatureWorkToControllers() {
+    fun browseViewModelIsPresentationOnlyAndBindsRuntimeGallerySession() {
         val source = sourceFile("viewmodel/BrowseViewModel.kt").readText()
 
-        assertTrue(source.contains("GalleryFilesController"))
+        assertTrue(source.contains("CameraGallerySession"))
+        assertTrue(source.contains("fun attach(session: CameraGallerySession?)"))
         assertTrue(source.contains("GalleryBrowseModeController"))
-        assertTrue(source.contains("GalleryThumbnailController"))
-        assertTrue(source.contains("GalleryPreviewController"))
         assertTrue(source.contains("GallerySelectionController"))
         assertTrue(source.contains("HighDefinitionPreviewSessionPolicy"))
-        assertTrue(source.contains("filesController.pauseForExclusiveOperation"))
-        assertTrue(source.contains("filesController.resumeAfterExclusiveOperation"))
+        assertFalse(source.contains("CameraFileSource"))
+        assertFalse(source.contains("PtpConnection"))
+        assertFalse(source.contains("CameraService"))
         assertFalse(source.contains("class ThumbnailLoadQueue"))
-        assertFalse(source.contains("private val thumbnailQueue"))
-        assertFalse(source.contains("private val previewImageCache"))
     }
 
     @Test

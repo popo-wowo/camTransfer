@@ -681,13 +681,13 @@ class GalleryUiPolicyTest {
         ).first { it.exists() }.readText()
         val browseCall = source.substring(
             source.indexOf("BrowseScreen("),
-            source.indexOf("                onDisconnect = {"),
+            source.indexOf("            onDisconnect = {"),
         )
 
         assertTrue(browseCall.contains("onQueueDownloadSelected = { files ->"))
-        assertTrue(browseCall.contains("transferVM.enqueue("))
+        assertTrue(browseCall.contains("runtimeVM.enqueue("))
         assertTrue(browseCall.contains("onStartQueuedDownloads = {"))
-        assertTrue(browseCall.contains("transferVM.startQueuedTransfer("))
+        assertTrue(browseCall.contains("runtimeVM.startQueuedTransfer("))
     }
 
     @Test
@@ -697,14 +697,13 @@ class GalleryUiPolicyTest {
             File("app/src/main/java/com/camtransfer/MainActivity.kt"),
         ).first { it.exists() }.readText()
         val albumExitBlock = source.substring(
-            source.indexOf("fun exitCameraAlbumToConnect("),
-            source.indexOf("    LaunchedEffect(debugEnterGallery", source.indexOf("fun exitCameraAlbumToConnect(")),
+            source.indexOf("            onDisconnect = {"),
+            source.indexOf("        )", source.indexOf("            onDisconnect = {")),
         )
 
-        assertTrue(source.contains("browseVM.clearHighDefinitionPreviewSessionCache("))
-        assertTrue(albumExitBlock.contains("browseVM.clearHighDefinitionPreviewSessionCache("))
-        assertTrue(albumExitBlock.contains("connectionVM.disconnect()"))
-        assertTrue(source.contains("onDisconnect = { exitCameraAlbumToConnect(reason = \"album-exit\") }"))
+        assertTrue(albumExitBlock.contains("browseVM.reset()"))
+        assertTrue(albumExitBlock.contains("runtimeVM.disconnect()"))
+        assertTrue(albumExitBlock.contains("currentScreen = Screen.CONNECT"))
     }
 
     @Test
@@ -718,7 +717,7 @@ class GalleryUiPolicyTest {
             source.indexOf("    if (showsDisclaimer)", source.indexOf("        Screen.TRANSFER -> TransferScreen(")),
         )
 
-        assertTrue(transferBlock.contains("returnFromTransferToBrowse()"))
+        assertTrue(transferBlock.contains("onBack = { currentScreen = Screen.BROWSE }"))
         assertFalse(transferBlock.contains("disconnect()"))
     }
 

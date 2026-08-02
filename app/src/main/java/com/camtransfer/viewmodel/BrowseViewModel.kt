@@ -2,261 +2,167 @@ package com.camtransfer.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.camtransfer.gallery.CameraGalleryMode
+import com.camtransfer.gallery.CameraGallerySession
 import com.camtransfer.model.CameraFile
-import com.camtransfer.service.CameraFileSource
-import com.camtransfer.service.DiagnosticLog
+import com.camtransfer.model.ObjectInfo
 import com.camtransfer.viewmodel.gallery.GalleryBrowseMode
 import com.camtransfer.viewmodel.gallery.GalleryBrowseModeController
-import com.camtransfer.viewmodel.gallery.GalleryFilesController
-import com.camtransfer.viewmodel.gallery.GalleryMetadataStore
-import com.camtransfer.viewmodel.gallery.GalleryPreviewController
 import com.camtransfer.viewmodel.gallery.GalleryPreviewStore
 import com.camtransfer.viewmodel.gallery.GallerySelectionController
-import com.camtransfer.viewmodel.gallery.GallerySessionActor
-import com.camtransfer.viewmodel.gallery.GalleryThumbnailController
 import com.camtransfer.viewmodel.gallery.GalleryThumbnailStore
 import com.camtransfer.viewmodel.gallery.HighDefinitionPreviewItem
 import com.camtransfer.viewmodel.gallery.HighDefinitionPreviewSessionPolicy
-import kotlinx.coroutines.Job
+import java.time.LocalDate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.time.LocalDate
 
 class BrowseViewModel : ViewModel() {
-
-    private val sessionActor = GallerySessionActor()
-    private val browseModeController = GalleryBrowseModeController()
-    private val selectionController = GallerySelectionController()
+    private var gallery: CameraGallerySession? = null
+    private var mediaByHandle = emptyMap<Int, com.camtransfer.media.CameraMediaReference>()
     private val thumbnailStore = GalleryThumbnailStore()
-    private val metadataStore = GalleryMetadataStore()
     private val previewStore = GalleryPreviewStore()
+    private val selection = GallerySelectionController()
+    private val browseMode = GalleryBrowseModeController()
+
+    private val _files = MutableStateFlow<List<CameraFile>>(emptyList())
+    val files = _files.asStateFlow()
+    private val _objectInfoByHandle = MutableStateFlow<Map<Int, ObjectInfo>>(emptyMap())
+    val objectInfoByHandle = _objectInfoByHandle.asStateFlow()
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading = _isLoading.asStateFlow()
+    private val _isLoadingHiddenFormats = MutableStateFlow(false)
+    val isLoadingHiddenFormats = _isLoadingHiddenFormats.asStateFlow()
+    val browseModeState = browseMode.state
+    val selectedHandles = selection.selectedHandles
+    val previewImages = previewStore.previewImages
+    val loadedPreviewHandles = previewStore.loadedHandles
+    val loadingPreviewHandles = previewStore.loadingHandles
+    val failedPreviewHandles = previewStore.failedHandles
     private val _highDefinitionPreviewItems = MutableStateFlow<List<HighDefinitionPreviewItem>>(emptyList())
-    private var hasActiveThumbnailWorkProvider: () -> Boolean = { false }
-    private var highDefinitionPreviewPrepareJob: Job? = null
-    private var highDefinitionPreviewPausedSource: CameraFileSource? = null
-    private val filesController = GalleryFilesController(
-        scope = viewModelScope,
-        sessionActor = sessionActor,
-        metadataStore = metadataStore,
-        hasActiveThumbnailWork = { hasActiveThumbnailWorkProvider() },
-    )
-    private val thumbnailController = GalleryThumbnailController(
-        scope = viewModelScope,
-        sessionActor = sessionActor,
-        filesController = filesController,
-        thumbnailStore = thumbnailStore,
-    )
-    private val previewController = GalleryPreviewController(
-        scope = viewModelScope,
-        sessionActor = sessionActor,
-        thumbnailController = thumbnailController,
-        previewStore = previewStore,
-    )
-
-    val files = filesController.files
-    val isLoading = filesController.isLoading
-    val isLoadingHiddenFormats = filesController.isLoadingHiddenFormats
-    val browseModeState = browseModeController.state
-    val selectedHandles = selectionController.selectedHandles
-    val thumbnailsByHandle = thumbnailStore.thumbnails
-    val objectInfoByHandle = metadataStore.objectInfoByHandle
-    val previewImages = previewController.previewImages
-    val loadedPreviewHandles = previewController.loadedPreviewHandles
-    val loadingPreviewHandles = previewController.loadingPreviewHandles
-    val failedPreviewHandles = previewController.failedPreviewHandles
     val highDefinitionPreviewItems = _highDefinitionPreviewItems.asStateFlow()
-    val error = filesController.error
+    private val _error = MutableStateFlow<String?>(null)
+    val error = _error.asStateFlow()
 
-    init {
-        hasActiveThumbnailWorkProvider = thumbnailController::hasActiveThumbnailWork
+    fun attach(session: CameraGallerySession?) {
+        gallery = session
+        if (session == null) {
+            reset()
+            return
+        }
+        mediaByHandle = session.snapshot.media.associateBy { it.locator.objectHandle.toInt() }
+        val nextFiles = session.snapshot.media.map { media -> CameraFile(media.toObjectInfo()) }
+        _files.value = nextFiles
+        _objectInfoByHandle.value = nextFiles.associate { it.info.handle to it.info }
+        _error.value = null
     }
 
-    fun loadFilesIfNeeded(cameraSource: CameraFileSource) {
-        filesController.loadIfNeeded(cameraSource)
-    }
+    fun loadFilesIfNeeded() = Unit
+    fun loadFiles() = Unit
+    fun resumeGalleryLoadingAfterTransfer() = Unit
+    fun cachedThumbnails(): Map<Int, ByteArray> = thumbnailStore.snapshot()
+    fun thumbnailState(handle: Int) = thumbnailStore.thumbnailState(handle)
 
-    fun loadFiles(cameraSource: CameraFileSource) {
-        filesController.load(cameraSource)
-    }
-
-    fun loadThumbnail(cameraSource: CameraFileSource, handle: Int) {
-        thumbnailController.loadThumbnail(cameraSource, handle)
-    }
-
-    fun loadVisibleThumbnails(cameraSource: CameraFileSource, handles: List<Int>) {
-        thumbnailController.loadVisibleThumbnails(cameraSource, handles)
-    }
-
-    fun thumbnailState(handle: Int) =
-        thumbnailStore.thumbnailState(handle)
-
-    fun cachedThumbnails(): Map<Int, ByteArray> =
-        thumbnailController.cachedThumbnails()
-
-    fun loadPreviewThumbnails(cameraSource: CameraFileSource, handles: List<Int>) {
-        thumbnailController.loadPreviewThumbnails(cameraSource, handles)
-    }
-
-    fun loadPreviewImage(cameraSource: CameraFileSource, file: CameraFile) {
-        previewController.loadPreviewImage(cameraSource, file)
-    }
-
-    fun requestPreviewImage(cameraSource: CameraFileSource, file: CameraFile) {
-        previewController.loadPreviewImage(cameraSource, file, force = true)
-    }
-
-    fun toggleSelection(handle: Int) {
-        selectionController.toggle(handle)
-    }
-
-    fun selectAll() {
-        selectionController.selectAll(files.value)
-    }
-
-    fun selectHandles(handles: Set<Int>) {
-        selectionController.selectHandles(handles)
-    }
-
-    fun clearSelection() {
-        selectionController.clear()
-    }
-
-    fun setBrowseMode(
-        cameraSource: CameraFileSource,
-        mode: GalleryBrowseMode,
-    ) {
-        browseModeController.setMode(mode)
-        when (mode) {
-            GalleryBrowseMode.THUMBNAIL -> {
-                highDefinitionPreviewPrepareJob?.cancel()
-                highDefinitionPreviewPrepareJob = null
-                _highDefinitionPreviewItems.value = emptyList()
-                previewController.stopSession()
-                resumeGalleryLoadingAfterHighDefinitionPreview(cameraSource)
+    fun loadVisibleThumbnails(handles: List<Int>) {
+        val current = gallery ?: return
+        current.setMode(CameraGalleryMode.THUMBNAILS)
+        handles.distinct().forEach { handle ->
+            val media = mediaByHandle[handle] ?: return@forEach
+            if (thumbnailStore.hasThumbnail(handle)) return@forEach
+            viewModelScope.launch {
+                runCatching { current.loadThumbnail(media) }
+                    .onSuccess { published ->
+                        if (published) current.thumbnails.value[media.locator.objectHandle]?.let {
+                            thumbnailStore.put(handle, it)
+                        }
+                    }
+                    .onFailure { _error.value = it.message }
             }
-            GalleryBrowseMode.HD_PREVIEW -> prepareHighDefinitionPreviewSession(cameraSource)
         }
     }
 
-    fun setHighDefinitionPreviewDate(
-        cameraSource: CameraFileSource,
-        date: LocalDate,
-    ) {
-        browseModeController.setHighDefinitionDate(date)
-        if (browseModeState.value.mode == GalleryBrowseMode.HD_PREVIEW) {
-            prepareHighDefinitionPreviewSession(cameraSource)
+    fun loadPreviewThumbnails(handles: List<Int>) = loadVisibleThumbnails(handles)
+
+    fun loadPreviewImage(file: CameraFile) {
+        val current = gallery ?: return
+        val media = mediaByHandle[file.info.handle] ?: return
+        previewStore.markLoading(file.info.handle)
+        viewModelScope.launch {
+            runCatching { current.loadExplicitPreview(media) }
+                .onSuccess { bytes ->
+                    previewStore.clearLoading(file.info.handle)
+                    previewStore.markLoaded(file.info.handle, bytes)
+                }
+                .onFailure { previewStore.markFailed(file.info.handle); _error.value = it.message }
         }
     }
 
-    fun syncHighDefinitionSession(cameraSource: CameraFileSource) {
-        if (browseModeState.value.mode != GalleryBrowseMode.HD_PREVIEW) return
-        prepareHighDefinitionPreviewSession(cameraSource)
-    }
-
-    fun clearHighDefinitionPreviewSessionCache(
-        cameraSource: CameraFileSource,
-        reason: String,
-    ) {
-        highDefinitionPreviewPrepareJob?.cancel()
-        highDefinitionPreviewPrepareJob = null
-        previewController.clearSessionPreviewCache(cameraSource, reason)
-    }
-
-    fun prioritizeHighDefinitionPreviewVisibleHandles(
-        cameraSource: CameraFileSource,
-        visibleHandles: List<Int>,
-    ) {
-        if (browseModeState.value.mode != GalleryBrowseMode.HD_PREVIEW) return
-        previewController.prioritizeSessionVisibleHandles(cameraSource, visibleHandles)
-    }
-
-    private fun prepareHighDefinitionPreviewSession(cameraSource: CameraFileSource) {
-        highDefinitionPreviewPrepareJob?.cancel()
-        previewController.stopSession()
-        highDefinitionPreviewPrepareJob = viewModelScope.launch {
-            pauseGalleryLoadingForHighDefinitionPreview(cameraSource)
-            if (browseModeState.value.mode != GalleryBrowseMode.HD_PREVIEW) return@launch
-            startHighDefinitionPreviewSession(cameraSource)
-        }
-    }
-
-    private suspend fun pauseGalleryLoadingForHighDefinitionPreview(cameraSource: CameraFileSource) {
-        if (highDefinitionPreviewPausedSource === cameraSource) return
-        highDefinitionPreviewPausedSource?.let { previousSource ->
-            filesController.resumeAfterExclusiveOperation(previousSource, reason = "hd-preview")
-            thumbnailController.resumeAfterExclusiveOperation(previousSource, reason = "hd-preview")
-        }
-        filesController.pauseForExclusiveOperation(cameraSource, reason = "hd-preview")
-        thumbnailController.pauseForExclusiveOperation(cameraSource, reason = "hd-preview")
-        highDefinitionPreviewPausedSource = cameraSource
-    }
-
-    private fun resumeGalleryLoadingAfterHighDefinitionPreview(cameraSource: CameraFileSource) {
-        if (highDefinitionPreviewPausedSource !== cameraSource) return
-        highDefinitionPreviewPausedSource = null
-        filesController.resumeAfterExclusiveOperation(cameraSource, reason = "hd-preview")
-        thumbnailController.resumeAfterExclusiveOperation(cameraSource, reason = "hd-preview")
-    }
-
-    private fun startHighDefinitionPreviewSession(cameraSource: CameraFileSource) {
-        val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(
-            files = files.value,
-            activeDate = browseModeState.value.highDefinitionDate,
+    fun setBrowseMode(mode: GalleryBrowseMode) {
+        browseMode.setMode(mode)
+        gallery?.setMode(
+            if (mode == GalleryBrowseMode.HD_PREVIEW) CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+            else CameraGalleryMode.THUMBNAILS,
         )
-        val session = HighDefinitionPreviewSessionPolicy.buildFromItems(
-            activeDate = browseModeState.value.highDefinitionDate,
-            items = items,
-        )
-        _highDefinitionPreviewItems.value = items
-        DiagnosticLog.append(
-            cameraSource.context,
-            "GalleryPreviewController",
-            "HD preview session date=${browseModeState.value.highDefinitionDate} " +
-                "items=${items.size} rawSidecars=${items.count { it.rawFile != null }} " +
-                "previewHandles=${items.take(8).joinToString { it.previewFile.info.handle.toString() }} " +
-                "rawPairs=${items.take(8).joinToString { item ->
-                    val previewHints = item.previewFile.formatHints.joinToString("|").ifBlank { "-" }
-                    val rawHints = item.rawFile?.formatHints?.joinToString("|")?.ifBlank { "-" } ?: "-"
-                    "${item.previewFile.info.handle}[$previewHints]->${item.rawFile?.info?.handle ?: 0}[$rawHints]"
-                }} " +
-                "totalFiles=${files.value.size}",
-        )
-        previewController.startOrReplaceSession(cameraSource, session)
+        if (mode == GalleryBrowseMode.HD_PREVIEW) syncHighDefinitionSession()
     }
+
+    fun setHighDefinitionPreviewDate(date: LocalDate) {
+        browseMode.setHighDefinitionDate(date)
+        syncHighDefinitionSession()
+    }
+
+    fun syncHighDefinitionSession() {
+        val date = browseMode.state.value.highDefinitionDate
+        _highDefinitionPreviewItems.value = HighDefinitionPreviewSessionPolicy.previewItemsForDate(_files.value, date)
+    }
+
+    fun prioritizeHighDefinitionPreviewVisibleHandles(handles: List<Int>) {
+        val current = gallery ?: return
+        current.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
+        handles.distinct().forEach { handle ->
+            val media = mediaByHandle[handle] ?: return@forEach
+            viewModelScope.launch {
+                runCatching { current.loadHighDefinitionPreview(media) }
+                    .onSuccess { published ->
+                        if (published) current.highDefinitionPreviews.value[media.locator.objectHandle]?.let {
+                            previewStore.markLoaded(handle, it)
+                        }
+                    }
+                    .onFailure { previewStore.markFailed(handle) }
+            }
+        }
+    }
+
+    fun toggleSelection(handle: Int) = selection.toggle(handle)
+    fun selectHandles(handles: Set<Int>) = selection.selectHandles(handles)
+    fun clearSelection() = selection.clear()
 
     fun reset() {
-        highDefinitionPreviewPrepareJob?.cancel()
-        highDefinitionPreviewPrepareJob = null
-        highDefinitionPreviewPausedSource = null
+        gallery = null
+        mediaByHandle = emptyMap()
+        _files.value = emptyList()
+        _objectInfoByHandle.value = emptyMap()
         _highDefinitionPreviewItems.value = emptyList()
-        browseModeController.reset()
-        filesController.reset()
-        thumbnailController.reset()
-        previewController.reset()
-        selectionController.clear()
+        thumbnailStore.clear()
+        previewStore.clear()
+        selection.clear()
+        _error.value = null
     }
 
-    suspend fun prepareGalleryLoadingForTransfer(cameraSource: CameraFileSource) {
-        sessionActor.enterTransferExclusive()
-        filesController.pauseForExclusiveOperation(cameraSource, reason = "transfer")
-        thumbnailController.pauseForExclusiveOperation(cameraSource, reason = "transfer")
-        previewController.pauseForExclusiveOperation(cameraSource, reason = "transfer")
-    }
-
-    fun resumeGalleryLoadingAfterTransfer(cameraSource: CameraFileSource) {
-        sessionActor.exitTransferExclusive()
-        if (browseModeState.value.mode != GalleryBrowseMode.HD_PREVIEW) {
-            filesController.resumeAfterExclusiveOperation(cameraSource, reason = "transfer")
-        }
-        thumbnailController.resumeAfterExclusiveOperation(cameraSource, reason = "transfer")
-        previewController.resumeAfterExclusiveOperation(
-            cameraSource = cameraSource,
-            reason = "transfer",
-            shouldResumeSequentialSession = browseModeState.value.mode == GalleryBrowseMode.HD_PREVIEW,
-        )
-    }
-
-    fun getSelectedFiles(): List<CameraFile> =
-        selectionController.selectedFiles(files.value)
+    private fun com.camtransfer.media.CameraMediaReference.toObjectInfo() = ObjectInfo(
+        handle = locator.objectHandle.toUInt().toInt(),
+        storageId = locator.storageID.toUInt().toInt(),
+        format = identity.format,
+        compressedSize = identity.size.coerceAtMost(UInt.MAX_VALUE.toLong()).toUInt().toInt(),
+        thumbFormat = 0,
+        thumbCompressedSize = 0,
+        thumbPixWidth = 0,
+        thumbPixHeight = 0,
+        imagePixWidth = 0,
+        imagePixHeight = 0,
+        parentObject = 0,
+        filename = identity.filename,
+        captureDate = identity.captureDate,
+    )
 }

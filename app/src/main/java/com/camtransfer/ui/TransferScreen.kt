@@ -57,12 +57,12 @@ import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
 import com.camtransfer.service.TransferHistoryPolicy
-import com.camtransfer.viewmodel.TransferViewModel
+import com.camtransfer.viewmodel.CameraRuntimeViewModel
 import java.nio.ByteBuffer
 
 @Composable
 fun TransferScreen(
-    viewModel: TransferViewModel,
+    viewModel: CameraRuntimeViewModel,
     onBack: () -> Unit,
     onClearDownloadCache: () -> Unit,
     onPauseDownloads: () -> Unit,

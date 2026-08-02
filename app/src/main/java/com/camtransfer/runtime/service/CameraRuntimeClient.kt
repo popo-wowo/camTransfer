@@ -9,6 +9,7 @@ import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeSnapshot
+import com.camtransfer.gallery.CameraGallerySession
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +29,8 @@ class CameraRuntimeClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
+    private val _gallerySession = MutableStateFlow<CameraGallerySession?>(null)
+    val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private var bound = false
     private var pendingBind: CompletableDeferred<Unit>? = null
@@ -38,6 +41,7 @@ class CameraRuntimeClient(
             binder = runtimeBinder
             bound = true
             scope.launch { runtimeBinder.runtime.snapshot.collect { _snapshot.value = it } }
+            scope.launch { runtimeBinder.runtime.gallerySession.collect { _gallerySession.value = it } }
             pendingBind?.complete(Unit)
             pendingBind = null
         }
@@ -46,6 +50,7 @@ class CameraRuntimeClient(
             binder = null
             bound = false
             _snapshot.value = CameraRuntimeSnapshot.initial()
+            _gallerySession.value = null
         }
     }
 

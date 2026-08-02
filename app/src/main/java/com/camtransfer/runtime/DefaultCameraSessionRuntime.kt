@@ -35,6 +35,9 @@ class DefaultCameraSessionRuntime(
     private val journal: RuntimeJournal,
     private val mutation: SessionMutationCoordinator,
     private val sink: DownloadSink,
+    private val pairNewCamera: suspend () -> String = {
+        error("camera pairing is not configured")
+    },
     private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(),
     private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal),
     private val clock: () -> Long = System::currentTimeMillis,
@@ -104,6 +107,10 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun execute(command: CameraRuntimeCommand): String? = when (command) {
+        CameraRuntimeCommand.PairAndConnect -> {
+            val cameraID = pairNewCamera()
+            connect(CameraRuntimeCommand.Connect(cameraID))
+        }
         is CameraRuntimeCommand.Connect -> connect(command)
         is CameraRuntimeCommand.Disconnect -> disconnect(command)
         is CameraRuntimeCommand.LoadGallery -> loadGallery(command)

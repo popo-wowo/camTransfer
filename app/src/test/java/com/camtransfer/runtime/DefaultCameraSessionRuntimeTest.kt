@@ -121,6 +121,34 @@ class DefaultCameraSessionRuntimeTest {
         runtime.close()
     }
 
+    @Test
+    fun pairAndConnectRunsPairingInsideRuntimeBeforeSessionMutation() = runBlocking {
+        val events = mutableListOf<String>()
+        val operations = FakeOperations()
+        val mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+            events += "open:${context.expectedCameraID}"
+            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+        })
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = mutation,
+            sink = NoOpSink,
+            pairNewCamera = {
+                events += "pair"
+                "camera-paired"
+            },
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair", "pair-new-camera"))
+
+        assertEquals(listOf("pair", "open:camera-paired"), events)
+        assertEquals(
+            "camera-paired",
+            (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity.cameraID,
+        )
+        runtime.close()
+    }
+
     private fun envelope(
         command: CameraRuntimeCommand,
         key: String,

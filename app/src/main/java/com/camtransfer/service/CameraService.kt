@@ -174,7 +174,6 @@ class CameraService(override val context: Context) : CameraFileSource {
         return runCatching {
             onStep(CameraConnectionStep.ConnectPtp)
             connection.connect(clientName = cameraVendorPtpClientName())
-            CameraSessionKeepAlive.start(context)
             onStep(CameraConnectionStep.LoadGallery)
             onStatus("正在读取相机照片数量")
             connection.loadCameraVendorGalleryObjectHandles()
@@ -184,7 +183,6 @@ class CameraService(override val context: Context) : CameraFileSource {
             true
         }.getOrElse { error ->
             if (CameraConnectionCancellationPolicy.shouldPropagate(error)) throw error
-            CameraSessionKeepAlive.stop(context)
             connection.disconnect()
             Log.d(TAG, "Existing camera PTP probe failed: ${error.message}")
             DiagnosticLog.append(context, TAG, "Existing camera PTP probe failed", error)
@@ -206,6 +204,14 @@ class CameraService(override val context: Context) : CameraFileSource {
         pairingService.confirmPairing(onStatus, onStep)
     }
 
+    internal suspend fun pairNewCameraForRuntime(): String {
+        pairWithCamera()
+        confirmPairing()
+        return requireNotNull(rememberedPairing()?.cameraId) {
+            "paired camera identity was not persisted"
+        }
+    }
+
     suspend fun refreshPairedCameraOnlineStatus(onStatus: (String) -> Unit = {}): Boolean {
         return galleryConnectionCoordinator.refreshRememberedCameraBleOnlineStatus(onStatus)
     }
@@ -214,12 +220,7 @@ class CameraService(override val context: Context) : CameraFileSource {
         onStatus: (String) -> Unit = {},
         onStep: (CameraConnectionStep) -> Unit = {},
     ) {
-        runCatching {
-            galleryConnectionCoordinator.connectToGallery(onStatus, onStep)
-            CameraSessionKeepAlive.start(context)
-        }.onFailure {
-            CameraSessionKeepAlive.stop(context)
-        }.getOrThrow()
+        galleryConnectionCoordinator.connectToGallery(onStatus, onStep)
     }
 
     internal fun runtimeSessionFactory(): CameraSessionFactory =
@@ -233,7 +234,6 @@ class CameraService(override val context: Context) : CameraFileSource {
 
     suspend fun resetGalleryConnectionBeforeRetry() {
         DiagnosticLog.append(context, TAG, "Reset gallery connection before retry")
-        CameraSessionKeepAlive.stop(context)
         connection.disconnect()
         wifiConnector.disconnect()
         handshake?.disconnect()
@@ -256,9 +256,6 @@ class CameraService(override val context: Context) : CameraFileSource {
             }
             DiagnosticLog.append(context, TAG, "Retrying camera WiFi/PTP without BLE activation")
             galleryConnectionCoordinator.connectWifiAndPtp(wifiConfigurations, onStatus, onStep)
-            CameraSessionKeepAlive.start(context)
-        }.onFailure {
-            CameraSessionKeepAlive.stop(context)
         }.getOrThrow()
     }
 
@@ -422,7 +419,6 @@ class CameraService(override val context: Context) : CameraFileSource {
 
     override suspend fun disconnect() {
         DiagnosticLog.append(context, TAG, "Disconnecting services")
-        CameraSessionKeepAlive.stop(context)
         connection.disconnect()
         wifiConnector.disconnect()
         handshake?.disconnect()

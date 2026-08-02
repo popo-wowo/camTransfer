@@ -92,7 +92,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
-import com.camtransfer.service.CameraFileSource
 import com.camtransfer.viewmodel.BrowseViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
