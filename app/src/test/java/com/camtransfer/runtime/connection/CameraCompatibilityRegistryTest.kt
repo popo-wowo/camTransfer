@@ -115,4 +115,49 @@ class CameraCompatibilityRegistryTest {
             )
         }
     }
+
+    @Test
+    fun explicitUnsupportedRuleResolvesWithoutThrowing() {
+        val rule = CameraCompatibilityRule(
+            id = "explicit-unsupported",
+            evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+            family = CameraCompatibilityFamily.X_HALF,
+            supportStatus = CameraSupportStatus.UNSUPPORTED,
+            provenance = CameraRuleProvenance("unsupported-matrix", "x-half-unverified"),
+            strategies = CameraConnectionStrategies.unsupported(),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(
+            CameraCompatibilityFacts(compatibilityFamily = CameraCompatibilityFamily.X_HALF),
+            CameraCompatibilityRegistry(1, 11, listOf(rule)),
+        )
+
+        assertEquals(CameraSupportStatus.UNSUPPORTED, decision.plan.supportStatus)
+        assertEquals(CameraConnectionStrategies.unsupported(), decision.plan.strategies())
+        assertEquals(listOf("explicit-unsupported"), decision.matchedRuleIds)
+    }
+
+    @Test
+    fun unsupportedRuleWithExecutableStrategiesFailsFast() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraCompatibilityRule(
+                id = "invalid-unsupported",
+                evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+                family = CameraCompatibilityFamily.RED,
+                supportStatus = CameraSupportStatus.UNSUPPORTED,
+                provenance = CameraRuleProvenance("test", "invalid-unsupported"),
+                strategies = CameraConnectionStrategies.baseline(),
+            )
+        }
+    }
 }
+
+private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
+    pairingStrategy,
+    activationStrategy,
+    ptpInitStrategy,
+    negotiationStrategy,
+    galleryBootstrapStrategy,
+    initialCatalogStrategy,
+    retryPolicy,
+)

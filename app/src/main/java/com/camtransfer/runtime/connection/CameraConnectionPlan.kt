@@ -134,7 +134,8 @@ data class CameraConnectionPlan(
                 ptpInitStrategy == PtpInitStrategyID.UNSUPPORTED &&
                 negotiationStrategy == SessionNegotiationStrategyID.UNSUPPORTED &&
                 galleryBootstrapStrategy == GalleryBootstrapStrategyID.UNSUPPORTED &&
-                initialCatalogStrategy == InitialCatalogStrategyID.UNSUPPORTED
+                initialCatalogStrategy == InitialCatalogStrategyID.UNSUPPORTED &&
+                retryPolicy == CameraConnectionRetryPolicy.UNSUPPORTED
             ) { "unsupported plans must use only unsupported strategies" }
         }
         if (revision == 1) {

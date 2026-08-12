@@ -145,6 +145,9 @@ class CameraConnectionExecutionStateTest {
         assertThrows(IllegalArgumentException::class.java) {
             CameraConnectionPlan.unsupported(1).copy(pairingStrategy = PairingStrategyID("unsafe"))
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionPlan.unsupported(1).copy(retryPolicy = CameraConnectionRetryPolicy.DEFAULT)
+        }
         assertEquals(CameraConnectionStrategies.unsupported(), CameraConnectionPlan.unsupported(1).strategies())
     }
 

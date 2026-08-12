@@ -65,6 +65,10 @@ class CameraCompatibilityRule(
         require(id.isNotBlank()) { "rule id must not be blank" }
         if (supportStatus != CameraSupportStatus.UNSUPPORTED) {
             require(strategies.isExecutable) { "supported rules require executable strategies" }
+        } else {
+            require(strategies == CameraConnectionStrategies.unsupported()) {
+                "unsupported rules must use only unsupported strategies and retry policy"
+            }
         }
         when (evidenceTier) {
             CameraCompatibilityEvidenceTier.FAMILY_BASELINE -> requireNotNull(family)
