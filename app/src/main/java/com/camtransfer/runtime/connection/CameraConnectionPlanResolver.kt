@@ -123,8 +123,12 @@ object CameraConnectionPlanResolver {
         if (facts.compatibilityFamily == null) add(CameraUnresolvedFact.COMPATIBILITY_FAMILY)
         if (facts.modelName == null) add(CameraUnresolvedFact.MODEL)
         if (facts.firmwareVersion == null) add(CameraUnresolvedFact.FIRMWARE)
-        val capabilityRules = registry.rules.filter {
-            it.requiredAdvertisedServices.isNotEmpty() || it.requiredDiscoveredCharacteristics.isNotEmpty()
+        val capabilityRules = registry.rules.filter { rule ->
+            (facts.compatibilityFamily == null || rule.family == null || rule.family == facts.compatibilityFamily) &&
+                (facts.modelName == null || rule.model == null || rule.model == facts.modelName) &&
+                (facts.firmwareVersion == null || rule.firmwareVersion == null ||
+                    rule.firmwareVersion == facts.firmwareVersion) &&
+                (rule.requiredAdvertisedServices.isNotEmpty() || rule.requiredDiscoveredCharacteristics.isNotEmpty())
         }
         if (capabilityRules.isNotEmpty() && capabilityRules.none { rule ->
                 facts.advertisedServices.containsAll(rule.requiredAdvertisedServices) &&

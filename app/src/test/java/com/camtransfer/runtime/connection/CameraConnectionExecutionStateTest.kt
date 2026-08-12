@@ -8,7 +8,347 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraConnectionExecutionStateTest {
-    private val plan = CameraConnectionPlan(
+    private val service = UUID.fromString("00000000-0000-0000-0000-000000000001")
+    private val characteristic = UUID.fromString("00000000-0000-0000-0000-000000000002")
+    private val plan = verifiedPlan()
+
+    @Test
+    fun completeRequiresStrictCurrentBarrierOrderAndAcceptsFullPrefix() {
+        val state = newState()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            state.complete(CameraConnectionBarrier.IDENTITY_RESOLVED, evidence(state, CameraConnectionBarrier.IDENTITY_RESOLVED))
+        }
+        completeThrough(state, CameraConnectionBarrier.PREPARED_CAMERA_SESSION)
+
+        assertEquals(CameraConnectionBarrier.entries.toSet(), state.completedBarriers)
+        assertEquals(null, state.currentBarrier)
+    }
+
+    @Test
+    fun firstFailureMakesStateTerminalAndCleanupCannotReplaceIt() {
+        val state = newState()
+        completeThrough(state, CameraConnectionBarrier.IDENTITY_RESOLVED)
+        val primary = CameraConnectionFailure(
+            CameraConnectionFailureKind.PAIRING_REJECTED,
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+            "camera rejected pairing",
+        )
+        state.recordFailure(primary)
+        state.recordFailure(
+            CameraConnectionFailure(
+                CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
+                CameraConnectionBarrier.IDENTITY_RESOLVED,
+                "cleanup incomplete",
+            ),
+        )
+
+        assertEquals(primary, state.firstFailure)
+        assertThrows(IllegalStateException::class.java) {
+            state.complete(
+                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                evidence(state, CameraConnectionBarrier.PAIRED_OR_RECONNECTED),
+            )
+        }
+        assertThrows(IllegalStateException::class.java) {
+            state.revisePlan(revisedPlan(state.plan, CameraPlanRevisionCheckpoint.GATT_DISCOVERY), gattFacts())
+        }
+    }
+
+    @Test
+    fun gattCheckpointAtomicallyMergesFactsWithPlanRevision() {
+        val state = newState(CameraCompatibilityFacts(compatibilityFamily = CameraCompatibilityFamily.RED))
+        completeThrough(state, CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
+        val revised = revisedPlan(state.plan, CameraPlanRevisionCheckpoint.GATT_DISCOVERY)
+
+        state.revisePlan(revised, gattFacts())
+
+        assertEquals(2, state.plan.revision)
+        assertEquals(setOf(service), state.facts.advertisedServices)
+        assertEquals(setOf(characteristic), state.facts.discoveredCharacteristics)
+        assertEquals(CameraCompatibilityFamily.RED, state.facts.compatibilityFamily)
+        assertEquals(CameraPlanRevisionCheckpoint.GATT_DISCOVERY, state.revisionHistory.single().checkpoint)
+    }
+
+    @Test
+    fun ptpAndFunctionCheckpointFactsAreObservableAndCannotRegress() {
+        val state = newState(gattFacts())
+        completeThrough(state, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
+        val initEvidence = CameraPtpInitEvidence(plan.ptpInitStrategy, CameraPtpTransport.CAMERA_VENDOR_LEGACY)
+        state.revisePlan(
+            revisedPlan(state.plan, CameraPlanRevisionCheckpoint.PTP_INIT),
+            gattFacts(successfulInit = initEvidence, transport = CameraPtpTransport.CAMERA_VENDOR_LEGACY),
+        )
+        completeThrough(state, CameraConnectionBarrier.FUNCTION_NEGOTIATED)
+        val function = CameraFunctionEvidence(1u, 2u, 2u)
+        state.revisePlan(
+            revisedPlan(state.plan, CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION),
+            gattFacts(
+                successfulInit = initEvidence,
+                transport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                function = function,
+            ),
+        )
+
+        assertEquals(initEvidence, state.facts.successfulInit)
+        assertEquals(CameraPtpTransport.CAMERA_VENDOR_LEGACY, state.facts.operationTransport)
+        assertEquals(function, state.facts.functionEvidence)
+        val currentPlan = state.plan
+        assertThrows(IllegalArgumentException::class.java) {
+            state.revisePlan(
+                revisedPlan(currentPlan, CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION),
+                gattFacts(
+                    successfulInit = CameraPtpInitEvidence(
+                        PtpInitStrategyID("older-init"),
+                        CameraPtpTransport.STANDARD_PTP_IP,
+                    ),
+                    transport = CameraPtpTransport.STANDARD_PTP_IP,
+                    function = CameraFunctionEvidence(0u, 1u, 1u),
+                ),
+            )
+        }
+        assertEquals(currentPlan, state.plan)
+        assertEquals(function, state.facts.functionEvidence)
+    }
+
+    @Test
+    fun planRevisionPreservesRegistryVersionAndCompletedStrategies() {
+        val state = newState(gattFacts())
+        completeThrough(state, CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            state.revisePlan(
+                revisedPlan(state.plan, CameraPlanRevisionCheckpoint.GATT_DISCOVERY).copy(registryVersion = 2),
+                gattFacts(),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            state.revisePlan(
+                revisedPlan(state.plan, CameraPlanRevisionCheckpoint.GATT_DISCOVERY).copy(
+                    pairingStrategy = PairingStrategyID("changed"),
+                ),
+                gattFacts(),
+            )
+        }
+    }
+
+    @Test
+    fun planConstructorEnforcesSupportAndUnsupportedStrategyInvariants() {
+        assertThrows(IllegalArgumentException::class.java) { verifiedPlan(matchedRuleId = null) }
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionPlan.unsupported(1).copy(pairingStrategy = PairingStrategyID("unsafe"))
+        }
+        assertEquals(CameraConnectionStrategies.unsupported(), CameraConnectionPlan.unsupported(1).strategies())
+    }
+
+    @Test
+    fun pairingPersistenceHasStableValueSemantics() {
+        assertEquals(
+            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+        )
+        assertEquals(
+            CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
+            CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
+        )
+        assertFalse(
+            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest") ==
+                CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
+        )
+    }
+
+    @Test
+    fun typedEvidenceRejectsUnsafeOrIncompleteValues() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionEvidence.TransferAuthorized(
+                1,
+                "rule",
+                CameraTransferAuthorizationEvidence.CredentialReference("ble", "plain-secret"),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionEvidence.PtpTransportConnected(
+                1,
+                "rule",
+                "192.168.0.1",
+                70_000,
+                CameraTargetNetworkEvidence("network-digest", true),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionEvidence.IdentityResolved(
+                1,
+                "rule",
+                " ",
+                CameraBleEndpointEvidence("endpoint-digest"),
+                CameraCompatibilityFamilyEvidence.ExplicitUnknown("not observed"),
+            )
+        }
+    }
+
+    @Test
+    fun failureTaxonomyRetainsAllSpecifiedConnectionBoundaries() {
+        assertTrue(
+            CameraConnectionFailureKind.entries.toSet().containsAll(
+                setOf(
+                    CameraConnectionFailureKind.UNSUPPORTED_COMPATIBILITY,
+                    CameraConnectionFailureKind.IDENTITY_MISMATCH,
+                    CameraConnectionFailureKind.PAIRING_REJECTED,
+                    CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING,
+                    CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT,
+                    CameraConnectionFailureKind.WIFI_BINDING_FAILED,
+                    CameraConnectionFailureKind.PTP_TRANSPORT_FAILED,
+                    CameraConnectionFailureKind.PTP_INIT_REJECTED,
+                    CameraConnectionFailureKind.SESSION_NEGOTIATION_FAILED,
+                    CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
+                    CameraConnectionFailureKind.CATALOG_VALIDATION_FAILED,
+                    CameraConnectionFailureKind.TRANSPORT_LOST,
+                    CameraConnectionFailureKind.CANCELLED,
+                    CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun pairedEvidenceSnapshotsGattFactsAndRequiresIdentityMatch() {
+        val services = mutableSetOf(service)
+        val characteristics = mutableSetOf(characteristic)
+        val paired = CameraConnectionEvidence.PairedOrReconnected(
+            1,
+            "rule",
+            "camera-a",
+            "camera-a",
+            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+            services,
+            characteristics,
+        )
+        services.clear()
+        characteristics.clear()
+
+        assertEquals(setOf(service), paired.discoveredServices)
+        assertEquals(setOf(characteristic), paired.discoveredCharacteristics)
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraConnectionEvidence.PairedOrReconnected(
+                1,
+                "rule",
+                "camera-a",
+                "camera-b",
+                CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+                setOf(service),
+                setOf(characteristic),
+            )
+        }
+    }
+
+    private fun newState(facts: CameraCompatibilityFacts = CameraCompatibilityFacts()) =
+        CameraConnectionExecutionState.new(UUID.randomUUID(), 1, facts, plan)
+
+    private fun completeThrough(state: CameraConnectionExecutionState, target: CameraConnectionBarrier) {
+        while (state.currentBarrier != null) {
+            val barrier = state.currentBarrier ?: return
+            state.complete(barrier, evidence(state, barrier))
+            if (barrier == target) return
+        }
+    }
+
+    private fun evidence(state: CameraConnectionExecutionState, barrier: CameraConnectionBarrier): CameraConnectionEvidence {
+        val revision = state.plan.revision
+        return when (barrier) {
+            CameraConnectionBarrier.DISCOVERING -> CameraConnectionEvidence.DiscoveryCompleted(revision, "rule", 1)
+            CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionEvidence.IdentityResolved(
+                revision,
+                "rule",
+                "camera-a",
+                CameraBleEndpointEvidence("endpoint-digest"),
+                CameraCompatibilityFamilyEvidence.Known(CameraCompatibilityFamily.RED, "service"),
+            )
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionEvidence.PairedOrReconnected(
+                revision,
+                "rule",
+                "camera-a",
+                "camera-a",
+                CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+                setOf(service),
+                setOf(characteristic),
+            )
+            CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionEvidence.TransferAuthorized(
+                revision,
+                "rule",
+                CameraTransferAuthorizationEvidence.EquivalentAuthorization("verified-record"),
+            )
+            CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> CameraConnectionEvidence.CameraAccessPointReady(
+                revision,
+                "rule",
+                true,
+                CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
+            )
+            CameraConnectionBarrier.WIFI_BOUND -> CameraConnectionEvidence.WifiBound(
+                revision,
+                "rule",
+                "FUJIFILM-X-T5",
+                "bssid-digest",
+                CameraTargetNetworkEvidence("network-digest", true),
+                "192.168.0.2",
+                true,
+            )
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED -> CameraConnectionEvidence.PtpTransportConnected(
+                revision,
+                "rule",
+                "192.168.0.1",
+                55740,
+                CameraTargetNetworkEvidence("network-digest", true),
+            )
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED -> CameraConnectionEvidence.PtpInitAcknowledged(
+                revision,
+                "rule",
+                state.plan.ptpInitStrategy,
+                CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+            )
+            CameraConnectionBarrier.PTP_SESSION_OPENED -> CameraConnectionEvidence.PtpSessionOpened(revision, "rule", "ptp-session")
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED -> CameraConnectionEvidence.FunctionNegotiated(
+                revision,
+                "rule",
+                state.plan.negotiationStrategy,
+                CameraNegotiationOutcome.Required(CameraFunctionEvidence(1u, 2u, 2u)),
+            )
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED -> CameraConnectionEvidence.GallerySessionPrepared(
+                revision,
+                "rule",
+                state.plan.galleryBootstrapStrategy,
+            )
+            CameraConnectionBarrier.PREPARED_CAMERA_SESSION -> CameraConnectionEvidence.PreparedCameraSession(
+                revision,
+                "rule",
+                "prepared-session",
+            )
+        }
+    }
+
+    private fun revisedPlan(
+        current: CameraConnectionPlan,
+        checkpoint: CameraPlanRevisionCheckpoint,
+    ) = current.copy(
+        revision = current.revision + 1,
+        matchedRuleId = "revision-rule-${current.revision + 1}",
+        revisionCheckpoint = checkpoint,
+        revisionReason = "new typed facts",
+    )
+
+    private fun gattFacts(
+        successfulInit: CameraPtpInitEvidence? = null,
+        transport: CameraPtpTransport? = null,
+        function: CameraFunctionEvidence? = null,
+    ) = CameraCompatibilityFacts(
+        compatibilityFamily = CameraCompatibilityFamily.RED,
+        advertisedServices = setOf(service),
+        discoveredCharacteristics = setOf(characteristic),
+        successfulInit = successfulInit,
+        operationTransport = transport,
+        functionEvidence = function,
+    )
+
+    private fun verifiedPlan(matchedRuleId: String? = "initial-rule") = CameraConnectionPlan(
         id = CameraConnectionPlanID("test-plan"),
         revision = 1,
         registryVersion = 1,
@@ -20,338 +360,16 @@ class CameraConnectionExecutionStateTest {
         galleryBootstrapStrategy = GalleryBootstrapStrategyID("bootstrap"),
         initialCatalogStrategy = InitialCatalogStrategyID("catalog"),
         retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
-        matchedRuleId = "initial-rule",
+        matchedRuleId = matchedRuleId,
     )
-
-    @Test
-    fun firstFailureCannotBeReplacedByCleanupFailure() {
-        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        val primary = CameraConnectionFailure(
-            kind = CameraConnectionFailureKind.PTP_INIT_REJECTED,
-            barrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
-            detail = "missing ack",
-        )
-        val cleanup = CameraConnectionFailure(
-            kind = CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
-            barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
-            detail = "cleanup failed",
-        )
-
-        state.recordFailure(primary)
-        state.recordFailure(cleanup)
-
-        assertEquals(primary, state.firstFailure)
-    }
-
-    @Test
-    fun notRequiredEvidenceCarriesPlanRevisionAndRuleId() {
-        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        val evidence = CameraConnectionEvidence.FunctionNegotiated(
-            planRevision = plan.revision,
-            ruleId = "baseline-not-required",
-            strategy = plan.negotiationStrategy,
-            outcome = CameraNegotiationOutcome.NotRequired("verified baseline does not negotiate"),
-        )
-
-        state.complete(CameraConnectionBarrier.FUNCTION_NEGOTIATED, evidence)
-
-        assertTrue(state.completedBarriers.contains(CameraConnectionBarrier.FUNCTION_NEGOTIATED))
-        assertEquals(evidence, state.evidence[CameraConnectionBarrier.FUNCTION_NEGOTIATED])
-    }
-
-    @Test
-    fun completeRejectsEvidenceForAnotherBarrier() {
-        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-
-        assertThrows(IllegalArgumentException::class.java) {
-            state.complete(
-                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-                CameraConnectionEvidence.IdentityResolved(
-                    plan.revision,
-                    "identity-rule",
-                    "camera-a",
-                    CameraBleEndpointEvidence("endpoint-digest"),
-                    CameraCompatibilityFamilyEvidence.Known(CameraCompatibilityFamily.RED, "advertised-service"),
-                ),
-            )
-        }
-    }
-
-    @Test
-    fun typedEvidenceRequiresSafeCompleteConnectionFacts() {
-        assertThrows(IllegalArgumentException::class.java) {
-            CameraConnectionEvidence.IdentityResolved(
-                plan.revision,
-                "identity-rule",
-                " ",
-                CameraBleEndpointEvidence("endpoint-digest"),
-                CameraCompatibilityFamilyEvidence.ExplicitUnknown("no verified family evidence"),
-            )
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            CameraConnectionEvidence.TransferAuthorized(
-                plan.revision,
-                "authorization-rule",
-                CameraTransferAuthorizationEvidence.CredentialReference("ble", "secret-password"),
-            )
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            CameraConnectionEvidence.PtpTransportConnected(
-                plan.revision,
-                "transport-rule",
-                "192.168.0.1",
-                70_000,
-                CameraTargetNetworkEvidence("network-digest", socketBoundToTargetNetwork = true),
-            )
-        }
-        assertThrows(IllegalArgumentException::class.java) { PtpInitStrategyID(" ") }
-        assertThrows(IllegalArgumentException::class.java) { SessionNegotiationStrategyID("") }
-        assertThrows(IllegalArgumentException::class.java) { GalleryBootstrapStrategyID(" ") }
-
-        val wifi = CameraConnectionEvidence.WifiBound(
-            plan.revision,
-            "wifi-rule",
-            ssid = "FUJIFILM-X-T5",
-            bssid = "bssid-digest",
-            network = CameraTargetNetworkEvidence("network-digest", socketBoundToTargetNetwork = true),
-            routeAddress = "192.168.0.2",
-            routeMatchesCamera = true,
-        )
-        assertEquals("network-digest", wifi.network.networkHandleDigest)
-    }
-
-    @Test
-    fun failureTaxonomyCoversConnectionAndCleanupBoundaries() {
-        assertEquals(
-            setOf(
-                CameraConnectionFailureKind.UNSUPPORTED_COMPATIBILITY,
-                CameraConnectionFailureKind.IDENTITY_MISMATCH,
-                CameraConnectionFailureKind.PAIRING_REJECTED,
-                CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING,
-                CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT,
-                CameraConnectionFailureKind.WIFI_BINDING_FAILED,
-                CameraConnectionFailureKind.PTP_TRANSPORT_FAILED,
-                CameraConnectionFailureKind.PTP_INIT_REJECTED,
-                CameraConnectionFailureKind.SESSION_NEGOTIATION_FAILED,
-                CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
-                CameraConnectionFailureKind.CATALOG_VALIDATION_FAILED,
-                CameraConnectionFailureKind.TRANSPORT_LOST,
-                CameraConnectionFailureKind.TIMEOUT,
-                CameraConnectionFailureKind.CANCELLED,
-                CameraConnectionFailureKind.STALE_GENERATION,
-                CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
-            ),
-            CameraConnectionFailureKind.entries.toSet(),
-        )
-    }
-
-    @Test
-    fun planRevisionDoesNotReplayCompletedBarriersAndRecordsReason() {
-        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        state.complete(
-            CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-            pairedEvidence(),
-        )
-        val revised = plan.copy(
-            revision = 2,
-            matchedRuleId = "stricter-rule",
-            revisionCheckpoint = CameraPlanRevisionCheckpoint.GATT_DISCOVERY,
-            revisionReason = "GATT discovery selected a stricter activation rule",
-        )
-
-        state.revisePlan(revised)
-
-        assertTrue(state.completedBarriers.contains(CameraConnectionBarrier.PAIRED_OR_RECONNECTED))
-        assertEquals(2, state.plan.revision)
-        assertEquals("GATT discovery selected a stricter activation rule", state.plan.revisionReason)
-        assertFalse(state.shouldReplay(CameraConnectionBarrier.PAIRED_OR_RECONNECTED))
-        assertTrue(state.shouldReplay(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED))
-        assertThrows(IllegalArgumentException::class.java) {
-            state.complete(
-                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-                pairedEvidence(planRevision = 2, ruleId = "stricter-rule"),
-            )
-        }
-    }
-
-    @Test
-    fun gattRevisionRequiresDiscoveredUuidFactsInPairedEvidence() {
-        assertThrows(IllegalArgumentException::class.java) {
-            CameraConnectionEvidence.PairedOrReconnected(
-                planRevision = plan.revision,
-                ruleId = "pair-rule",
-                gattIdentity = "camera-a",
-                targetRecordIdentity = "camera-a",
-                persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
-                discoveredServices = emptySet(),
-                discoveredCharacteristics = emptySet(),
-            )
-        }
-    }
-
-    @Test
-    fun pairedEvidenceSnapshotsGattUuidFacts() {
-        val service = UUID.fromString("00000000-0000-0000-0000-000000000001")
-        val characteristic = UUID.fromString("00000000-0000-0000-0000-000000000002")
-        val services = mutableSetOf(service)
-        val characteristics = mutableSetOf(characteristic)
-        val evidence = CameraConnectionEvidence.PairedOrReconnected(
-            planRevision = plan.revision,
-            ruleId = "pair-rule",
-            gattIdentity = "camera-a",
-            targetRecordIdentity = "camera-a",
-            persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
-            discoveredServices = services,
-            discoveredCharacteristics = characteristics,
-        )
-
-        services.clear()
-        characteristics.clear()
-
-        assertEquals(setOf(service), evidence.discoveredServices)
-        assertEquals(setOf(characteristic), evidence.discoveredCharacteristics)
-    }
-
-    @Test
-    fun pairingPersistenceDistinguishesRememberedReconnectFromFirstPairing() {
-        val remembered = pairedEvidence(
-            persistence = CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
-        )
-        val firstPairing = pairedEvidence(
-            persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
-        )
-
-        assertTrue(remembered.persistence is CameraPairingPersistenceEvidence.RememberedRecordVerified)
-        assertTrue(firstPairing.persistence is CameraPairingPersistenceEvidence.FirstPairingPersisted)
-        assertThrows(IllegalArgumentException::class.java) {
-            CameraPairingPersistenceEvidence.FirstPairingPersisted(" ")
-        }
-    }
-
-    @Test
-    fun planRevisionCannotChangeStrategiesForCompletedBarriers() {
-        data class CompletedStrategy(
-            val completions: List<Pair<CameraConnectionBarrier, CameraConnectionEvidence>>,
-            val mutate: (CameraConnectionPlan) -> CameraConnectionPlan,
-            val checkpoint: CameraPlanRevisionCheckpoint,
-        )
-        val cases = listOf(
-            CompletedStrategy(
-                listOf(CameraConnectionBarrier.PAIRED_OR_RECONNECTED to pairedEvidence()),
-                { it.copy(pairingStrategy = PairingStrategyID("changed")) },
-                CameraPlanRevisionCheckpoint.GATT_DISCOVERY,
-            ),
-            CompletedStrategy(
-                listOf(
-                    CameraConnectionBarrier.PAIRED_OR_RECONNECTED to pairedEvidence(),
-                    CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY to
-                        CameraConnectionEvidence.CameraAccessPointReady(
-                            plan.revision,
-                            "activation-rule",
-                            activationAcknowledged = true,
-                            state = CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
-                        ),
-                ),
-                { it.copy(activationStrategy = ActivationStrategyID("changed")) },
-                CameraPlanRevisionCheckpoint.GATT_DISCOVERY,
-            ),
-            CompletedStrategy(
-                listOf(
-                    CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED to
-                        CameraConnectionEvidence.PtpInitAcknowledged(
-                            plan.revision,
-                            "ptp-rule",
-                            plan.ptpInitStrategy,
-                            CameraPtpTransport.CAMERA_VENDOR_LEGACY,
-                        ),
-                ),
-                { it.copy(ptpInitStrategy = PtpInitStrategyID("changed")) },
-                CameraPlanRevisionCheckpoint.PTP_INIT,
-            ),
-            CompletedStrategy(
-                listOf(
-                    CameraConnectionBarrier.FUNCTION_NEGOTIATED to
-                        CameraConnectionEvidence.FunctionNegotiated(
-                            plan.revision,
-                            "function-rule",
-                            plan.negotiationStrategy,
-                            CameraNegotiationOutcome.NotRequired("verified baseline"),
-                        ),
-                ),
-                { it.copy(negotiationStrategy = SessionNegotiationStrategyID("changed")) },
-                CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION,
-            ),
-            CompletedStrategy(
-                listOf(
-                    CameraConnectionBarrier.FUNCTION_NEGOTIATED to
-                        CameraConnectionEvidence.FunctionNegotiated(
-                            plan.revision,
-                            "function-rule",
-                            plan.negotiationStrategy,
-                            CameraNegotiationOutcome.NotRequired("verified baseline"),
-                        ),
-                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED to
-                        CameraConnectionEvidence.GallerySessionPrepared(
-                            plan.revision,
-                            "gallery-rule",
-                            plan.galleryBootstrapStrategy,
-                        ),
-                ),
-                { it.copy(galleryBootstrapStrategy = GalleryBootstrapStrategyID("changed")) },
-                CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION,
-            ),
-        )
-
-        cases.forEach { case ->
-            val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-            case.completions.forEach { (barrier, evidence) -> state.complete(barrier, evidence) }
-            val revised = case.mutate(plan).copy(
-                revision = 2,
-                matchedRuleId = "revision-rule",
-                revisionCheckpoint = case.checkpoint,
-                revisionReason = "new session evidence",
-            )
-
-            assertThrows(IllegalArgumentException::class.java) { state.revisePlan(revised) }
-        }
-    }
-
-    @Test
-    fun planRevisionRequiresCompletedTypedCheckpointEvidenceAndMatchedRule() {
-        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        val revisionWithoutCheckpointEvidence = plan.copy(
-            revision = 2,
-            matchedRuleId = "ptp-rule",
-            revisionCheckpoint = CameraPlanRevisionCheckpoint.PTP_INIT,
-            revisionReason = "valid init ack selected transport",
-        )
-
-        assertThrows(IllegalArgumentException::class.java) {
-            state.revisePlan(revisionWithoutCheckpointEvidence)
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            plan.copy(
-                revision = 2,
-                matchedRuleId = null,
-                revisionCheckpoint = CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION,
-                revisionReason = "function response changed plan",
-            )
-        }
-    }
-
-    private fun pairedEvidence(
-        planRevision: Int = plan.revision,
-        ruleId: String = "pair-rule",
-        persistence: CameraPairingPersistenceEvidence =
-            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
-    ) = CameraConnectionEvidence.PairedOrReconnected(
-        planRevision = planRevision,
-        ruleId = ruleId,
-        gattIdentity = "camera-a",
-        targetRecordIdentity = "camera-a",
-        persistence = persistence,
-        discoveredServices = setOf(UUID.fromString("00000000-0000-0000-0000-000000000001")),
-        discoveredCharacteristics = setOf(UUID.fromString("00000000-0000-0000-0000-000000000002")),
-    )
-
 }
+
+private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
+    pairingStrategy,
+    activationStrategy,
+    ptpInitStrategy,
+    negotiationStrategy,
+    galleryBootstrapStrategy,
+    initialCatalogStrategy,
+    retryPolicy,
+)

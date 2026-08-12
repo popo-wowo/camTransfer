@@ -115,6 +115,18 @@ data class CameraConnectionPlan(
     init {
         require(revision > 0) { "plan revision must be positive" }
         require(registryVersion > 0) { "registryVersion must be positive" }
+        if (supportStatus == CameraSupportStatus.VERIFIED || supportStatus == CameraSupportStatus.EXPERIMENTAL) {
+            require(!matchedRuleId.isNullOrBlank()) { "supported plans must record a matched rule" }
+        }
+        if (supportStatus == CameraSupportStatus.UNSUPPORTED) {
+            require(pairingStrategy == PairingStrategyID.UNSUPPORTED &&
+                activationStrategy == ActivationStrategyID.UNSUPPORTED &&
+                ptpInitStrategy == PtpInitStrategyID.UNSUPPORTED &&
+                negotiationStrategy == SessionNegotiationStrategyID.UNSUPPORTED &&
+                galleryBootstrapStrategy == GalleryBootstrapStrategyID.UNSUPPORTED &&
+                initialCatalogStrategy == InitialCatalogStrategyID.UNSUPPORTED
+            ) { "unsupported plans must use only unsupported strategies" }
+        }
         if (revision == 1) {
             require(revisionCheckpoint == null) { "initial plan must not have a revision checkpoint" }
         } else {

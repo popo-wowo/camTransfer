@@ -83,6 +83,40 @@ class CameraConnectionPlanResolverTest {
     }
 
     @Test
+    fun unrelatedFamilyCapabilityRuleCannotClearGattUnresolved() {
+        val legacyCharacteristic = UUID.fromString("00000000-0000-0000-0000-000000000003")
+        val registry = CameraCompatibilityRegistry(
+            schemaVersion = 1,
+            version = 10,
+            rules = listOf(
+                rule(
+                    "red-gatt",
+                    CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+                    family = CameraCompatibilityFamily.RED,
+                    requiredChars = setOf(characteristic),
+                    strategy = "red",
+                ),
+                rule(
+                    "legacy-gatt",
+                    CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+                    family = CameraCompatibilityFamily.LEGACY,
+                    requiredChars = setOf(legacyCharacteristic),
+                    strategy = "legacy",
+                ),
+            ),
+        )
+        val facts = CameraCompatibilityFacts(
+            compatibilityFamily = CameraCompatibilityFamily.RED,
+            advertisedServices = setOf(service),
+            discoveredCharacteristics = setOf(legacyCharacteristic),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(facts, registry)
+
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES))
+    }
+
+    @Test
     fun conflictingHighestPriorityRulesResolveSafeUnsupportedWithAmbiguityMetadata() {
         val verified = rule(
             "gatt-verified",

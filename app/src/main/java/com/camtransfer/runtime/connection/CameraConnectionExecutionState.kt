@@ -15,7 +15,7 @@ data class CameraPlanRevisionRecord(
 class CameraConnectionExecutionState private constructor(
     val connectionSessionID: UUID,
     val generation: Long,
-    val facts: CameraCompatibilityFacts,
+    facts: CameraCompatibilityFacts,
     plan: CameraConnectionPlan,
 ) {
     private val completed = linkedSetOf<CameraConnectionBarrier>()
@@ -23,6 +23,8 @@ class CameraConnectionExecutionState private constructor(
     private val revisions = mutableListOf<CameraPlanRevisionRecord>()
 
     var plan: CameraConnectionPlan = plan
+        private set
+    var facts: CameraCompatibilityFacts = facts
         private set
     val completedBarriers: Set<CameraConnectionBarrier>
         get() = completed.toSet()
@@ -36,6 +38,8 @@ class CameraConnectionExecutionState private constructor(
         get() = revisions.toList()
 
     fun complete(barrier: CameraConnectionBarrier, barrierEvidence: CameraConnectionEvidence) {
+        check(firstFailure == null) { "failed connection state is terminal" }
+        require(barrier == currentBarrier) { "barriers must complete in strict order" }
         require(barrier !in completed) { "completed barriers must not be replayed" }
         require(barrierEvidence.barrier == barrier) { "evidence must match completed barrier" }
         require(barrierEvidence.planRevision == plan.revision) { "evidence plan revision must match current plan" }
@@ -67,8 +71,13 @@ class CameraConnectionExecutionState private constructor(
         if (firstFailure == null) firstFailure = failure
     }
 
-    fun revisePlan(revisedPlan: CameraConnectionPlan) {
+    fun revisePlan(
+        revisedPlan: CameraConnectionPlan,
+        newFacts: CameraCompatibilityFacts,
+    ) {
+        check(firstFailure == null) { "failed connection state is terminal" }
         require(revisedPlan.id == plan.id) { "plan revision must retain plan id" }
+        require(revisedPlan.registryVersion == plan.registryVersion) { "plan revision must retain registry version" }
         require(revisedPlan.revision > plan.revision) { "plan revision must increase" }
         val checkpoint = requireNotNull(revisedPlan.revisionCheckpoint) {
             "plan revision must record a checkpoint"
@@ -81,6 +90,7 @@ class CameraConnectionExecutionState private constructor(
         require(requiredBarrier in completed && evidenceByBarrier[requiredBarrier] != null) {
             "plan revision checkpoint requires completed typed evidence"
         }
+        val mergedFacts = facts.mergeMonotonically(newFacts)
         when (checkpoint) {
             CameraPlanRevisionCheckpoint.GATT_DISCOVERY -> {
                 val evidence = evidenceByBarrier[requiredBarrier] as? CameraConnectionEvidence.PairedOrReconnected
@@ -88,13 +98,27 @@ class CameraConnectionExecutionState private constructor(
                     evidence.discoveredServices.isNotEmpty() &&
                     evidence.discoveredCharacteristics.isNotEmpty()
                 ) { "GATT revision requires discovered service and characteristic facts" }
+                require(mergedFacts.advertisedServices.containsAll(evidence.discoveredServices) &&
+                    mergedFacts.discoveredCharacteristics.containsAll(evidence.discoveredCharacteristics)
+                ) { "GATT revision facts must include checkpoint UUID evidence" }
             }
-            CameraPlanRevisionCheckpoint.PTP_INIT -> require(
-                evidenceByBarrier[requiredBarrier] is CameraConnectionEvidence.PtpInitAcknowledged,
-            ) { "PTP INIT revision requires typed acknowledgement evidence" }
-            CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION -> require(
-                evidenceByBarrier[requiredBarrier] is CameraConnectionEvidence.FunctionNegotiated,
-            ) { "function revision requires typed negotiation evidence" }
+            CameraPlanRevisionCheckpoint.PTP_INIT -> {
+                val evidence = evidenceByBarrier[requiredBarrier] as? CameraConnectionEvidence.PtpInitAcknowledged
+                require(evidence != null) { "PTP INIT revision requires typed acknowledgement evidence" }
+                require(mergedFacts.successfulInit == CameraPtpInitEvidence(evidence.strategy, evidence.transport) &&
+                    mergedFacts.operationTransport == evidence.transport
+                ) { "PTP INIT revision facts must match acknowledgement evidence" }
+            }
+            CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION -> {
+                val evidence = evidenceByBarrier[requiredBarrier] as? CameraConnectionEvidence.FunctionNegotiated
+                require(evidence != null) { "function revision requires typed negotiation evidence" }
+                val outcome = evidence.outcome
+                if (outcome is CameraNegotiationOutcome.Required) {
+                    require(mergedFacts.functionEvidence == outcome.evidence) {
+                        "function revision facts must match negotiation evidence"
+                    }
+                }
+            }
         }
         requireCompletedStrategiesUnchanged(revisedPlan)
         val matchedRuleId = requireNotNull(revisedPlan.matchedRuleId).takeIf { it.isNotBlank() }
@@ -110,6 +134,7 @@ class CameraConnectionExecutionState private constructor(
             previousStrategies = plan.strategies(),
             newStrategies = revisedPlan.strategies(),
         )
+        facts = mergedFacts
         plan = revisedPlan
         currentBarrier = CameraConnectionBarrier.entries.firstOrNull { it !in completed }
     }
@@ -166,3 +191,22 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     initialCatalog = initialCatalogStrategy,
     retryPolicy = retryPolicy,
 )
+
+private fun CameraCompatibilityFacts.mergeMonotonically(
+    newer: CameraCompatibilityFacts,
+): CameraCompatibilityFacts = CameraCompatibilityFacts(
+    compatibilityFamily = mergeFact("compatibility family", compatibilityFamily, newer.compatibilityFamily),
+    modelName = mergeFact("model", modelName, newer.modelName),
+    firmwareVersion = mergeFact("firmware", firmwareVersion, newer.firmwareVersion),
+    advertisedServices = advertisedServices + newer.advertisedServices,
+    discoveredCharacteristics = discoveredCharacteristics + newer.discoveredCharacteristics,
+    successfulInit = mergeFact("successful INIT", successfulInit, newer.successfulInit),
+    operationTransport = mergeFact("operation transport", operationTransport, newer.operationTransport),
+    functionEvidence = mergeFact("function evidence", functionEvidence, newer.functionEvidence),
+)
+
+private fun <T> mergeFact(name: String, current: T?, newer: T?): T? {
+    if (newer == null) return current
+    require(current == null || current == newer) { "$name fact must not regress or conflict" }
+    return newer
+}
