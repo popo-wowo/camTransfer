@@ -9,6 +9,28 @@ import org.junit.Test
 
 class CameraCompatibilityRegistryTest {
     @Test
+    fun bootstrapRuleMatchesOnlyBeforeGattFactsAndUnknownPostGattFailsClosed() {
+        val bootstrap = CameraCompatibilityRule(
+            id = "bootstrap",
+            evidenceTier = CameraCompatibilityEvidenceTier.BOOTSTRAP,
+            bootstrapOnly = true,
+            supportStatus = CameraSupportStatus.EXPERIMENTAL,
+            provenance = CameraRuleProvenance("test", "pre-gatt-only"),
+            strategies = CameraConnectionStrategies.baseline(),
+        )
+        val registry = CameraCompatibilityRegistry(1, 1, listOf(bootstrap))
+
+        assertEquals(
+            CameraSupportStatus.EXPERIMENTAL,
+            CameraConnectionPlanResolver.resolve(CameraCompatibilityFacts(bootstrap = true), registry).plan.supportStatus,
+        )
+        assertEquals(
+            CameraSupportStatus.UNSUPPORTED,
+            CameraConnectionPlanResolver.resolve(CameraCompatibilityFacts(bootstrap = false), registry).plan.supportStatus,
+        )
+    }
+
+    @Test
     fun registryIsVersionedReadOnlyAndKeepsRuleProvenance() {
         val rule = CameraCompatibilityRule(
             id = "family-red-baseline",

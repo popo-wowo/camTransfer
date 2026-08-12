@@ -24,6 +24,7 @@ import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.DefaultCameraSessionRuntime
 import com.camtransfer.runtime.SessionMutationCoordinator
+import com.camtransfer.media.wifi.VendorWifiCameraSessionFactory
 import com.camtransfer.service.CameraService
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,9 @@ class CameraRuntimeService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         val cameraService = CameraService(applicationContext)
+        val sessionFactory = VendorWifiCameraSessionFactory.production(
+            cameraService.productionConnectionPrimitives(),
+        )
         database = Room.databaseBuilder(
             applicationContext,
             CamTransferDatabase::class.java,
@@ -54,7 +58,7 @@ class CameraRuntimeService : LifecycleService() {
         ).addMigrations(CamTransferDatabase.MIGRATION_1_2).build()
         runtime = DefaultCameraSessionRuntime(
             journal = RoomRuntimeJournal(database),
-            mutation = SessionMutationCoordinator(cameraService.runtimeSessionFactory()),
+            mutation = SessionMutationCoordinator(sessionFactory),
             sink = MediaStoreDownloadSink(applicationContext),
             pairNewCamera = cameraService::pairNewCameraForRuntime,
         )

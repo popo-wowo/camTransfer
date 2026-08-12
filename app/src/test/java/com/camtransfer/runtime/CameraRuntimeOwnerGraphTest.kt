@@ -53,5 +53,61 @@ class CameraRuntimeOwnerGraphTest {
             }
     }
 
+    @Test
+    fun runtimeServiceBuildsTheOnlyProductionConnectionGraph() {
+        val runtimeService = source("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt")
+
+        assertTrue(runtimeService.contains("VendorWifiCameraSessionFactory.production("))
+        assertTrue(runtimeService.contains("SessionMutationCoordinator(sessionFactory)"))
+        assertFalse(runtimeService.contains("runtimeSessionFactory()"))
+
+        val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
+        assertTrue(factory.contains("initialFacts = CameraCompatibilityFacts(bootstrap = true)"))
+        assertTrue(factory.contains("CameraCompatibilityEvidenceTier.BOOTSTRAP"))
+        assertTrue(factory.contains("bootstrapOnly = true"))
+        assertTrue(factory.contains("CameraVendorBleProfile.LEGACY_PAIR_SERVICE"))
+        assertTrue(factory.contains("CameraVendorBleProfile.MODERN_PAIR_SERVICE"))
+        assertFalse(factory.contains("compatibilityFamily = CameraCompatibilityFamily.LEGACY"))
+    }
+
+    @Test
+    fun legacyConnectionOwnersAreDeletedAndCameraServiceIsFactsFacadeOnly() {
+        listOf(
+            "src/main/java/com/camtransfer/service/connection/CameraGalleryConnectionCoordinator.kt",
+            "src/main/java/com/camtransfer/service/connection/CameraGalleryConnectionService.kt",
+            "src/main/java/com/camtransfer/service/connection/CameraGalleryConnectionStepRunner.kt",
+            "src/main/java/com/camtransfer/service/connection/CameraGalleryConnectionSteps.kt",
+        ).forEach { path -> assertFalse("legacy production owner remains: $path", File(path).exists()) }
+
+        val cameraService = source("src/main/java/com/camtransfer/service/CameraService.kt")
+        listOf(
+            "connectExistingCameraWifiToGallery",
+            "connectPairedCameraToGallery",
+            "retryCameraWifiToGallery",
+            "loadCameraVendorGalleryObjectHandles",
+            "connection.connect(",
+            "CameraGalleryConnectionCoordinator",
+        ).forEach { forbidden ->
+            assertFalse("CameraService retains production bypass: $forbidden", cameraService.contains(forbidden))
+        }
+        assertTrue(cameraService.contains("productionConnectionPrimitives()"))
+        assertFalse(cameraService.contains(": CameraFileSource"))
+        assertFalse(cameraService.contains("override suspend fun listFiles"))
+        assertFalse(cameraService.contains("fun getFileStream"))
+    }
+
+    @Test
+    fun catalogStartupIsRuntimeOwnedAndAbsentFromConnectionGraph() {
+        val runtime = source("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt")
+        val orchestrator = source("src/main/java/com/camtransfer/runtime/connection/CameraConnectionOrchestrator.kt")
+        val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
+
+        assertTrue(runtime.contains("is CameraRuntimeCommand.LoadGallery -> loadGallery(command)"))
+        assertTrue(runtime.contains("catalogRuntime.query(session.catalogGateway"))
+        assertFalse(orchestrator.contains("loadCameraVendorGalleryObjectHandles"))
+        assertFalse(orchestrator.contains("catalogRuntime"))
+        assertFalse(factory.contains("loadCameraVendorGalleryObjectHandles"))
+    }
+
     private fun source(path: String): String = File(path).readText()
 }

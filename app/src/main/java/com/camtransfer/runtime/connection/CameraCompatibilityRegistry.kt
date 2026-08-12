@@ -9,6 +9,7 @@ enum class CameraSupportStatus {
 }
 
 enum class CameraCompatibilityEvidenceTier(val priority: Int) {
+    BOOTSTRAP(0),
     FAMILY_BASELINE(1),
     VERIFIED_MODEL(2),
     VERIFIED_FIRMWARE(3),
@@ -27,6 +28,7 @@ data class CameraRuleProvenance(
 }
 
 enum class CameraRuleRejectionReason {
+    BOOTSTRAP_PHASE,
     FAMILY,
     MODEL,
     FIRMWARE,
@@ -44,6 +46,7 @@ enum class CameraRuleRejectionReason {
 class CameraCompatibilityRule(
     val id: String,
     val evidenceTier: CameraCompatibilityEvidenceTier,
+    val bootstrapOnly: Boolean = false,
     val family: CameraCompatibilityFamily? = null,
     val model: String? = null,
     val firmwareVersion: String? = null,
@@ -71,6 +74,7 @@ class CameraCompatibilityRule(
             }
         }
         when (evidenceTier) {
+            CameraCompatibilityEvidenceTier.BOOTSTRAP -> Unit
             CameraCompatibilityEvidenceTier.FAMILY_BASELINE -> requireNotNull(family)
             CameraCompatibilityEvidenceTier.VERIFIED_MODEL -> require(!model.isNullOrBlank())
             CameraCompatibilityEvidenceTier.VERIFIED_FIRMWARE -> require(!firmwareVersion.isNullOrBlank())
@@ -87,6 +91,7 @@ class CameraCompatibilityRule(
     fun matches(facts: CameraCompatibilityFacts): Boolean = rejectionReasons(facts).isEmpty()
 
     fun rejectionReasons(facts: CameraCompatibilityFacts): Set<CameraRuleRejectionReason> = buildSet {
+        if (bootstrapOnly && !facts.bootstrap) add(CameraRuleRejectionReason.BOOTSTRAP_PHASE)
         if (family != null && family != facts.compatibilityFamily) add(CameraRuleRejectionReason.FAMILY)
         if (model != null && model != facts.modelName) add(CameraRuleRejectionReason.MODEL)
         if (firmwareVersion != null && firmwareVersion != facts.firmwareVersion) {

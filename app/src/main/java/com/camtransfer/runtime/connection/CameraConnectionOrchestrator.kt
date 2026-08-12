@@ -661,6 +661,7 @@ class CameraConnectionOrchestrator(
         operationTransport: CameraPtpTransport? = executionState.facts.operationTransport,
         functionEvidence: CameraFunctionEvidence? = executionState.facts.functionEvidence,
     ) = CameraCompatibilityFacts(
+        bootstrap = false,
         compatibilityFamily = executionState.facts.compatibilityFamily,
         modelName = executionState.facts.modelName,
         firmwareVersion = executionState.facts.firmwareVersion,

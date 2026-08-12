@@ -10,33 +10,26 @@ import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
 import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.ble.CameraVendorConnectedDeviceNameStore
-import com.camtransfer.model.CameraFile
-import com.camtransfer.model.TransferDownloadMode
-import com.camtransfer.media.wifi.VendorWifiCameraSessionFactory
+import com.camtransfer.media.wifi.VendorWifiProductionConnectionPrimitives
 import com.camtransfer.protocol.CameraVendorPtpIdentityPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
-import com.camtransfer.service.connection.CameraGalleryConnectionCoordinator
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.service.pairing.CameraPairingService
-import com.camtransfer.runtime.CameraSessionFactory
-import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
 import com.camtransfer.wifi.WifiConnector
 import kotlinx.coroutines.delay
-import java.io.OutputStream
 
 private const val TAG = "CameraService"
 
-class CameraService(override val context: Context) : CameraFileSource {
+class CameraService(private val context: Context) {
 
     private val scanner = CameraVendorBleScanner(context)
     private var handshake: CameraVendorBleHandshake? = null
-    private var handshakeUpdatedAtMs: Long = 0L
     private val wifiConnector = WifiConnector(context)
     private val pairingStore = CameraVendorPairedCameraStore(context)
     private val transferPrefs = context.getSharedPreferences("camtransfer.transfer", Context.MODE_PRIVATE)
-    val connection = PtpConnection()
-    val commands by lazy { PtpCommands(connection, context) }
+    private val connection = PtpConnection()
+    private val commands by lazy { PtpCommands(connection, context) }
     private val gallerySource by lazy { PtpCameraGallerySource(context, connection, commands) }
     private val pairingService by lazy {
         CameraPairingService(
@@ -48,24 +41,6 @@ class CameraService(override val context: Context) : CameraFileSource {
             rememberedRecordFor = ::rememberedRecordFor,
         )
     }
-    private val galleryConnectionCoordinator by lazy {
-        CameraGalleryConnectionCoordinator(
-            context = context,
-            scanner = scanner,
-            wifiConnector = wifiConnector,
-            pairingStore = pairingStore,
-            connection = connection,
-            rememberedPairing = ::rememberedPairing,
-            currentHandshake = { handshake },
-            currentHandshakeAgeMs = { SystemClock.elapsedRealtime() - handshakeUpdatedAtMs },
-            publishHandshake = ::publishHandshake,
-            clearHandshake = ::clearHandshake,
-            rememberedRecordFor = ::rememberedRecordFor,
-            preferCompressedDownloads = ::preferCompressedDownloads,
-            ptpClientName = ::cameraVendorPtpClientName,
-        )
-    }
-
     @SuppressLint("MissingPermission")
     fun rememberedPairing(): CameraVendorPairedCameraRecord? {
         return pairingStore.load()
@@ -156,40 +131,6 @@ class CameraService(override val context: Context) : CameraFileSource {
             is CameraBluetoothRead.Unavailable -> read
         }
 
-    suspend fun connectToCamera(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        pairWithCamera(onStatus, onStep)
-        confirmPairing(onStatus, onStep)
-        connectPairedCameraToGallery(onStatus, onStep)
-    }
-
-    suspend fun connectExistingCameraWifiToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ): Boolean {
-        onStep(CameraConnectionStep.ExistingPtpProbe)
-        onStatus("正在检测已连接的相机 WiFi/PTP...")
-        return runCatching {
-            onStep(CameraConnectionStep.ConnectPtp)
-            connection.connect(clientName = cameraVendorPtpClientName())
-            onStep(CameraConnectionStep.LoadGallery)
-            onStatus("正在读取相机照片数量")
-            connection.loadCameraVendorGalleryObjectHandles()
-            onStatus("已连接")
-            Log.d(TAG, "Existing camera PTP connection established")
-            DiagnosticLog.append(context, TAG, "Existing camera PTP connection established")
-            true
-        }.getOrElse { error ->
-            if (CameraConnectionCancellationPolicy.shouldPropagate(error)) throw error
-            connection.disconnect()
-            Log.d(TAG, "Existing camera PTP probe failed: ${error.message}")
-            DiagnosticLog.append(context, TAG, "Existing camera PTP probe failed", error)
-            false
-        }
-    }
-
     suspend fun pairWithCamera(
         onStatus: (String) -> Unit = {},
         onStep: (CameraConnectionStep) -> Unit = {},
@@ -207,57 +148,24 @@ class CameraService(override val context: Context) : CameraFileSource {
     internal suspend fun pairNewCameraForRuntime(): String {
         pairWithCamera()
         confirmPairing()
-        return requireNotNull(rememberedPairing()?.cameraId) {
+        val cameraID = requireNotNull(rememberedPairing()?.cameraId) {
             "paired camera identity was not persisted"
         }
-    }
-
-    suspend fun refreshPairedCameraOnlineStatus(onStatus: (String) -> Unit = {}): Boolean {
-        return galleryConnectionCoordinator.refreshRememberedCameraBleOnlineStatus(onStatus)
-    }
-
-    suspend fun connectPairedCameraToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        galleryConnectionCoordinator.connectToGallery(onStatus, onStep)
-    }
-
-    internal fun runtimeSessionFactory(): CameraSessionFactory =
-        VendorWifiCameraSessionFactory.production(
-            coordinator = galleryConnectionCoordinator,
-            connection = connection,
-            gallerySource = gallerySource,
-            currentCameraID = { rememberedPairing()?.cameraId },
-            closeTransport = { disconnect() },
-        )
-
-    suspend fun resetGalleryConnectionBeforeRetry() {
-        DiagnosticLog.append(context, TAG, "Reset gallery connection before retry")
-        connection.disconnect()
-        wifiConnector.disconnect()
         handshake?.disconnect()
         clearHandshake()
+        return cameraID
     }
 
-    suspend fun retryCameraWifiToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        runCatching {
-            if (CameraVendorWifiJoinPolicy.SHOULD_PROBE_EXISTING_PTP_BEFORE_WIFI_REQUEST) {
-                onStatus("正在确认手机是否已经手动连上相机 Wi-Fi")
-                DiagnosticLog.append(context, TAG, "Probing existing PTP before retrying WiFi request")
-                if (connectExistingCameraWifiToGallery(onStatus, onStep)) return
-            }
-            val wifiConfigurations = handshake?.wifiConfigurations().orEmpty()
-            if (wifiConfigurations.isEmpty()) {
-                throw IllegalStateException("本次相机蓝牙授权没有返回 Wi-Fi 配置，请重新点进入相机相册走完整连接流程。")
-            }
-            DiagnosticLog.append(context, TAG, "Retrying camera WiFi/PTP without BLE activation")
-            galleryConnectionCoordinator.connectWifiAndPtp(wifiConfigurations, onStatus, onStep)
-        }.getOrThrow()
-    }
+    internal fun productionConnectionPrimitives(): VendorWifiProductionConnectionPrimitives =
+        VendorWifiProductionConnectionPrimitives(
+            scanner = scanner,
+            handshake = CameraVendorBleHandshake(context),
+            wifiConnector = wifiConnector,
+            connection = connection,
+            gallerySource = gallerySource,
+            pairingRecord = pairingStore::load,
+            ptpClientName = ::cameraVendorPtpClientName,
+        )
 
     private fun cameraVendorPtpClientName(): String {
         val rememberedName = rememberedPairing()?.registeredTerminalName?.takeIf { it.isNotBlank() }
@@ -284,12 +192,10 @@ class CameraService(override val context: Context) : CameraFileSource {
 
     private fun publishHandshake(hs: CameraVendorBleHandshake) {
         handshake = hs
-        handshakeUpdatedAtMs = SystemClock.elapsedRealtime()
     }
 
     private fun clearHandshake() {
         handshake = null
-        handshakeUpdatedAtMs = 0L
     }
 
     private fun rememberedRecordFor(hs: CameraVendorBleHandshake): CameraVendorPairedCameraRecord {
@@ -353,51 +259,6 @@ class CameraService(override val context: Context) : CameraFileSource {
         return candidates.map { it.address }
     }
 
-    override suspend fun listFiles(): List<CameraFile> {
-        return gallerySource.listFiles()
-    }
-
-    override suspend fun fastInitialFiles(): List<CameraFile> {
-        return gallerySource.fastInitialFiles()
-    }
-
-    override suspend fun getThumbnail(handle: Int): ByteArray {
-        return gallerySource.getThumbnail(handle)
-    }
-
-    override suspend fun getThumbnailWithInfo(handle: Int): CameraThumbnail {
-        return gallerySource.getThumbnailWithInfo(handle)
-    }
-
-    override suspend fun resolveFile(handle: Int): CameraFile? {
-        return gallerySource.resolveFile(handle)
-    }
-
-    override suspend fun resolveAdditionalFiles(knownHandles: List<Int>): List<CameraFile> {
-        return gallerySource.resolveAdditionalFiles(knownHandles)
-    }
-
-    override suspend fun getPreviewImage(handle: Int): ByteArray {
-        return gallerySource.getPreviewImage(handle)
-    }
-
-    override suspend fun getFile(
-        handle: Int,
-        downloadMode: TransferDownloadMode,
-    ): ByteArray {
-        return gallerySource.getFile(handle, downloadMode)
-    }
-
-    override suspend fun writeFile(
-        handle: Int,
-        downloadMode: TransferDownloadMode,
-        output: OutputStream,
-    ): Long {
-        return gallerySource.writeFile(handle, downloadMode, output)
-    }
-
-    fun getFileStream(handle: Int) = commands.getObjectStream(handle)
-
     fun preferCompressedDownloads(): Boolean =
         if (transferPrefs.contains(TRANSFER_COMPRESSION_KEY)) {
             transferPrefs.getBoolean(
@@ -417,7 +278,7 @@ class CameraService(override val context: Context) : CameraFileSource {
         )
     }
 
-    override suspend fun disconnect() {
+    private suspend fun disconnect() {
         DiagnosticLog.append(context, TAG, "Disconnecting services")
         connection.disconnect()
         wifiConnector.disconnect()

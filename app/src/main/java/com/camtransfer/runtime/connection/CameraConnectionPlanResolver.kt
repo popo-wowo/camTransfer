@@ -106,6 +106,7 @@ object CameraConnectionPlanResolver {
                 CameraCompatibilityEvidenceTier.VERIFIED_FIRMWARE,
                 CameraCompatibilityEvidenceTier.VERIFIED_MODEL,
                 -> CameraDecisionConfidence.MEDIUM
+                CameraCompatibilityEvidenceTier.BOOTSTRAP,
                 CameraCompatibilityEvidenceTier.FAMILY_BASELINE -> CameraDecisionConfidence.LOW
             },
             decisionReasons = if (highestRules.size > 1) {

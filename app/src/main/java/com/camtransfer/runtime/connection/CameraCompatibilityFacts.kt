@@ -25,6 +25,7 @@ data class CameraFunctionEvidence(
 )
 
 class CameraCompatibilityFacts(
+    val bootstrap: Boolean = false,
     val compatibilityFamily: CameraCompatibilityFamily? = null,
     val modelName: String? = null,
     val firmwareVersion: String? = null,
