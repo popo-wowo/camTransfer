@@ -207,10 +207,10 @@ class CameraConnectionOrchestrator(
                 cleanupAttemptResources(timeoutFailure.partialResources, barrier, timeoutFailure)
                 lastFailure = timeoutFailure
             } catch (cancelled: CancellationException) {
-                cleanupAttemptResources(attempt.resources(), barrier, cancelled)
+                cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, cancelled)
                 throw cancelled
             } catch (connection: CameraConnectionException) {
-                cleanupAttemptResources(attempt.resources(), barrier, connection)
+                cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, connection)
                 throw connection
             } catch (failure: Throwable) {
                 lastFailure = cleanupAttemptFailure(failure, barrier, attempt.resources())
@@ -262,14 +262,14 @@ class CameraConnectionOrchestrator(
                 )
                 lastFailure = timeoutFailure
             } catch (cancelled: CancellationException) {
-                cleanupAttemptResources(
+                cleanupAttemptResourcesPreservingPrimary(
                     attempt.resources(),
                     CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
                     cancelled,
                 )
                 throw cancelled
             } catch (connection: CameraConnectionException) {
-                cleanupAttemptResources(
+                cleanupAttemptResourcesPreservingPrimary(
                     attempt.resources(),
                     CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
                     connection,
@@ -340,6 +340,18 @@ class CameraConnectionOrchestrator(
         } catch (cleanupFailure: Throwable) {
             if (owner != null) throw AttemptCleanupException(owner, cleanupFailure)
             throw cleanupFailure
+        }
+    }
+
+    private suspend fun cleanupAttemptResourcesPreservingPrimary(
+        attemptResources: List<FujifilmConnectionResource>,
+        barrier: CameraConnectionBarrier,
+        primary: Throwable,
+    ) {
+        try {
+            cleanupAttemptResources(attemptResources, barrier)
+        } catch (cleanupFailure: Throwable) {
+            primary.addSuppressed(cleanupFailure)
         }
     }
 

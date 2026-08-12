@@ -203,6 +203,49 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun cancellationRemainsPrimaryWhenAttemptCleanupFails() = runTest {
+        val engine = ScriptedEngine(
+            cancelAt = "authorizeTransfer",
+            partialResourceAt = "authorizeTransfer",
+            cleanupFailsAtCall = 1,
+        )
+        val orchestrator = orchestrator(engine, retryAttempts = 2)
+        val pending = async { orchestrator.connect() }
+        runCurrent()
+
+        pending.cancel()
+
+        try {
+            pending.await()
+            error("expected cancellation")
+        } catch (_: CancellationException) {
+            // primary cancellation must propagate unchanged
+        }
+        assertEquals(CameraConnectionFailureKind.CANCELLED, orchestrator.executionState.firstFailure?.kind)
+        assertEquals(1, engine.calls.count { it == "authorizeTransfer" })
+        assertTrue(engine.cleanupCalls >= 1)
+    }
+
+    @Test
+    fun staleGenerationRemainsPrimaryWhenAttemptCleanupFails() = runTest {
+        var current = true
+        val engine = ScriptedEngine(
+            partialResourceAt = "reconnectOrPair",
+            cleanupFailsAtCall = 1,
+            afterCall = { call -> if (call == "reconnectOrPair") current = false },
+        )
+        val orchestrator = orchestrator(engine, retryAttempts = 2, isCurrent = { current })
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, orchestrator.executionState.firstFailure?.kind)
+        assertTrue(failure.suppressedExceptions.any { it.message == "cleanup failed" } ||
+            failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+        assertEquals(1, engine.calls.count { it == "reconnectOrPair" })
+    }
+
+    @Test
     fun cleanupFailureCannotReplaceFirstConnectionFailure() = runTest {
         val engine = ScriptedEngine(failAt = "initializePtp", cleanupFails = true)
         val orchestrator = orchestrator(engine)
@@ -388,6 +431,9 @@ class CameraConnectionOrchestratorTest {
         ).evidence)
 
         override suspend fun reconnectOrPair(camera: ResolvedCamera, attempt: FujifilmConnectionAttempt): BleSession {
+            if (partialResourceAt == "reconnectOrPair") {
+                attempt.acquired(TestResource("attempt-reconnectOrPair"))
+            }
             val step = step(
                 "reconnectOrPair",
                 CameraConnectionEvidence.PairedOrReconnected(
@@ -404,14 +450,19 @@ class CameraConnectionOrchestratorTest {
             return BleSession(step.evidence, requireNotNull(step.resource))
         }
 
-        override suspend fun authorizeTransfer(ble: BleSession, attempt: FujifilmConnectionAttempt) = TransferAuthorization(step(
-            "authorizeTransfer",
-            CameraConnectionEvidence.TransferAuthorized(
-                attempt.plan.revision,
-                "red-gatt",
-                CameraTransferAuthorizationEvidence.EquivalentAuthorization("remembered-record"),
-            ),
-        ).evidence)
+        override suspend fun authorizeTransfer(ble: BleSession, attempt: FujifilmConnectionAttempt): TransferAuthorization {
+            if (partialResourceAt == "authorizeTransfer") {
+                attempt.acquired(TestResource("attempt-authorizeTransfer"))
+            }
+            return TransferAuthorization(step(
+                "authorizeTransfer",
+                CameraConnectionEvidence.TransferAuthorized(
+                    attempt.plan.revision,
+                    "red-gatt",
+                    CameraTransferAuthorizationEvidence.EquivalentAuthorization("remembered-record"),
+                ),
+            ).evidence)
+        }
 
         override suspend fun activateWirelessGallery(authorization: TransferAuthorization, attempt: FujifilmConnectionAttempt) = CameraAccessPoint(step(
             "activateWirelessGallery",
