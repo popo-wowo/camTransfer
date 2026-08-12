@@ -1,0 +1,123 @@
+package com.camtransfer.runtime.connection
+
+@JvmInline
+value class CameraConnectionPlanID(val value: String) {
+    init {
+        require(value.isNotBlank()) { "plan id must not be blank" }
+    }
+}
+
+@JvmInline
+value class PairingStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = PairingStrategyID("unsupported") }
+}
+
+@JvmInline
+value class ActivationStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = ActivationStrategyID("unsupported") }
+}
+
+@JvmInline
+value class PtpInitStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = PtpInitStrategyID("unsupported") }
+}
+
+@JvmInline
+value class SessionNegotiationStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = SessionNegotiationStrategyID("unsupported") }
+}
+
+@JvmInline
+value class GalleryBootstrapStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = GalleryBootstrapStrategyID("unsupported") }
+}
+
+@JvmInline
+value class InitialCatalogStrategyID(val value: String) {
+    companion object { val UNSUPPORTED = InitialCatalogStrategyID("unsupported") }
+}
+
+data class CameraConnectionRetryPolicy(
+    val maxAttempts: Int,
+    val backoffMillis: Long,
+) {
+    init {
+        require(maxAttempts > 0) { "maxAttempts must be positive" }
+        require(backoffMillis >= 0) { "backoffMillis must not be negative" }
+    }
+
+    companion object {
+        val DEFAULT = CameraConnectionRetryPolicy(maxAttempts = 3, backoffMillis = 500)
+        val UNSUPPORTED = CameraConnectionRetryPolicy(maxAttempts = 1, backoffMillis = 0)
+    }
+}
+
+data class CameraConnectionStrategies(
+    val pairing: PairingStrategyID,
+    val activation: ActivationStrategyID,
+    val ptpInit: PtpInitStrategyID,
+    val negotiation: SessionNegotiationStrategyID,
+    val galleryBootstrap: GalleryBootstrapStrategyID,
+    val initialCatalog: InitialCatalogStrategyID,
+    val retryPolicy: CameraConnectionRetryPolicy,
+) {
+    companion object {
+        fun baseline() = CameraConnectionStrategies(
+            pairing = PairingStrategyID("current-baseline"),
+            activation = ActivationStrategyID("current-baseline"),
+            ptpInit = PtpInitStrategyID("current-baseline"),
+            negotiation = SessionNegotiationStrategyID("not-required-current-baseline"),
+            galleryBootstrap = GalleryBootstrapStrategyID("current-baseline"),
+            initialCatalog = InitialCatalogStrategyID("current-baseline"),
+            retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+        )
+
+        fun unsupported() = CameraConnectionStrategies(
+            pairing = PairingStrategyID.UNSUPPORTED,
+            activation = ActivationStrategyID.UNSUPPORTED,
+            ptpInit = PtpInitStrategyID.UNSUPPORTED,
+            negotiation = SessionNegotiationStrategyID.UNSUPPORTED,
+            galleryBootstrap = GalleryBootstrapStrategyID.UNSUPPORTED,
+            initialCatalog = InitialCatalogStrategyID.UNSUPPORTED,
+            retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+        )
+    }
+}
+
+data class CameraConnectionPlan(
+    val id: CameraConnectionPlanID,
+    val revision: Int,
+    val registryVersion: Int,
+    val supportStatus: CameraSupportStatus,
+    val pairingStrategy: PairingStrategyID,
+    val activationStrategy: ActivationStrategyID,
+    val ptpInitStrategy: PtpInitStrategyID,
+    val negotiationStrategy: SessionNegotiationStrategyID,
+    val galleryBootstrapStrategy: GalleryBootstrapStrategyID,
+    val initialCatalogStrategy: InitialCatalogStrategyID,
+    val retryPolicy: CameraConnectionRetryPolicy,
+    val matchedRuleId: String? = null,
+    val revisionReason: String? = null,
+) {
+    init {
+        require(revision > 0) { "plan revision must be positive" }
+        require(registryVersion > 0) { "registryVersion must be positive" }
+        require(revision == 1 || !revisionReason.isNullOrBlank()) { "revised plans must record a reason" }
+    }
+
+    companion object {
+        fun unsupported(registryVersion: Int) = CameraConnectionPlan(
+            id = CameraConnectionPlanID("registry-$registryVersion:unsupported"),
+            revision = 1,
+            registryVersion = registryVersion,
+            supportStatus = CameraSupportStatus.UNSUPPORTED,
+            pairingStrategy = PairingStrategyID.UNSUPPORTED,
+            activationStrategy = ActivationStrategyID.UNSUPPORTED,
+            ptpInitStrategy = PtpInitStrategyID.UNSUPPORTED,
+            negotiationStrategy = SessionNegotiationStrategyID.UNSUPPORTED,
+            galleryBootstrapStrategy = GalleryBootstrapStrategyID.UNSUPPORTED,
+            initialCatalogStrategy = InitialCatalogStrategyID.UNSUPPORTED,
+            retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+        )
+    }
+}

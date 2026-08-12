@@ -1,0 +1,114 @@
+package com.camtransfer.runtime.connection
+
+import java.util.UUID
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CameraConnectionPlanResolverTest {
+    private val service = UUID.fromString("00000000-0000-0000-0000-000000000001")
+    private val characteristic = UUID.fromString("00000000-0000-0000-0000-000000000002")
+
+    @Test
+    fun typedWireEvidenceWinsOverGattModelAndFamily() {
+        val registry = CameraCompatibilityRegistry(
+            schemaVersion = 1,
+            version = 3,
+            rules = listOf(
+                rule("family", CameraCompatibilityEvidenceTier.FAMILY_BASELINE, family = CameraCompatibilityFamily.RED, strategy = "family"),
+                rule("model", CameraCompatibilityEvidenceTier.VERIFIED_MODEL, family = CameraCompatibilityFamily.RED, model = "X-T5", strategy = "model"),
+                rule("gatt", CameraCompatibilityEvidenceTier.GATT_CAPABILITIES, family = CameraCompatibilityFamily.RED, requiredChars = setOf(characteristic), strategy = "gatt"),
+                rule("wire", CameraCompatibilityEvidenceTier.TYPED_WIRE_EVIDENCE, family = CameraCompatibilityFamily.RED, requiredChars = setOf(characteristic), init = CameraPtpInitEvidence(PtpInitStrategyID("wire-init"), CameraPtpTransport.CAMERA_VENDOR_LEGACY), strategy = "wire"),
+            ),
+        )
+        val facts = CameraCompatibilityFacts(
+            compatibilityFamily = CameraCompatibilityFamily.RED,
+            modelName = "X-T5",
+            advertisedServices = setOf(service),
+            discoveredCharacteristics = setOf(characteristic),
+            successfulInit = CameraPtpInitEvidence(PtpInitStrategyID("wire-init"), CameraPtpTransport.CAMERA_VENDOR_LEGACY),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(facts, registry)
+
+        assertEquals(CameraSupportStatus.VERIFIED, decision.plan.supportStatus)
+        assertEquals("wire", decision.matchedRuleIds.single())
+        assertTrue(decision.rejectedRules.any { it.ruleId == "gatt" })
+        assertEquals(CameraDecisionConfidence.HIGH, decision.confidence)
+    }
+
+    @Test
+    fun gattCapabilitiesWinOverVerifiedFirmwareAndModel() {
+        val registry = CameraCompatibilityRegistry(
+            schemaVersion = 1,
+            version = 3,
+            rules = listOf(
+                rule("model", CameraCompatibilityEvidenceTier.VERIFIED_MODEL, family = CameraCompatibilityFamily.RED, model = "X-T5", strategy = "model"),
+                rule("firmware", CameraCompatibilityEvidenceTier.VERIFIED_FIRMWARE, family = CameraCompatibilityFamily.RED, firmware = "4.20", strategy = "firmware"),
+                rule("gatt", CameraCompatibilityEvidenceTier.GATT_CAPABILITIES, family = CameraCompatibilityFamily.RED, requiredChars = setOf(characteristic), strategy = "gatt"),
+            ),
+        )
+        val facts = CameraCompatibilityFacts(
+            compatibilityFamily = CameraCompatibilityFamily.RED,
+            modelName = "X-T5",
+            firmwareVersion = "4.20",
+            advertisedServices = setOf(service),
+            discoveredCharacteristics = setOf(characteristic),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(facts, registry)
+
+        assertEquals("gatt", decision.matchedRuleIds.single())
+        assertEquals(PtpInitStrategyID("gatt"), decision.plan.ptpInitStrategy)
+    }
+
+    @Test
+    fun unknownFactsNeverDefaultToLegacyAndMissingCapabilitiesAreUnresolved() {
+        val registry = CameraCompatibilityRegistry(
+            schemaVersion = 1,
+            version = 1,
+            rules = listOf(
+                rule("red-gatt", CameraCompatibilityEvidenceTier.GATT_CAPABILITIES, family = CameraCompatibilityFamily.RED, requiredChars = setOf(characteristic), strategy = "red"),
+                rule("legacy-family", CameraCompatibilityEvidenceTier.FAMILY_BASELINE, family = CameraCompatibilityFamily.LEGACY, strategy = "legacy"),
+            ),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(CameraCompatibilityFacts(), registry)
+
+        assertEquals(CameraSupportStatus.UNSUPPORTED, decision.plan.supportStatus)
+        assertEquals(PtpInitStrategyID.UNSUPPORTED, decision.plan.ptpInitStrategy)
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.COMPATIBILITY_FAMILY))
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES))
+    }
+
+    private fun rule(
+        id: String,
+        tier: CameraCompatibilityEvidenceTier,
+        family: CameraCompatibilityFamily,
+        model: String? = null,
+        firmware: String? = null,
+        requiredChars: Set<UUID> = emptySet(),
+        init: CameraPtpInitEvidence? = null,
+        strategy: String,
+    ) = CameraCompatibilityRule(
+        id = id,
+        evidenceTier = tier,
+        family = family,
+        model = model,
+        firmwareVersion = firmware,
+        requiredAdvertisedServices = setOf(service),
+        requiredDiscoveredCharacteristics = requiredChars,
+        successfulInit = init,
+        supportStatus = CameraSupportStatus.VERIFIED,
+        provenance = CameraRuleProvenance("test", id),
+        strategies = CameraConnectionStrategies(
+            pairing = PairingStrategyID(strategy),
+            activation = ActivationStrategyID(strategy),
+            ptpInit = PtpInitStrategyID(strategy),
+            negotiation = SessionNegotiationStrategyID(strategy),
+            galleryBootstrap = GalleryBootstrapStrategyID(strategy),
+            initialCatalog = InitialCatalogStrategyID(strategy),
+            retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+        ),
+    )
+}
