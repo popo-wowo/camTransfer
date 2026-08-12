@@ -5,8 +5,9 @@ import java.util.UUID
 data class CameraPlanRevisionRecord(
     val previousRevision: Int,
     val newRevision: Int,
+    val checkpoint: CameraPlanRevisionCheckpoint,
     val reason: String,
-    val matchedRuleId: String?,
+    val matchedRuleId: String,
     val previousStrategies: CameraConnectionStrategies,
     val newStrategies: CameraConnectionStrategies,
 )
@@ -36,15 +37,26 @@ class CameraConnectionExecutionState private constructor(
 
     fun complete(barrier: CameraConnectionBarrier, barrierEvidence: CameraConnectionEvidence) {
         require(barrier !in completed) { "completed barriers must not be replayed" }
+        require(barrierEvidence.barrier == barrier) { "evidence must match completed barrier" }
         require(barrierEvidence.planRevision == plan.revision) { "evidence plan revision must match current plan" }
         require(barrierEvidence.ruleId.isNotBlank()) { "evidence rule id must not be blank" }
         when (barrierEvidence) {
-            is CameraConnectionEvidence.NotRequired -> require(barrierEvidence.reason.isNotBlank()) {
-                "notRequired evidence reason must not be blank"
+            is CameraConnectionEvidence.PtpInitAcknowledged -> require(
+                barrierEvidence.strategy == plan.ptpInitStrategy,
+            ) { "PTP INIT evidence strategy must match current plan" }
+            is CameraConnectionEvidence.FunctionNegotiated -> {
+                require(barrierEvidence.strategy == plan.negotiationStrategy) {
+                    "negotiation evidence strategy must match current plan"
+                }
+                val outcome = barrierEvidence.outcome
+                if (outcome is CameraNegotiationOutcome.NotRequired) {
+                    require(outcome.reason.isNotBlank()) { "notRequired evidence reason must not be blank" }
+                }
             }
-            is CameraConnectionEvidence.Observed -> require(barrierEvidence.description.isNotBlank()) {
-                "observed evidence description must not be blank"
-            }
+            is CameraConnectionEvidence.GallerySessionPrepared -> require(
+                barrierEvidence.strategy == plan.galleryBootstrapStrategy,
+            ) { "gallery bootstrap evidence strategy must match current plan" }
+            else -> Unit
         }
         completed += barrier
         evidenceByBarrier[barrier] = barrierEvidence
@@ -58,13 +70,27 @@ class CameraConnectionExecutionState private constructor(
     fun revisePlan(revisedPlan: CameraConnectionPlan) {
         require(revisedPlan.id == plan.id) { "plan revision must retain plan id" }
         require(revisedPlan.revision > plan.revision) { "plan revision must increase" }
+        val checkpoint = requireNotNull(revisedPlan.revisionCheckpoint) {
+            "plan revision must record a checkpoint"
+        }
+        val requiredBarrier = when (checkpoint) {
+            CameraPlanRevisionCheckpoint.GATT_DISCOVERY -> CameraConnectionBarrier.PAIRED_OR_RECONNECTED
+            CameraPlanRevisionCheckpoint.PTP_INIT -> CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED
+            CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION -> CameraConnectionBarrier.FUNCTION_NEGOTIATED
+        }
+        require(requiredBarrier in completed && evidenceByBarrier[requiredBarrier] != null) {
+            "plan revision checkpoint requires completed typed evidence"
+        }
+        val matchedRuleId = requireNotNull(revisedPlan.matchedRuleId).takeIf { it.isNotBlank() }
+            ?: error("plan revision must record a matched rule")
         val reason = requireNotNull(revisedPlan.revisionReason).takeIf { it.isNotBlank() }
             ?: error("plan revision must record a reason")
         revisions += CameraPlanRevisionRecord(
             previousRevision = plan.revision,
             newRevision = revisedPlan.revision,
+            checkpoint = checkpoint,
             reason = reason,
-            matchedRuleId = revisedPlan.matchedRuleId,
+            matchedRuleId = matchedRuleId,
             previousStrategies = plan.strategies(),
             newStrategies = revisedPlan.strategies(),
         )

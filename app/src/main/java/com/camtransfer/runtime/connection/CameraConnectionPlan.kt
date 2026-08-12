@@ -84,6 +84,12 @@ data class CameraConnectionStrategies(
     }
 }
 
+enum class CameraPlanRevisionCheckpoint {
+    GATT_DISCOVERY,
+    PTP_INIT,
+    FUNCTION_NEGOTIATION,
+}
+
 data class CameraConnectionPlan(
     val id: CameraConnectionPlanID,
     val revision: Int,
@@ -97,12 +103,19 @@ data class CameraConnectionPlan(
     val initialCatalogStrategy: InitialCatalogStrategyID,
     val retryPolicy: CameraConnectionRetryPolicy,
     val matchedRuleId: String? = null,
+    val revisionCheckpoint: CameraPlanRevisionCheckpoint? = null,
     val revisionReason: String? = null,
 ) {
     init {
         require(revision > 0) { "plan revision must be positive" }
         require(registryVersion > 0) { "registryVersion must be positive" }
-        require(revision == 1 || !revisionReason.isNullOrBlank()) { "revised plans must record a reason" }
+        if (revision == 1) {
+            require(revisionCheckpoint == null) { "initial plan must not have a revision checkpoint" }
+        } else {
+            require(!matchedRuleId.isNullOrBlank()) { "revised plans must record a matched rule" }
+            requireNotNull(revisionCheckpoint) { "revised plans must record a checkpoint" }
+            require(!revisionReason.isNullOrBlank()) { "revised plans must record a reason" }
+        }
     }
 
     companion object {

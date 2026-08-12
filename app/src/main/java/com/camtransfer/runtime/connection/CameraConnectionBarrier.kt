@@ -16,28 +16,135 @@ enum class CameraConnectionBarrier {
 }
 
 sealed interface CameraConnectionEvidence {
+    val barrier: CameraConnectionBarrier
     val planRevision: Int
     val ruleId: String
 
-    data class Observed(
+    data class DiscoveryCompleted(
         override val planRevision: Int,
         override val ruleId: String,
-        val description: String,
-    ) : CameraConnectionEvidence
+        val endpointCount: Int,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.DISCOVERING
+    }
 
-    data class NotRequired(
+    data class IdentityResolved(
         override val planRevision: Int,
         override val ruleId: String,
-        val reason: String,
-    ) : CameraConnectionEvidence
+        val cameraID: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.IDENTITY_RESOLVED
+    }
+
+    data class PairedOrReconnected(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val cameraID: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.PAIRED_OR_RECONNECTED
+    }
+
+    data class TransferAuthorized(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val authorizationSource: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.TRANSFER_AUTHORIZED
+    }
+
+    data class CameraAccessPointReady(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val ssid: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY
+    }
+
+    data class WifiBound(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val ssid: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.WIFI_BOUND
+    }
+
+    data class PtpTransportConnected(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val host: String,
+        val port: Int,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED
+    }
+
+    data class PtpInitAcknowledged(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val strategy: PtpInitStrategyID,
+        val transport: CameraPtpTransport,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED
+    }
+
+    data class PtpSessionOpened(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val sessionID: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.PTP_SESSION_OPENED
+    }
+
+    data class FunctionNegotiated(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val strategy: SessionNegotiationStrategyID,
+        val outcome: CameraNegotiationOutcome,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.FUNCTION_NEGOTIATED
+    }
+
+    data class GallerySessionPrepared(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val strategy: GalleryBootstrapStrategyID,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.GALLERY_SESSION_PREPARED
+    }
+
+    data class PreparedCameraSession(
+        override val planRevision: Int,
+        override val ruleId: String,
+        val sessionID: String,
+    ) : CameraConnectionEvidence {
+        override val barrier = CameraConnectionBarrier.PREPARED_CAMERA_SESSION
+    }
+}
+
+sealed interface CameraNegotiationOutcome {
+    data class Required(val evidence: CameraFunctionEvidence) : CameraNegotiationOutcome
+    data class NotRequired(val reason: String) : CameraNegotiationOutcome
+}
+
+enum class CameraConnectionFailureKind {
+    UNSUPPORTED_COMPATIBILITY,
+    IDENTITY_MISMATCH,
+    PAIRING_REJECTION,
+    TRANSPORT,
+    PTP_INIT,
+    NEGOTIATION,
+    GALLERY_BOOTSTRAP,
+    TIMEOUT,
+    CANCELLED,
+    STALE_GENERATION,
+    CLEANUP,
 }
 
 data class CameraConnectionFailure(
+    val kind: CameraConnectionFailureKind,
     val barrier: CameraConnectionBarrier,
-    val reason: String,
-    val isCleanup: Boolean = false,
+    val detail: String,
 ) {
     init {
-        require(reason.isNotBlank()) { "failure reason must not be blank" }
+        require(detail.isNotBlank()) { "failure detail must not be blank" }
     }
 }

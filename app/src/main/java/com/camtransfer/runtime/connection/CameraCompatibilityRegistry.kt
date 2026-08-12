@@ -36,6 +36,8 @@ enum class CameraRuleRejectionReason {
     OPERATION_TRANSPORT,
     FUNCTION_EVIDENCE,
     LOWER_PRIORITY,
+    AMBIGUOUS_HIGHEST_PRIORITY,
+    EQUIVALENT_RULE_STABLE_SELECTION,
 }
 
 class CameraCompatibilityRule(

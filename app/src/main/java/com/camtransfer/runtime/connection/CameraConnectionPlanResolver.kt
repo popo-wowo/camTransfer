@@ -15,6 +15,11 @@ enum class CameraDecisionConfidence {
     HIGH,
 }
 
+enum class CameraDecisionReason {
+    AMBIGUOUS_HIGHEST_PRIORITY,
+    EQUIVALENT_RULES_STABLE_SELECTION,
+}
+
 data class CameraRejectedRule(
     val ruleId: String,
     val reasons: Set<CameraRuleRejectionReason>,
@@ -26,6 +31,7 @@ data class CameraConnectionPlanDecision(
     val rejectedRules: List<CameraRejectedRule>,
     val unresolvedFacts: Set<CameraUnresolvedFact>,
     val confidence: CameraDecisionConfidence,
+    val decisionReasons: Set<CameraDecisionReason> = emptySet(),
 )
 
 object CameraConnectionPlanResolver {
@@ -34,24 +40,44 @@ object CameraConnectionPlanResolver {
         registry: CameraCompatibilityRegistry,
     ): CameraConnectionPlanDecision {
         val evaluated = registry.rules.map { rule -> rule to rule.rejectionReasons(facts) }
-        val selected = evaluated
-            .filter { (_, reasons) -> reasons.isEmpty() }
-            .maxByOrNull { (rule, _) -> rule.evidenceTier.priority }
-            ?.first
+        val matching = evaluated.filter { (_, reasons) -> reasons.isEmpty() }.map { it.first }
+        val highestPriority = matching.maxOfOrNull { it.evidenceTier.priority }
+        val highestRules = matching
+            .filter { it.evidenceTier.priority == highestPriority }
+            .sortedBy { it.id }
+        val equivalentHighestRules = highestRules
+            .map { it.supportStatus to it.strategies }
+            .distinct()
+            .size <= 1
+        val ambiguous = highestRules.size > 1 && !equivalentHighestRules
+        val selected = highestRules.firstOrNull().takeUnless { ambiguous }
         val rejected = evaluated.mapNotNull { (rule, reasons) ->
             when {
                 rule == selected -> null
                 reasons.isNotEmpty() -> CameraRejectedRule(rule.id, reasons)
+                ambiguous && rule in highestRules -> CameraRejectedRule(
+                    rule.id,
+                    setOf(CameraRuleRejectionReason.AMBIGUOUS_HIGHEST_PRIORITY),
+                )
+                rule in highestRules -> CameraRejectedRule(
+                    rule.id,
+                    setOf(CameraRuleRejectionReason.EQUIVALENT_RULE_STABLE_SELECTION),
+                )
                 else -> CameraRejectedRule(rule.id, setOf(CameraRuleRejectionReason.LOWER_PRIORITY))
             }
         }
         if (selected == null) {
             return CameraConnectionPlanDecision(
                 plan = CameraConnectionPlan.unsupported(registry.version),
-                matchedRuleIds = emptyList(),
+                matchedRuleIds = highestRules.map { it.id },
                 rejectedRules = rejected,
                 unresolvedFacts = unresolvedFacts(facts, registry),
                 confidence = CameraDecisionConfidence.NONE,
+                decisionReasons = if (ambiguous) {
+                    setOf(CameraDecisionReason.AMBIGUOUS_HIGHEST_PRIORITY)
+                } else {
+                    emptySet()
+                },
             )
         }
         val strategies = selected.strategies
@@ -70,7 +96,7 @@ object CameraConnectionPlanResolver {
                 retryPolicy = strategies.retryPolicy,
                 matchedRuleId = selected.id,
             ),
-            matchedRuleIds = listOf(selected.id),
+            matchedRuleIds = highestRules.map { it.id },
             rejectedRules = rejected,
             unresolvedFacts = unresolvedFacts(facts, registry),
             confidence = when (selected.evidenceTier) {
@@ -81,6 +107,11 @@ object CameraConnectionPlanResolver {
                 CameraCompatibilityEvidenceTier.VERIFIED_MODEL,
                 -> CameraDecisionConfidence.MEDIUM
                 CameraCompatibilityEvidenceTier.FAMILY_BASELINE -> CameraDecisionConfidence.LOW
+            },
+            decisionReasons = if (highestRules.size > 1) {
+                setOf(CameraDecisionReason.EQUIVALENT_RULES_STABLE_SELECTION)
+            } else {
+                emptySet()
             },
         )
     }

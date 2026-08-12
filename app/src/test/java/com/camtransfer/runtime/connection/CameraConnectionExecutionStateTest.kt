@@ -8,13 +8,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraConnectionExecutionStateTest {
-    private val plan = CameraConnectionPlan.unsupported(registryVersion = 1)
+    private val plan = CameraConnectionPlan(
+        id = CameraConnectionPlanID("test-plan"),
+        revision = 1,
+        registryVersion = 1,
+        supportStatus = CameraSupportStatus.VERIFIED,
+        pairingStrategy = PairingStrategyID("pair"),
+        activationStrategy = ActivationStrategyID("activate"),
+        ptpInitStrategy = PtpInitStrategyID("init"),
+        negotiationStrategy = SessionNegotiationStrategyID("negotiation"),
+        galleryBootstrapStrategy = GalleryBootstrapStrategyID("bootstrap"),
+        initialCatalogStrategy = InitialCatalogStrategyID("catalog"),
+        retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+        matchedRuleId = "initial-rule",
+    )
 
     @Test
     fun firstFailureCannotBeReplacedByCleanupFailure() {
         val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        val primary = CameraConnectionFailure(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED, "missing ack")
-        val cleanup = CameraConnectionFailure(CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED, "cleanup failed", isCleanup = true)
+        val primary = CameraConnectionFailure(
+            kind = CameraConnectionFailureKind.PTP_INIT,
+            barrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            detail = "missing ack",
+        )
+        val cleanup = CameraConnectionFailure(
+            kind = CameraConnectionFailureKind.CLEANUP,
+            barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            detail = "cleanup failed",
+        )
 
         state.recordFailure(primary)
         state.recordFailure(cleanup)
@@ -25,10 +46,11 @@ class CameraConnectionExecutionStateTest {
     @Test
     fun notRequiredEvidenceCarriesPlanRevisionAndRuleId() {
         val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
-        val evidence = CameraConnectionEvidence.NotRequired(
+        val evidence = CameraConnectionEvidence.FunctionNegotiated(
             planRevision = plan.revision,
             ruleId = "baseline-not-required",
-            reason = "verified baseline does not negotiate",
+            strategy = plan.negotiationStrategy,
+            outcome = CameraNegotiationOutcome.NotRequired("verified baseline does not negotiate"),
         )
 
         state.complete(CameraConnectionBarrier.FUNCTION_NEGOTIATED, evidence)
@@ -38,13 +60,50 @@ class CameraConnectionExecutionStateTest {
     }
 
     @Test
+    fun completeRejectsEvidenceForAnotherBarrier() {
+        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            state.complete(
+                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                CameraConnectionEvidence.IdentityResolved(plan.revision, "identity-rule", "camera-a"),
+            )
+        }
+    }
+
+    @Test
+    fun failureTaxonomyCoversConnectionAndCleanupBoundaries() {
+        assertEquals(
+            setOf(
+                CameraConnectionFailureKind.UNSUPPORTED_COMPATIBILITY,
+                CameraConnectionFailureKind.IDENTITY_MISMATCH,
+                CameraConnectionFailureKind.PAIRING_REJECTION,
+                CameraConnectionFailureKind.TRANSPORT,
+                CameraConnectionFailureKind.PTP_INIT,
+                CameraConnectionFailureKind.NEGOTIATION,
+                CameraConnectionFailureKind.GALLERY_BOOTSTRAP,
+                CameraConnectionFailureKind.TIMEOUT,
+                CameraConnectionFailureKind.CANCELLED,
+                CameraConnectionFailureKind.STALE_GENERATION,
+                CameraConnectionFailureKind.CLEANUP,
+            ),
+            CameraConnectionFailureKind.entries.toSet(),
+        )
+    }
+
+    @Test
     fun planRevisionDoesNotReplayCompletedBarriersAndRecordsReason() {
         val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
         state.complete(
             CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-            CameraConnectionEvidence.Observed(plan.revision, "pair-rule", "paired"),
+            CameraConnectionEvidence.PairedOrReconnected(plan.revision, "pair-rule", "camera-a"),
         )
-        val revised = plan.copy(revision = 2, revisionReason = "GATT discovery selected a stricter activation rule")
+        val revised = plan.copy(
+            revision = 2,
+            matchedRuleId = "stricter-rule",
+            revisionCheckpoint = CameraPlanRevisionCheckpoint.GATT_DISCOVERY,
+            revisionReason = "GATT discovery selected a stricter activation rule",
+        )
 
         state.revisePlan(revised)
 
@@ -56,7 +115,30 @@ class CameraConnectionExecutionStateTest {
         assertThrows(IllegalArgumentException::class.java) {
             state.complete(
                 CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-                CameraConnectionEvidence.Observed(2, "stricter-rule", "must not replay"),
+                CameraConnectionEvidence.PairedOrReconnected(2, "stricter-rule", "camera-a"),
+            )
+        }
+    }
+
+    @Test
+    fun planRevisionRequiresCompletedTypedCheckpointEvidenceAndMatchedRule() {
+        val state = CameraConnectionExecutionState.new(UUID.randomUUID(), 1, CameraCompatibilityFacts(), plan)
+        val revisionWithoutCheckpointEvidence = plan.copy(
+            revision = 2,
+            matchedRuleId = "ptp-rule",
+            revisionCheckpoint = CameraPlanRevisionCheckpoint.PTP_INIT,
+            revisionReason = "valid init ack selected transport",
+        )
+
+        assertThrows(IllegalArgumentException::class.java) {
+            state.revisePlan(revisionWithoutCheckpointEvidence)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            plan.copy(
+                revision = 2,
+                matchedRuleId = null,
+                revisionCheckpoint = CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION,
+                revisionReason = "function response changed plan",
             )
         }
     }

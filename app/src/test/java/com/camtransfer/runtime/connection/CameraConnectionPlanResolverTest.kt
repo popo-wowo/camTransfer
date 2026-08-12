@@ -2,6 +2,7 @@ package com.camtransfer.runtime.connection
 
 import java.util.UUID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -81,6 +82,75 @@ class CameraConnectionPlanResolverTest {
         assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES))
     }
 
+    @Test
+    fun conflictingHighestPriorityRulesResolveSafeUnsupportedWithAmbiguityMetadata() {
+        val verified = rule(
+            "gatt-verified",
+            CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+            family = CameraCompatibilityFamily.RED,
+            requiredChars = setOf(characteristic),
+            strategy = "verified",
+        )
+        val experimental = rule(
+            "gatt-experimental",
+            CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+            family = CameraCompatibilityFamily.RED,
+            requiredChars = setOf(characteristic),
+            strategy = "experimental",
+            supportStatus = CameraSupportStatus.EXPERIMENTAL,
+        )
+        val decision = CameraConnectionPlanResolver.resolve(
+            fullGattFacts(),
+            CameraCompatibilityRegistry(1, 8, listOf(verified, experimental)),
+        )
+
+        assertEquals(CameraSupportStatus.UNSUPPORTED, decision.plan.supportStatus)
+        assertEquals(listOf("gatt-experimental", "gatt-verified"), decision.matchedRuleIds)
+        assertTrue(decision.decisionReasons.contains(CameraDecisionReason.AMBIGUOUS_HIGHEST_PRIORITY))
+        assertTrue(decision.rejectedRules.all {
+            it.reasons.contains(CameraRuleRejectionReason.AMBIGUOUS_HIGHEST_PRIORITY)
+        })
+        assertEquals(CameraDecisionConfidence.NONE, decision.confidence)
+    }
+
+    @Test
+    fun equivalentHighestPriorityRulesUseStableLexicographicRuleId() {
+        val ruleB = rule(
+            "gatt-b",
+            CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+            family = CameraCompatibilityFamily.RED,
+            requiredChars = setOf(characteristic),
+            strategy = "same",
+        )
+        val ruleA = rule(
+            "gatt-a",
+            CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+            family = CameraCompatibilityFamily.RED,
+            requiredChars = setOf(characteristic),
+            strategy = "same",
+        )
+        val first = CameraConnectionPlanResolver.resolve(
+            fullGattFacts(),
+            CameraCompatibilityRegistry(1, 9, listOf(ruleB, ruleA)),
+        )
+        val reversed = CameraConnectionPlanResolver.resolve(
+            fullGattFacts(),
+            CameraCompatibilityRegistry(1, 9, listOf(ruleA, ruleB)),
+        )
+
+        assertEquals("gatt-a", first.plan.matchedRuleId)
+        assertEquals(first.plan, reversed.plan)
+        assertEquals(listOf("gatt-a", "gatt-b"), first.matchedRuleIds)
+        assertTrue(first.decisionReasons.contains(CameraDecisionReason.EQUIVALENT_RULES_STABLE_SELECTION))
+        assertFalse(first.decisionReasons.contains(CameraDecisionReason.AMBIGUOUS_HIGHEST_PRIORITY))
+    }
+
+    private fun fullGattFacts() = CameraCompatibilityFacts(
+        compatibilityFamily = CameraCompatibilityFamily.RED,
+        advertisedServices = setOf(service),
+        discoveredCharacteristics = setOf(characteristic),
+    )
+
     private fun rule(
         id: String,
         tier: CameraCompatibilityEvidenceTier,
@@ -90,6 +160,7 @@ class CameraConnectionPlanResolverTest {
         requiredChars: Set<UUID> = emptySet(),
         init: CameraPtpInitEvidence? = null,
         strategy: String,
+        supportStatus: CameraSupportStatus = CameraSupportStatus.VERIFIED,
     ) = CameraCompatibilityRule(
         id = id,
         evidenceTier = tier,
@@ -99,7 +170,7 @@ class CameraConnectionPlanResolverTest {
         requiredAdvertisedServices = setOf(service),
         requiredDiscoveredCharacteristics = requiredChars,
         successfulInit = init,
-        supportStatus = CameraSupportStatus.VERIFIED,
+        supportStatus = supportStatus,
         provenance = CameraRuleProvenance("test", id),
         strategies = CameraConnectionStrategies(
             pairing = PairingStrategyID(strategy),
