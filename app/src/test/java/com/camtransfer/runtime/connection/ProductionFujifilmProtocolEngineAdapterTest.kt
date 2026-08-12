@@ -11,6 +11,7 @@ import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.service.CameraVendorPairedCameraRecord
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -20,6 +21,62 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProductionFujifilmProtocolEngineAdapterTest {
+    @Test
+    fun targetRecordMatcherSkipsWrongFirstCameraAndAcceptsCorrectSecond() {
+        val target = pairedRecord(
+            cameraID = "SERIAL_CANONICAL",
+            deviceName = "Stored Camera Name",
+            bluetoothAddress = "AA:BB:CC:DD:EE:02",
+        )
+        val advertisements = listOf(
+            FujifilmBleAdvertisement("Wrong First", "AA:BB:CC:DD:EE:01"),
+            FujifilmBleAdvertisement("Different Advert Name", "AA:BB:CC:DD:EE:02"),
+        )
+
+        val selected = advertisements.firstOrNull { FujifilmTargetPairingRecordMatcher.matches(target, it) }
+
+        assertEquals("AA:BB:CC:DD:EE:02", selected?.bluetoothAddress)
+    }
+
+    @Test
+    fun targetRecordMatcherUsesStoredNameOnlyWhenRecordHasNoAddress() {
+        val target = pairedRecord(
+            cameraID = "SERIAL_CANONICAL",
+            deviceName = "Stored Camera Name",
+            bluetoothAddress = null,
+        )
+
+        assertTrue(
+            FujifilmTargetPairingRecordMatcher.matches(
+                target,
+                FujifilmBleAdvertisement("Stored Camera Name", "AA:BB:CC:DD:EE:02"),
+            ),
+        )
+        assertFalse(
+            FujifilmTargetPairingRecordMatcher.matches(
+                target,
+                FujifilmBleAdvertisement("Another Camera", "AA:BB:CC:DD:EE:03"),
+            ),
+        )
+    }
+
+    @Test
+    fun missingTargetRecordOrAdvertisementFailsSafelyWithoutSelectingAnotherCamera() {
+        val records = listOf(pairedRecord("camera-b", "Camera B", "AA:BB:CC:DD:EE:02"))
+        var connectCalls = 0
+
+        val target = records.firstOrNull { it.cameraId == "camera-a" }
+        val selected = target?.let { record ->
+            listOf(FujifilmBleAdvertisement("Camera B", "AA:BB:CC:DD:EE:02"))
+                .firstOrNull { FujifilmTargetPairingRecordMatcher.matches(record, it) }
+        }
+        if (selected != null) connectCalls += 1
+
+        assertEquals(null, target)
+        assertEquals(null, selected)
+        assertEquals(0, connectCalls)
+    }
+
     @Test
     fun baselineNegotiationIsTypedNotRequiredWithZeroWireOperations() = runTest {
         var inspections = 0
@@ -174,6 +231,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertTrue(parameterTypes.contains("CameraVendorBleHandshake"))
         assertTrue(parameterTypes.contains("WifiConnector"))
         assertTrue(parameterTypes.contains("PtpConnection"))
+        assertTrue(parameterTypes.count { it.startsWith("Function") } >= 3)
     }
     @Test
     fun concreteBackendDelegatesEveryStageToExactlyOneWirePrimitiveWithoutCatalog() = runTest {
@@ -579,6 +637,18 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         firstFunctionVersion = 2u,
         cameraFunctionVersion = 2u,
         selectedFunctionVersion = 2u,
+    )
+
+    private fun pairedRecord(
+        cameraID: String,
+        deviceName: String,
+        bluetoothAddress: String?,
+    ) = CameraVendorPairedCameraRecord(
+        deviceName = deviceName,
+        serialNumber = "",
+        wifiConfigurations = emptyList(),
+        bluetoothAddress = bluetoothAddress,
+        cameraId = cameraID,
     )
 }
 

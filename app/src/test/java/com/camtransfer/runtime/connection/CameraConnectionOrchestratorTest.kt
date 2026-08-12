@@ -320,6 +320,37 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun provisionalPairingRecordIdentityCanReachGattWhereCanonicalIdentityMustMatch() = runTest {
+        val engine = ScriptedEngine(
+            identity = "stored-canonical-id",
+            preparedIdentity = "camera-a",
+            identityKind = CameraResolvedIdentityKind.PROVISIONAL_FROM_PAIRING_RECORD,
+            gattIdentity = "camera-a",
+            targetRecordIdentity = "camera-a",
+        )
+
+        orchestrator(engine).connect()
+
+        assertTrue(engine.calls.contains("reconnectOrPair"))
+    }
+
+    @Test
+    fun provisionalIdentityDoesNotWeakenFinalGattIdentityCheck() = runTest {
+        val engine = ScriptedEngine(
+            identity = "stored-canonical-id",
+            identityKind = CameraResolvedIdentityKind.PROVISIONAL_FROM_PAIRING_RECORD,
+            gattIdentity = "camera-b",
+            targetRecordIdentity = "camera-b",
+        )
+
+        val orchestrator = orchestrator(engine)
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.IDENTITY_MISMATCH, failure.failure.kind)
+        assertFalse(orchestrator.executionState.completedBarriers.contains(CameraConnectionBarrier.PAIRED_OR_RECONNECTED))
+    }
+
+    @Test
     fun preparedIdentityMismatchDoesNotCompleteGalleryBarrierAndCleansGalleryResource() = runTest {
         val engine = ScriptedEngine(preparedIdentity = "camera-b")
         val orchestrator = orchestrator(engine)
@@ -459,6 +490,7 @@ class CameraConnectionOrchestratorTest {
 
     private class ScriptedEngine(
         private val identity: String = "camera-a",
+        private val identityKind: CameraResolvedIdentityKind = CameraResolvedIdentityKind.CANONICAL,
         private val preparedIdentity: String = identity,
         private val gattIdentity: String = identity,
         private val targetRecordIdentity: String = gattIdentity,
@@ -494,6 +526,7 @@ class CameraConnectionOrchestratorTest {
                 identity,
                 CameraBleEndpointEvidence("endpoint-digest"),
                 CameraCompatibilityFamilyEvidence.Known(CameraCompatibilityFamily.RED, "advertisement"),
+                identityKind,
             ),
         ).evidence)
 

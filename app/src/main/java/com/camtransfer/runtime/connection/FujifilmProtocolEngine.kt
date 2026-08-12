@@ -15,6 +15,7 @@ import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.service.CameraVendorCameraIdentityPolicy
+import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.WifiConnector
@@ -219,7 +220,29 @@ internal data class FujifilmResolvedCameraResult(
     val endpointDigest: String,
     val compatibilityFamily: CameraCompatibilityFamilyEvidence,
     val handle: FujifilmBackendHandle,
+    val identityKind: CameraResolvedIdentityKind = CameraResolvedIdentityKind.CANONICAL,
 )
+
+internal data class FujifilmBleAdvertisement(
+    val deviceName: String?,
+    val bluetoothAddress: String,
+)
+
+internal object FujifilmTargetPairingRecordMatcher {
+    fun matches(
+        record: CameraVendorPairedCameraRecord,
+        advertisement: FujifilmBleAdvertisement,
+    ): Boolean {
+        val expectedAddress = record.bluetoothAddress.normalizedBluetoothAddress()
+        if (expectedAddress.isNotBlank()) {
+            return expectedAddress == advertisement.bluetoothAddress.normalizedBluetoothAddress()
+        }
+        val expectedName = record.deviceName.trim()
+        return expectedName.isNotBlank() && expectedName.equals(advertisement.deviceName?.trim(), ignoreCase = true)
+    }
+
+    private fun String?.normalizedBluetoothAddress(): String = this?.trim()?.uppercase().orEmpty()
+}
 
 internal data class FujifilmBleSessionResult(
     val gattIdentity: String,
@@ -445,31 +468,38 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
     private val pairingRecordEvidence: (String) -> CameraPairingPersistenceEvidence,
     private val mediaSession: (CameraSessionIdentity, PtpConnection) -> FujifilmPreparedGallerySessionResult,
     private val ptpClientName: () -> String,
+    private val targetPairingRecord: (String) -> CameraVendorPairedCameraRecord?,
 ) {
     fun backend(): PrimitiveFujifilmProtocolEngineBackend =
         PrimitiveFujifilmProtocolEngineBackend(ports())
 
     private fun ports(): FujifilmProtocolPrimitivePorts = FujifilmProtocolPrimitivePorts(
-        discover = { _, _ ->
-            val result = scanner.scanAll().first()
+        discover = { attempt, _ ->
+            val record = requireNotNull(targetPairingRecord(attempt.expectedIdentity.cameraID)) {
+                "no paired camera record for expected identity"
+            }
+            val result = scanner.scanAll().first { scan ->
+                FujifilmTargetPairingRecordMatcher.matches(
+                    record,
+                    FujifilmBleAdvertisement(
+                        deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
+                        bluetoothAddress = scan.device.address,
+                    ),
+                )
+            }
             FujifilmDiscoveredEndpointResult(1, DiscoveredScanHandle(result))
         },
-        resolveIdentity = { handle, _, _ ->
+        resolveIdentity = { handle, attempt, _ ->
             val scan = (handle as DiscoveredScanHandle).result
-            val name = scan.device.name ?: scan.scanRecord?.deviceName.orEmpty()
             val address = scan.device.address
-            val cameraID = CameraVendorCameraIdentityPolicy.cameraId(
-                serialNumber = null,
-                deviceName = name,
-                bluetoothAddress = address,
-            )
             FujifilmResolvedCameraResult(
-                cameraID = cameraID,
+                cameraID = attempt.expectedIdentity.cameraID,
                 endpointDigest = endpointDigest(address),
                 compatibilityFamily = CameraCompatibilityFamilyEvidence.ExplicitUnknown(
                     "compatibility family awaits GATT evidence",
                 ),
-                handle = ResolvedScanHandle(scan, cameraID),
+                handle = ResolvedScanHandle(scan, attempt.expectedIdentity.cameraID),
+                identityKind = CameraResolvedIdentityKind.PROVISIONAL_FROM_PAIRING_RECORD,
             )
         },
         reconnectOrPair = { handle, attempt, acquired ->
@@ -696,6 +726,7 @@ internal class DefaultFujifilmProtocolEngine(
             CameraConnectionEvidence.IdentityResolved(
                 revision(attempt), rule(attempt), result.cameraID,
                 CameraBleEndpointEvidence(result.endpointDigest), result.compatibilityFamily,
+                result.identityKind,
             ),
             result.handle,
         )

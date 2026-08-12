@@ -85,7 +85,9 @@ class CameraConnectionOrchestrator(
                 engine.resolveIdentity(discovered, it)
             }
             requireCurrent(CameraConnectionBarrier.IDENTITY_RESOLVED)
-            if (identity.evidence.cameraID != expectedCameraID) {
+            if (identity.evidence.identityKind == CameraResolvedIdentityKind.CANONICAL &&
+                identity.evidence.cameraID != expectedCameraID
+            ) {
                 throw failure(
                     CameraConnectionFailureKind.IDENTITY_MISMATCH,
                     CameraConnectionBarrier.IDENTITY_RESOLVED,

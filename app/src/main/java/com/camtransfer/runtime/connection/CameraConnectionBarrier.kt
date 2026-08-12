@@ -116,6 +116,7 @@ sealed interface CameraConnectionEvidence {
         val cameraID: String,
         val bleEndpoint: CameraBleEndpointEvidence,
         val compatibilityFamily: CameraCompatibilityFamilyEvidence,
+        val identityKind: CameraResolvedIdentityKind = CameraResolvedIdentityKind.CANONICAL,
     ) : CameraConnectionEvidence {
         override val barrier = CameraConnectionBarrier.IDENTITY_RESOLVED
         init {
@@ -274,6 +275,11 @@ sealed interface CameraConnectionEvidence {
             require(sessionID.isNotBlank()) { "prepared session ID must not be blank" }
         }
     }
+}
+
+enum class CameraResolvedIdentityKind {
+    CANONICAL,
+    PROVISIONAL_FROM_PAIRING_RECORD,
 }
 
 private fun validateCommon(planRevision: Int, ruleId: String) {
