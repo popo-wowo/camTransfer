@@ -1,11 +1,14 @@
 package com.camtransfer.runtime
 
-import com.camtransfer.media.CameraMediaCapabilities
-import com.camtransfer.media.CameraTransportOperations
+import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
 
 fun interface CameraSessionFactory {
-    suspend fun open(context: CameraSessionOpenContext): PendingCameraSession
+    fun createOrchestrator(context: CameraSessionOpenContext): CameraConnectionOrchestratorContract
+}
+
+fun interface CameraConnectionOrchestratorContract {
+    suspend fun connect(): PreparedCameraSession
 }
 
 class CameraSessionOpenContext internal constructor(
@@ -25,12 +28,6 @@ class CameraSessionOpenContext internal constructor(
         }
     }
 }
-
-class PendingCameraSession internal constructor(
-    val cameraID: String,
-    val capabilities: CameraMediaCapabilities,
-    internal val operations: CameraTransportOperations,
-)
 
 class UnexpectedCameraIdentityException(
     expectedCameraID: String,

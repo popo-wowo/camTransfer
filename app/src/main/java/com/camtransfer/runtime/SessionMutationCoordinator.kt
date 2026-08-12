@@ -2,6 +2,7 @@ package com.camtransfer.runtime
 
 import com.camtransfer.media.ActiveCameraSession
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.NonCancellable
@@ -60,28 +61,28 @@ class SessionMutationCoordinator(
             currentGeneration = generation::get,
         )
 
-        var pending: PendingCameraSession? = null
+        var prepared: PreparedCameraSession? = null
         try {
-            pending = sessionFactory.open(context)
-            context.requireCurrentCallback(pending.cameraID)
-            val installed = ActiveCameraSession.create(
-                identity = identity,
-                capabilities = pending.capabilities,
-                operations = pending.operations,
-            )
+            prepared = sessionFactory.createOrchestrator(context).connect()
+            context.requireCurrentCallback(prepared.identity.cameraID)
+            check(prepared.identity == identity) {
+                "prepared camera session identity does not match connection mutation"
+            }
+            val installed = ActiveCameraSession.create(prepared)
             check(activeSession == null) { "active camera session must be installed atomically" }
             activeSession = installed
+            prepared = null
             installed
         } catch (error: Throwable) {
             generation.compareAndSet(nextGeneration, nextGeneration + 1)
             activeSession = null
-            pending?.let { failed ->
-                withContext(NonCancellable) {
-                    ActiveCameraSession.create(
-                        identity = identity,
-                        capabilities = failed.capabilities,
-                        operations = failed.operations,
-                    ).close("session-open-failed")
+            prepared?.let { failed ->
+                try {
+                    withContext(NonCancellable) {
+                        failed.close("session-open-failed")
+                    }
+                } catch (cleanupFailure: Throwable) {
+                    error.addSuppressed(cleanupFailure)
                 }
             }
             throw error
@@ -95,10 +96,26 @@ class SessionMutationCoordinator(
 
     private suspend fun terminateActiveSession(reason: String): PhysicalCleanupOutcome {
         val session = activeSession ?: return lastTermination
-        children.cancelAndJoin(session.identity)
-        val outcome = session.close(reason)
-        if (activeSession === session) activeSession = null
-        lastTermination = outcome
-        return outcome
+        try {
+            var childFailure: Throwable? = null
+            try {
+                children.cancelAndJoin(session.identity)
+            } catch (failure: Throwable) {
+                childFailure = failure
+            }
+            try {
+                val outcome = session.close(reason)
+                childFailure?.let { throw it }
+                return outcome.also { lastTermination = it }
+            } catch (closeFailure: Throwable) {
+                childFailure?.let {
+                    it.addSuppressed(closeFailure)
+                    throw it
+                }
+                throw closeFailure
+            }
+        } finally {
+            if (activeSession === session) activeSession = null
+        }
     }
 }

@@ -25,6 +25,7 @@ import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadCommitJournalPhase
 import com.camtransfer.persistence.RoomRuntimeJournal
+import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -65,7 +66,7 @@ class DefaultCameraSessionRuntimeTest {
         var opens = 0
         val factory = CameraSessionFactory { context ->
             opens += 1
-            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+            preparedOrchestrator(context, operations)
         }
         val mutation = SessionMutationCoordinator(factory)
         val envelope = envelope(CameraRuntimeCommand.Connect("camera-a"), "connect-a", "camera-a")
@@ -90,7 +91,7 @@ class DefaultCameraSessionRuntimeTest {
     fun completeVerticalSliceUsesOneSessionCatalogGalleryDownloadAndDisconnect() = runBlocking {
         val operations = FakeOperations()
         val mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
-            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+            preparedOrchestrator(context, operations)
         })
         val runtime = DefaultCameraSessionRuntime(journal, mutation, sink = NoOpSink)
 
@@ -135,7 +136,7 @@ class DefaultCameraSessionRuntimeTest {
         val runtime = DefaultCameraSessionRuntime(
             journal,
             SessionMutationCoordinator(CameraSessionFactory { context ->
-                PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+                preparedOrchestrator(context, operations)
             }),
             sink = NoOpSink,
         )
@@ -176,7 +177,7 @@ class DefaultCameraSessionRuntimeTest {
         val factoryOperations = mutableListOf(firstOperations)
         val factory = CameraSessionFactory { context ->
             val operations = factoryOperations.removeFirstOrNull() ?: FakeOperations()
-            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+            preparedOrchestrator(context, operations)
         }
         val first = DefaultCameraSessionRuntime(journal, SessionMutationCoordinator(factory), sink = NoOpSink)
         first.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "recovery-connect", "camera-a"))
@@ -225,7 +226,7 @@ class DefaultCameraSessionRuntimeTest {
         val operations = FakeOperations()
         val mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
             events += "open:${context.expectedCameraID}"
-            PendingCameraSession(context.expectedCameraID, CameraMediaCapabilities.wifiPtpDefaults(), operations)
+            preparedOrchestrator(context, operations)
         })
         val runtime = DefaultCameraSessionRuntime(
             journal = journal,
@@ -252,6 +253,18 @@ class DefaultCameraSessionRuntimeTest {
         key: String,
         fingerprint: String,
     ) = CameraRuntimeCommandEnvelope(UUID.randomUUID(), key, fingerprint, command)
+
+    private fun preparedOrchestrator(
+        context: CameraSessionOpenContext,
+        operations: CameraTransportOperations,
+    ) = CameraConnectionOrchestratorContract {
+        PreparedCameraSession(
+            identity = context.identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+            cleanup = {},
+        )
+    }
 
     private suspend fun awaitDownloadState(
         runtime: DefaultCameraSessionRuntime,

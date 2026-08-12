@@ -1,62 +1,56 @@
 package com.camtransfer.media.wifi
 
-import com.camtransfer.media.CameraCatalogQuery
-import com.camtransfer.media.CameraCatalogSnapshot
-import com.camtransfer.media.CameraCommandContext
-import com.camtransfer.media.CameraDownloadSink
-import com.camtransfer.media.CameraMediaReference
-import com.camtransfer.media.CameraObjectDetails
-import com.camtransfer.media.CameraTransportOperations
-import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.media.CameraMediaCapabilities
+import com.camtransfer.runtime.CameraConnectionOrchestratorContract
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionOpenContext
 import com.camtransfer.runtime.CameraTransportKind
-import com.camtransfer.runtime.UnexpectedCameraIdentityException
+import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VendorWifiCameraSessionFactoryTest {
 
     @Test
-    fun opensTransportThenReturnsOperationsForStrictlyMatchedCamera() = runBlocking {
+    fun createsAndInvokesOnlyTheInjectedOrchestratorContract() = runBlocking {
         val events = mutableListOf<String>()
-        val operations = StubOperations()
         val identity = identity(generation = 3)
+        val prepared = PreparedCameraSession.forTesting { }
         val factory = VendorWifiCameraSessionFactory(
-            openTransport = { events += "open" },
-            currentCameraID = { "camera-a" },
-            operationsFactory = {
-                events += "operations"
-                operations
+            orchestratorFactory = { context ->
+                events += "create:${context.identity.sessionID}"
+                CameraConnectionOrchestratorContract {
+                    events += "connect"
+                    prepared
+                }
             },
         )
 
-        val pending = factory.open(context(identity, currentGeneration = 3))
+        val actual = factory.createOrchestrator(context(identity, currentGeneration = 3)).connect()
 
-        assertEquals(listOf("open", "operations"), events)
-        assertEquals("camera-a", pending.cameraID)
-        assertSame(operations, pending.operations)
-        assertTrue(pending.capabilities.supportsStreamingWrite)
+        assertSame(prepared, actual)
+        assertEquals(listOf("create:${identity.sessionID}", "connect"), events)
     }
 
     @Test
-    fun rejectsCameraIdentityChangeAfterTransportOpen() = runBlocking {
+    fun factoryDoesNotOpenTransportOrLoadCatalogBeforeOrchestratorConnect() {
+        var orchestratorCreated = false
         val identity = identity(generation = 7)
         val factory = VendorWifiCameraSessionFactory(
-            openTransport = { },
-            currentCameraID = { "camera-b" },
-            operationsFactory = { StubOperations() },
+            orchestratorFactory = {
+                orchestratorCreated = true
+                CameraConnectionOrchestratorContract {
+                    PreparedCameraSession.forTesting { }
+                }
+            },
         )
 
-        val failure = runCatching {
-            factory.open(context(identity, currentGeneration = 7))
-        }.exceptionOrNull()
+        factory.createOrchestrator(context(identity, currentGeneration = 7))
 
-        assertTrue(failure is UnexpectedCameraIdentityException)
+        assertEquals(true, orchestratorCreated)
     }
 
     private fun context(
@@ -74,15 +68,4 @@ class VendorWifiCameraSessionFactoryTest {
         transport = CameraTransportKind.WIFI_PTP,
         generation = generation,
     )
-
-    private class StubOperations : CameraTransportOperations {
-        override suspend fun queryCatalog(context: CameraCommandContext, query: CameraCatalogQuery): CameraCatalogSnapshot = error("unused")
-        override suspend fun readObjectInfo(context: CameraCommandContext, media: CameraMediaReference): CameraObjectDetails = error("unused")
-        override suspend fun readThumbnail(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
-        override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
-        override suspend fun writeOriginal(context: CameraCommandContext, media: CameraMediaReference, sink: CameraDownloadSink): Long = error("unused")
-        override suspend fun writeCompressed(context: CameraCommandContext, media: CameraMediaReference, sink: CameraDownloadSink): Long = error("unused")
-        override suspend fun drainCancelledCommand(context: CameraCommandContext): PhysicalCleanupOutcome = PhysicalCleanupOutcome.DRAINED
-        override suspend fun close(reason: String): PhysicalCleanupOutcome = PhysicalCleanupOutcome.CLOSED
-    }
 }

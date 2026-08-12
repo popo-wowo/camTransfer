@@ -9,6 +9,7 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -23,21 +24,22 @@ import org.junit.Test
 class SessionMutationCoordinatorTest {
 
     @Test
-    fun onlyOneSessionMutationRunsAtATimeAndInstallIsAtomic() = runBlocking {
+    fun onlyOneOrchestratorRunsInsideMutationFenceAndPreparedInstallIsAtomic() = runBlocking {
         val firstStarted = CompletableDeferred<CameraSessionOpenContext>()
         val releaseFirst = CompletableDeferred<Unit>()
-        val secondStarted = CompletableDeferred<Unit>()
-        var opens = 0
+        val secondCreated = CompletableDeferred<Unit>()
+        var creates = 0
         val coordinator = SessionMutationCoordinator(
             sessionFactory = CameraSessionFactory { context ->
-                opens += 1
-                if (opens == 1) {
-                    firstStarted.complete(context)
-                    releaseFirst.await()
-                } else {
-                    secondStarted.complete(Unit)
+                creates += 1
+                if (creates == 2) secondCreated.complete(Unit)
+                CameraConnectionOrchestratorContract {
+                    if (creates == 1) {
+                        firstStarted.complete(context)
+                        releaseFirst.await()
+                    }
+                    prepared(context.identity)
                 }
-                pending(context.expectedCameraID)
             },
         )
 
@@ -46,57 +48,62 @@ class SessionMutationCoordinatorTest {
         assertNull(coordinator.currentSession())
 
         val second = async { coordinator.connect("camera-b", CameraTransportKind.WIFI_PTP) }
-        assertFalse(secondStarted.isCompleted)
+        assertFalse(secondCreated.isCompleted)
 
         releaseFirst.complete(Unit)
         val firstSession = first.await()
-
         val secondSession = second.await()
+
         assertEquals("camera-a", firstSession.identity.cameraID)
         assertEquals("camera-b", secondSession.identity.cameraID)
         assertSame(secondSession, coordinator.currentSession())
-        assertTrue(secondStarted.isCompleted)
+        assertTrue(secondCreated.isCompleted)
     }
 
     @Test
-    fun staleCallbacksAndUnexpectedCameraIdentityAreRejected() = runBlocking {
-        lateinit var firstContext: CameraSessionOpenContext
-        val staleOperations = RecordingTransportOperations()
-        var opens = 0
-        val coordinator = SessionMutationCoordinator(
-            sessionFactory = CameraSessionFactory { context ->
-                opens += 1
-                if (opens == 1) {
-                    firstContext = context
-                    PendingCameraSession("camera-a", CameraMediaCapabilities.wifiPtpDefaults(), staleOperations)
-                } else {
-                    pending("camera-wrong")
-                }
-            },
+    fun preparedIdentityMustMatchExpectedSessionGenerationAndTransportBeforeInstall() = runBlocking {
+        val mismatches = listOf<(CameraSessionIdentity) -> CameraSessionIdentity>(
+            { it.copy(cameraID = "camera-wrong") },
+            { it.copy(sessionID = UUID.randomUUID()) },
+            { it.copy(generation = it.generation + 1) },
+            { it.copy(transport = CameraTransportKind.USB_MTP) },
         )
 
-        coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
-        assertTrue(firstContext.acceptsCallback("camera-a"))
-        coordinator.disconnect("switch-camera")
-        assertFalse(firstContext.acceptsCallback("camera-a"))
+        mismatches.forEach { mismatch ->
+            var cleanupCount = 0
+            val coordinator = SessionMutationCoordinator(
+                sessionFactory = CameraSessionFactory { context ->
+                    CameraConnectionOrchestratorContract {
+                        prepared(mismatch(context.identity)) { cleanupCount += 1 }
+                    }
+                },
+            )
 
-        val failure = runCatching {
-            coordinator.connect("camera-b", CameraTransportKind.WIFI_PTP)
-        }.exceptionOrNull()
+            val failure = runCatching {
+                coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+            }.exceptionOrNull()
 
-        assertTrue(failure is UnexpectedCameraIdentityException)
-        assertNull(coordinator.currentSession())
+            assertTrue(failure is IllegalStateException)
+            assertNull(coordinator.currentSession())
+            assertEquals(1, cleanupCount)
+        }
     }
 
     @Test
-    fun disconnectFencesThenCancelsChildrenBeforePhysicalClose() = runBlocking {
+    fun disconnectFencesThenCancelsChildrenClosesOperationsAndRunsPhysicalCleanupOnce() = runBlocking {
         val events = mutableListOf<String>()
         lateinit var openContext: CameraSessionOpenContext
-        val operations = RecordingTransportOperations(onClose = { events += "physical-close" })
+        val operations = RecordingTransportOperations(onClose = { events += "operations-close" })
         val coordinator = SessionMutationCoordinator(
             sessionFactory = CameraSessionFactory { context ->
                 openContext = context
-                PendingCameraSession("camera-a", CameraMediaCapabilities.wifiPtpDefaults(), operations)
+                CameraConnectionOrchestratorContract {
+                    prepared(
+                        identity = context.identity,
+                        operations = operations,
+                        cleanup = { events += "physical-cleanup" },
+                    )
+                }
             },
             children = object : ActiveSessionChildren {
                 override suspend fun cancelAndJoin(identity: CameraSessionIdentity) {
@@ -107,49 +114,131 @@ class SessionMutationCoordinatorTest {
         )
 
         coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
-        val outcome = coordinator.disconnect("user-exit")
+        val first = coordinator.disconnect("user-exit")
+        val second = coordinator.disconnect("duplicate-exit")
 
-        assertEquals(PhysicalCleanupOutcome.CLOSED, outcome)
-        assertEquals(listOf("children-cancel-join", "physical-close"), events)
+        assertEquals(PhysicalCleanupOutcome.CLOSED, first)
+        assertEquals(PhysicalCleanupOutcome.CLOSED, second)
+        assertEquals(
+            listOf("children-cancel-join", "operations-close", "physical-cleanup"),
+            events,
+        )
+        assertEquals(1, operations.closeCount)
         assertNull(coordinator.currentSession())
     }
 
     @Test
-    fun repeatedDisconnectSharesOnePhysicalTerminationResult() = runBlocking {
-        val closeStarted = CompletableDeferred<Unit>()
-        val releaseClose = CompletableDeferred<Unit>()
-        val operations = RecordingTransportOperations(
-            onClose = {
-                closeStarted.complete(Unit)
-                releaseClose.await()
+    fun orchestratorFailureCannotLeaveAnActiveSessionInstalled() = runBlocking {
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory {
+                CameraConnectionOrchestratorContract { error("connect failed") }
             },
         )
+
+        val failure = runCatching {
+            coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+        }.exceptionOrNull()
+
+        assertEquals("connect failed", failure?.message)
+        assertNull(coordinator.currentSession())
+    }
+
+    @Test
+    fun operationsCloseFailureStillRunsPhysicalCleanupAndRemovesActiveSession() = runBlocking {
+        var physicalCleanupCount = 0
+        val operations = RecordingTransportOperations(
+            closeFailure = IllegalStateException("operations close failed"),
+        )
         val coordinator = SessionMutationCoordinator(
-            sessionFactory = CameraSessionFactory { pending(it.expectedCameraID, operations) },
+            sessionFactory = CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    prepared(
+                        identity = context.identity,
+                        operations = operations,
+                        cleanup = { physicalCleanupCount += 1 },
+                    )
+                }
+            },
         )
         coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
 
-        val first = async { coordinator.disconnect("first") }
-        closeStarted.await()
-        val second = async { coordinator.disconnect("second") }
-        releaseClose.complete(Unit)
+        val failure = runCatching { coordinator.disconnect("transport-loss") }.exceptionOrNull()
 
-        assertEquals(PhysicalCleanupOutcome.CLOSED, first.await())
-        assertEquals(PhysicalCleanupOutcome.CLOSED, second.await())
+        assertEquals("operations close failed", failure?.message)
+        assertNull(coordinator.currentSession())
         assertEquals(1, operations.closeCount)
+        assertEquals(1, physicalCleanupCount)
     }
 
-    private fun pending(
-        cameraID: String,
+    @Test
+    fun childCancellationFailureStillClosesSessionAndPreservesFirstFailure() = runBlocking {
+        var physicalCleanupCount = 0
+        val operations = RecordingTransportOperations(
+            closeFailure = IllegalStateException("operations close failed"),
+        )
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    prepared(
+                        identity = context.identity,
+                        operations = operations,
+                        cleanup = { physicalCleanupCount += 1 },
+                    )
+                }
+            },
+            children = ActiveSessionChildren { error("children cancel failed") },
+        )
+        coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+
+        val failure = runCatching { coordinator.disconnect("transport-loss") }.exceptionOrNull()
+
+        assertEquals("children cancel failed", failure?.message)
+        assertEquals(listOf("operations close failed"), failure?.suppressed?.map { it.message })
+        assertNull(coordinator.currentSession())
+        assertEquals(1, operations.closeCount)
+        assertEquals(1, physicalCleanupCount)
+    }
+
+    @Test
+    fun preparedCleanupFailureDoesNotReplaceIdentityMismatch() = runBlocking {
+        lateinit var context: CameraSessionOpenContext
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { created ->
+                context = created
+                CameraConnectionOrchestratorContract {
+                    prepared(
+                        identity = created.identity.copy(sessionID = UUID.randomUUID()),
+                        cleanup = { error("prepared cleanup failed") },
+                    )
+                }
+            },
+        )
+
+        val failure = runCatching {
+            coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertTrue(failure?.message.orEmpty().contains("identity does not match"))
+        assertEquals(listOf("prepared cleanup failed"), failure?.suppressed?.map { it.message })
+        assertFalse(context.acceptsCallback("camera-a"))
+        assertNull(coordinator.currentSession())
+    }
+
+    private fun prepared(
+        identity: CameraSessionIdentity,
         operations: CameraTransportOperations = RecordingTransportOperations(),
-    ): PendingCameraSession = PendingCameraSession(
-        cameraID = cameraID,
+        cleanup: suspend (String) -> Unit = {},
+    ): PreparedCameraSession = PreparedCameraSession(
+        identity = identity,
         capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
         operations = operations,
+        cleanup = cleanup,
     )
 
     private class RecordingTransportOperations(
         private val onClose: suspend () -> Unit = {},
+        private val closeFailure: Throwable? = null,
     ) : CameraTransportOperations {
         var closeCount = 0
 
@@ -192,6 +281,7 @@ class SessionMutationCoordinatorTest {
         override suspend fun close(reason: String): PhysicalCleanupOutcome {
             closeCount += 1
             onClose()
+            closeFailure?.let { throw it }
             return PhysicalCleanupOutcome.CLOSED
         }
     }
