@@ -4,84 +4,128 @@
 
 ## 交付边界
 
-- Branch: `codex/android-dynamic-multimodel-terminal`
-- 验证前 HEAD: `df3733dcb3f0588bbface0a74683b4b56380a715`
-- 发布权威基线: `origin/main@0dcec69011db28b3e762df70ae3ae4dd5560135f`
-- 验证前关系: `origin/main...HEAD = 0 behind / 69 ahead`
-- `origin/main` 是当前分支祖先。
-- 最终提交 SHA 以包含本文件的 Git 提交及交付报告为准。
+- Branch：`codex/android-dynamic-multimodel-terminal`
+- 最终代码 HEAD：`a52da2b128757b1f46b055175636e98e371e8e7f`
+- 发布权威基线：`origin/main@0dcec69011db28b3e762df70ae3ae4dd5560135f`
+- `origin/main...HEAD = 0 behind / 71 ahead`
+- `origin/main` 是最终代码 HEAD 的祖先，ancestry check exit code 为 `0`。
 - 未 merge/push 到 `main`，未上传商店。
 
 ## 终态实现
 
-本分支沿用既有 Android 终态成果，没有从头重写。当前实现保持：
+本分支沿用并收口既有 Android 终态成果，没有从头重写：
 
-- 单一 `CameraSessionRuntime`、Orchestrator 和 reducer-owned `CameraRuntimeSnapshot`。
-- 动态 facts、compatibility registry、Plan Resolver 与 typed ExecutionState。
-- BLE/Wi-Fi/PTP Protocol Engine、唯一 Catalog Runtime 和 command/media lane。
-- 唯一 `CameraDownloadRuntime`、持久恢复、diagnostic/telemetry 与 generation/session fence。
-- UI 只提交 typed command 并观察 snapshot，不恢复 legacy production connection owner。
+- 单一 `CameraSessionRuntime`、`SessionMutationCoordinator`、Connection Orchestrator 和 reducer-owned `CameraRuntimeSnapshot`。
+- 动态 Facts、Compatibility Registry、Plan Resolver、per-strategy timeout/retry 与 typed ExecutionState。
+- BLE remembered direct-address → official scan 的显式 Plan/Execution fallback；addressless/name-only 记录 fail-closed。
+- BLE/Wi-Fi/PTP Protocol Engine 保留既有 wire cadence，camera-open complete round 覆盖 transport、INIT、OpenSession、Function/bootstrap，但不包含 Catalog。
+- Catalog 仅由 Runtime 的 `CameraRuntimeCommand.LoadGallery` 启动；Orchestrator 不查询或安装 Catalog。
+- 唯一 `CameraDownloadRuntime`、command/media lane、持久恢复、diagnostic/telemetry 与 generation/session fence。
+- Connection execution 通过独立 reducer mailbox 实时发布；Plan revision、evidence、current barrier、first failure 在 GalleryReady 前可观察。
+- UI 只提交 typed Runtime command 并观察 snapshot；旧 Gallery connection step ledger、Coordinator、Service、StepRunner、Steps、Policy/Adapter 均已删除。
 
-本次收口迁移了旧 Android WIP 的共享媒体筛选和 Quick Download 方向，并完成：
+## 旧 WIP 安全迁移
 
-- `CameraMediaFilterEngine` 的格式、日期、`NOT_DOWNLOADED` 共享筛选。
-- `QuickDownloadUseCase` 使用 EPHEMERAL Catalog，命令经唯一 Runtime mailbox。
-- Quick Download 复用唯一 Download owner，支持 `DISCONNECT_AFTER_COMPLETION` 和 `KEEP_SESSION_AND_RETURN_GALLERY`。
-- KEEP 路径先撤销旧 Gallery publication，并在完成后显式重查、安装新 Gallery；旧 session 引用受 catalog identity fence 拒绝。
-- no-match 不创建 batch；query/reload 失败发布可恢复 Catalog 状态且不杀死 mailbox。
-- pairing startup issue typed 贯通 Runtime、ViewModel 和 UI；独立 confirm action 复用 surviving handshake，不重新扫描。
-- cleanup 异常不覆盖首个 pairing failure，新 command attempt 可替换旧 startup issue。
+迁入当前终态分支：
 
-## 旧 WIP 保护证据
+- `CameraMediaFilterEngine`：格式、日期、`NOT_DOWNLOADED` 共享筛选。
+- `QuickDownloadUseCase`：EPHEMERAL Catalog 查询，经唯一 Runtime mailbox 和 Download owner 执行。
+- Quick Download 支持 `DISCONNECT_AFTER_COMPLETION` 与 `KEEP_SESSION_AND_RETURN_GALLERY`。
+- KEEP 路径在开始时撤销旧 Gallery publication，并在完成后显式重查、安装新 Gallery；旧 session 引用受 Catalog identity fence 拒绝。
+- no-match 不创建 batch；query/reload 失败发布 `CatalogFailedRecoverable`，不会终止 Runtime mailbox。
+- `Queued` 也占用 exclusive media lane，Quick Download 完成和新 Gallery 发布之间不会重新暴露旧 `galleryReady`。
+- pairing startup issue typed 贯通 Runtime、ViewModel 和 UI；独立 confirm intent 可复用 surviving handshake。
+- cleanup 异常不会覆盖首个 pairing failure；新 command attempt 可以替换旧 startup issue。
 
 受保护 worktree：`/Users/g01d-01-1224/Documents/camtransfer-android-thumbnail-visible-order-latest`
 
-- HEAD: `7952451c2b98e35bb7ab2f7a04d08df50a21de9a`
-- tracked diff SHA-256: `4ed648aa1b2fbe34693281e7c03ac99efd33ff924b15437b445c148b1199153e`
-- `CameraMediaFilterEngine.kt`: `6956d76e60281793eabf8dd3223d309447262a7638c8f93483fb46990f6a69a2`
-- `QuickDownloadUseCase.kt`: `5add15dc99d88d09d00d0a0d80d6d2e885577f7b7941b276540017ddeb116fd1`
-- `QuickDownloadUseCaseTest.kt`: `03dbfc988f7bdb9cfced04ebfd0c204e7448103b9a06c9d1c1a50134c46d687e`
-- status entries: 7（保持 dirty，未修改、stash、reset、clean 或覆盖）。
+- HEAD：`7952451c2b98e35bb7ab2f7a04d08df50a21de9a`
+- tracked diff SHA-256：`4ed648aa1b2fbe34693281e7c03ac99efd33ff924b15437b445c148b1199153e`
+- `CameraMediaFilterEngine.kt`：`6956d76e60281793eabf8dd3223d309447262a7638c8f93483fb46990f6a69a2`
+- `QuickDownloadUseCase.kt`：`5add15dc99d88d09d00d0a0d80d6d2e885577f7b7941b276540017ddeb116fd1`
+- `QuickDownloadUseCaseTest.kt`：`03dbfc988f7bdb9cfced04ebfd0c204e7448103b9a06c9d1c1a50134c46d687e`
+- status entries：`7`。
 
-主 worktree `/Users/g01d-01-1224/Documents/camtransfer` 仍有 107 个 status entries；本任务未修改、stash、reset、clean 或覆盖该 worktree。
+以上 HEAD、diff 和文件 hash 与初始保护证据一致。旧 worktree 未被修改、stash、reset、clean 或覆盖。
 
-## 自动化验证
+主 worktree `/Users/g01d-01-1224/Documents/camtransfer` 仍为 dirty；本任务未修改、stash、reset、clean 或覆盖它。其 status 数量包含大量既有/生成项，不能作为本分支交付文件数。
 
-Fresh command：
+## 最终自动化验证
 
-```bash
-JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
-ANDROID_HOME='/Users/g01d-01-1224/Library/Android/sdk' \
-/Users/g01d-01-1224/.gradle/wrapper/dists/gradle-8.9-bin/78qddjpeqn5v6yec3xb8kv9ca/gradle-8.9/bin/gradle \
-  :app:testDebugUnitTest :app:assembleDebug :app:lintDebug --no-daemon
-```
+工具链：
 
-结果：
+- `JAVA_HOME=/Applications/Android Studio.app/Contents/jbr/Contents/Home`
+- `ANDROID_HOME=/Users/g01d-01-1224/Library/Android/sdk`
+- Gradle 8.9：`/Users/g01d-01-1224/.gradle/wrapper/dists/gradle-8.9-bin/78qddjpeqn5v6yec3xb8kv9ca/gradle-8.9/bin/gradle`
+- Repository wrapper JAR 仍不存在，因此使用上述本机缓存 Gradle。
 
-- `BUILD SUCCESSFUL in 35s`
-- 57 actionable tasks: 19 executed, 38 up-to-date
-- JUnit XML: 96 files, 710 tests, 0 failures, 0 errors, 0 skipped
-- Lint: 0 Error, 50 Warning, 4 Information
-- 独立最终 review: `APPROVED`，0 Critical / 0 Important
-- `git diff --check`: passed
+命令分别执行，均使用 `--no-daemon --no-parallel --console=plain`：
+
+| Gate | Exit | 结果 |
+|---|---:|---|
+| `:app:testDebugUnitTest` | 0 | `BUILD SUCCESSFUL in 15s` |
+| `:app:assembleDebug` | 0 | `BUILD SUCCESSFUL in 8s` |
+| `:app:lintDebug` | 0 | `BUILD SUCCESSFUL in 33s` |
+| `git diff --check` | 0 | clean |
+
+JUnit XML：
+
+- XML files：`96`
+- tests：`704`
+- failures：`0`
+- errors：`0`
+- skipped：`0`
+
+Lint XML：
+
+- Error：`0`
+- Warning：`50`
+- Information：`4`
+- 未新增 lint baseline suppression。
+
+最终工作树：clean。最终代码审查中 Task 4、Task 5、Task 6/Quick Download 集成和 Task 7 均已关闭 Critical/Important finding；真实相机 E2E 不属于静态/单测 review 的证明范围。
 
 ## APK
 
-- Path: `/Users/g01d-01-1224/.codex/worktrees/f6df/camtransfer/app/build/outputs/apk/debug/app-debug.apk`
-- applicationId: `com.camtransfer`
-- versionCode: `8`
-- versionName: `0.6`
-- size: `34,815,665` bytes
-- SHA-256: `056b18d735a33b76f905b0a442cdd3af71f3ab0c9b59e8f901e88fc4942fe25b`
+- Path：`/Users/g01d-01-1224/.codex/worktrees/f6df/camtransfer/app/build/outputs/apk/debug/app-debug.apk`
+- applicationId：`com.camtransfer`
+- versionCode：`8`
+- versionName：`0.6`
+- minSdk：`29`
+- targetSdk：`35`
+- size：`34,815,645` bytes
+- SHA-256：`c20592c461eefef077030d9e9a6847fed2ad10471e5a636c01d01df4897da2cf`
+- APK build time：`2026-08-13 04:28:58 +0800`
+- final code commit time：`2026-08-13 04:26:15 +0800`
 
-## 设备与真实相机证据边界
+APK 的生成时间晚于最终代码 HEAD，产物与本次最终 `assembleDebug` 绑定。
 
-`adb devices -l` 返回空设备列表。因此以下项目为**未验证**，不能由单元测试、构建或 iOS/XApp 证据替代：
+## Android 设备验证
 
-- APK 真机安装、冷启动和 `CameraRuntimeService` 生命周期。
-- BLE scan、system bond、registration ACK、surviving-handshake confirm。
-- Wi-Fi/PTP/Catalog 完整连接链路。
-- X-T5、X-M5、X-E5 或其他真实机型连接成功。
-- thumbnail、HD preview、manual download、Quick Download、断连和恢复。
+`adb devices -l` 返回空设备列表。因此没有可执行目标，以下命令未运行：
 
-真实相机验收必须记录相机型号/固件、Android 设备/OS、应用 SHA、每个连接 barrier、Catalog counts/snapshot identity、媒体路径和 redacted persistent diagnostics。
+- `adb install -r app-debug.apk`
+- `dumpsys package com.camtransfer`
+- `am force-stop` / cold launch / monkey launch
+- Runtime、crash 与 persistent diagnostic logcat capture
+
+结论：APK 真机安装、启动及 `CameraRuntimeService` 生命周期为**未验证**。这不是自动化测试成功可以替代的证据。
+
+## 真实相机矩阵
+
+当前没有 Android 设备与相机日志；所有机型均只能标记为未验证。
+
+| Camera | Firmware | Android device / OS | APK SHA | Connection barriers | Catalog | Thumbnail / HD | Manual / Quick Download | Disconnect / Recovery | 结果 |
+|---|---|---|---|---|---|---|---|---|---|
+| X-T5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
+| X-M5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
+| X-E5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
+| 其他动态兼容机型 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：不得由模型名或 iOS 证据推断成功 |
+
+真实验收时必须为每次运行记录相机型号/固件、Android 设备/OS、APK SHA、Plan/rule、每个 barrier、Catalog count/snapshot identity、thumbnail/HD/manual/Quick Download 路径、断连恢复和脱敏 persistent diagnostics。
+
+## 最终结论
+
+- Android 终态架构、生产 owner 收口、Quick Download/Filter 迁移、legacy 删除和自动化门禁已完成。
+- 可安装 debug APK 已生成并绑定最终代码 HEAD。
+- 因 `adb` 无设备，真机安装/启动与真实相机多机型连接仍是明确的外部未验证项；在取得 Android 设备日志前不得宣称连接成功。
