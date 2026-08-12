@@ -3,6 +3,7 @@ package com.camtransfer.runtime.connection
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -50,6 +51,7 @@ class CameraConnectionOrchestrator(
     )
     private val resources = mutableListOf<FujifilmConnectionResource>()
     private var cleanupStarted = false
+    private val connectStarted = AtomicBoolean(false)
 
     val executionState: CameraConnectionExecutionState
 
@@ -65,6 +67,7 @@ class CameraConnectionOrchestrator(
     }
 
     suspend fun connect(): PreparedCameraSession {
+        check(connectStarted.compareAndSet(false, true)) { "connection orchestrator is one-shot" }
         try {
             if (executionState.plan.supportStatus == CameraSupportStatus.UNSUPPORTED) {
                 throw failure(
@@ -183,7 +186,7 @@ class CameraConnectionOrchestrator(
         }
     }
 
-    private suspend fun <T> execute(
+    private suspend fun <T : FujifilmAttemptBound> execute(
         barrier: CameraConnectionBarrier,
         resource: (T) -> FujifilmConnectionResource? = { null },
         operation: suspend (FujifilmConnectionAttempt) -> T,
@@ -195,6 +198,7 @@ class CameraConnectionOrchestrator(
             try {
                 val result = withTimeout(timeoutPolicy.attemptTimeoutMillis) { operation(attempt) }
                 resource(result)?.let { attempt.acquired(it) }
+                requireFence(result.fence, barrier)
                 requireCurrent(barrier)
                 attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
                 return result
@@ -246,6 +250,7 @@ class CameraConnectionOrchestrator(
             try {
                 val result = withTimeout(timeoutPolicy.attemptTimeoutMillis) { operation(attempt) }
                 attempt.acquired(result.resource)
+                requireFence(result.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
                 requireCurrent(CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
                 attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
                 return result
@@ -425,6 +430,15 @@ class CameraConnectionOrchestrator(
         }
     }
 
+    private fun requireFence(fence: FujifilmAttemptFence, barrier: CameraConnectionBarrier) {
+        if (fence.connectionSessionID != expectedIdentity.sessionID) {
+            throw failure(CameraConnectionFailureKind.IDENTITY_MISMATCH, barrier, "engine handle belongs to another session")
+        }
+        if (fence.generation != expectedIdentity.generation || fence.planRevision != executionState.plan.revision) {
+            throw failure(CameraConnectionFailureKind.STALE_GENERATION, barrier, "engine handle fence is stale")
+        }
+    }
+
     private suspend fun cleanupAfterFailure(reason: String) = withContext(NonCancellable) {
         try {
             cleanupOnce(reason)
@@ -448,8 +462,8 @@ class CameraConnectionOrchestrator(
 
     private fun failureKind(barrier: CameraConnectionBarrier): CameraConnectionFailureKind = when (barrier) {
         CameraConnectionBarrier.DISCOVERING,
-        CameraConnectionBarrier.IDENTITY_RESOLVED,
-        -> CameraConnectionFailureKind.IDENTITY_MISMATCH
+        -> CameraConnectionFailureKind.PTP_TRANSPORT_FAILED
+        CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionFailureKind.IDENTITY_MISMATCH
         CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionFailureKind.PAIRING_REJECTED
         CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING
         CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT

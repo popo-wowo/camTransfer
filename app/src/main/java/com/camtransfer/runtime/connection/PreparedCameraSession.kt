@@ -15,21 +15,55 @@ import java.util.UUID
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+class PreparedCameraSessionOwnership internal constructor(
+    private val cleanupOwner: SessionCleanupOwner,
+) {
+    suspend fun close(reason: String) = cleanupOwner.close(reason)
+}
+
+internal class SessionCleanupOwner(
+    private val cleanup: suspend (String) -> Unit,
+) {
+    private val mutex = Mutex()
+    private var closed = false
+
+    suspend fun close(reason: String) {
+        mutex.withLock {
+            if (closed) return
+            cleanup(reason)
+            closed = true
+        }
+    }
+}
+
 class PreparedCameraSession internal constructor(
     val identity: CameraSessionIdentity,
     val capabilities: CameraMediaCapabilities,
     internal val operations: CameraTransportOperations,
-    private val cleanup: suspend (String) -> Unit,
+    cleanup: suspend (String) -> Unit,
 ) {
-    private val cleanupMutex = Mutex()
-    private var cleanupStarted = false
+    private val stateLock = Any()
+    private val cleanupOwner = SessionCleanupOwner(cleanup)
+    private var transferred = false
+    private var preparedClosed = false
+
+    fun transferOwnership(): PreparedCameraSessionOwnership = synchronized(stateLock) {
+        check(!preparedClosed) { "prepared session is already closed" }
+        check(!transferred) { "prepared session ownership was already transferred" }
+        transferred = true
+        PreparedCameraSessionOwnership(cleanupOwner)
+    }
 
     suspend fun close(reason: String) {
-        cleanupMutex.withLock {
-            if (cleanupStarted) return
-            cleanupStarted = true
+        val shouldClose = synchronized(stateLock) {
+            if (transferred || preparedClosed) {
+                false
+            } else {
+                preparedClosed = true
+                true
+            }
         }
-        cleanup(reason)
+        if (shouldClose) cleanupOwner.close(reason)
     }
 
     companion object {

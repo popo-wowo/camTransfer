@@ -1,9 +1,13 @@
 package com.camtransfer.runtime.connection
 
 import kotlinx.coroutines.test.runTest
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class FujifilmProtocolEngineContractTest {
@@ -62,4 +66,103 @@ class FujifilmProtocolEngineContractTest {
 
         assertEquals(1, cleanups)
     }
+
+    @Test
+    fun preparedSessionTransfersTheOnlyCleanupOwnerExactlyOnce() = runTest {
+        var cleanups = 0
+        val session = PreparedCameraSession.forTesting { cleanups += 1 }
+
+        val owner = session.transferOwnership()
+        session.close("prepared-after-handoff")
+        owner.close("active-owner")
+        owner.close("active-owner-again")
+
+        assertEquals(1, cleanups)
+        assertThrows(IllegalStateException::class.java) { session.transferOwnership() }
+    }
+
+    @Test
+    fun failedInstallCanStillClosePreparedOwnerBeforeHandoff() = runTest {
+        var cleanups = 0
+        val session = PreparedCameraSession.forTesting { cleanups += 1 }
+
+        session.close("install-failed")
+        session.close("install-failed-again")
+
+        assertEquals(1, cleanups)
+    }
+
+    @Test
+    fun everyTypedStageHandleCarriesAnAttemptFence() {
+        listOf(
+            DiscoveredEndpoint::class.java,
+            ResolvedCamera::class.java,
+            BleSession::class.java,
+            TransferAuthorization::class.java,
+            CameraAccessPoint::class.java,
+            WifiBinding::class.java,
+            PtpTransport::class.java,
+            InitializedPtp::class.java,
+            OpenCameraSession::class.java,
+            NegotiatedGalleryFunction::class.java,
+        ).forEach { type ->
+            assertTrue("${type.simpleName} must expose an AttemptFence", type.declaredFields.any {
+                it.type.simpleName == "FujifilmAttemptFence"
+            })
+        }
+    }
+
+    @Test
+    fun attemptResourceSnapshotsAreThreadSafeAndRejectBlankResourceIDs() {
+        val attempt = testAttempt()
+        val executor = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(100)
+        repeat(100) { index ->
+            executor.execute {
+                start.await()
+                attempt.acquired(TestConnectionResource("resource-$index"))
+                attempt.resources()
+                done.countDown()
+            }
+        }
+
+        start.countDown()
+        done.await()
+        executor.shutdown()
+
+        assertEquals(100, attempt.resources().map { it.resourceID }.toSet().size)
+        assertThrows(IllegalArgumentException::class.java) {
+            attempt.acquired(TestConnectionResource(""))
+        }
+    }
+
+    private fun testAttempt(): FujifilmConnectionAttempt {
+        val identity = com.camtransfer.runtime.CameraSessionIdentity(
+            UUID.fromString("00000000-0000-0000-0000-000000000222"),
+            "camera-a",
+            com.camtransfer.runtime.CameraTransportKind.WIFI_PTP,
+            2,
+        )
+        val plan = CameraConnectionPlanResolver.resolve(
+            CameraCompatibilityFacts(compatibilityFamily = CameraCompatibilityFamily.RED),
+            CameraCompatibilityRegistry(
+                schemaVersion = 1,
+                version = 1,
+                rules = listOf(
+                    CameraCompatibilityRule(
+                        id = "red",
+                        evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+                        family = CameraCompatibilityFamily.RED,
+                        supportStatus = CameraSupportStatus.VERIFIED,
+                        provenance = CameraRuleProvenance("test", "thread-safe"),
+                        strategies = CameraConnectionStrategies.baseline(),
+                    ),
+                ),
+            ),
+        ).plan
+        return FujifilmConnectionAttempt(identity, CameraCompatibilityFacts(), plan)
+    }
+
+    private data class TestConnectionResource(override val resourceID: String) : FujifilmConnectionResource
 }

@@ -3,54 +3,91 @@ package com.camtransfer.runtime.connection
 import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.runtime.CameraSessionIdentity
+import java.util.UUID
+
+data class FujifilmAttemptFence(
+    val connectionSessionID: UUID,
+    val generation: Long,
+    val planRevision: Int,
+)
+
+interface FujifilmAttemptBound {
+    val fence: FujifilmAttemptFence
+}
 
 class FujifilmConnectionAttempt(
     val expectedIdentity: CameraSessionIdentity,
     val facts: CameraCompatibilityFacts,
     val plan: CameraConnectionPlan,
 ) {
+    fun fence() = FujifilmAttemptFence(expectedIdentity.sessionID, expectedIdentity.generation, plan.revision)
+
     private val acquiredResources = mutableListOf<FujifilmConnectionResource>()
 
     fun acquired(resource: FujifilmConnectionResource) {
-        acquiredResources += resource
+        require(resource.resourceID.isNotBlank()) { "connection resource ID must not be blank" }
+        synchronized(acquiredResources) { acquiredResources += resource }
     }
 
-    internal fun resources(): List<FujifilmConnectionResource> = acquiredResources.toList()
+    internal fun resources(): List<FujifilmConnectionResource> =
+        synchronized(acquiredResources) { acquiredResources.toList() }
 }
 
 interface FujifilmConnectionResource {
     val resourceID: String
 }
 
-data class DiscoveredEndpoint(val evidence: CameraConnectionEvidence.DiscoveryCompleted)
-data class ResolvedCamera(val evidence: CameraConnectionEvidence.IdentityResolved)
+data class DiscoveredEndpoint(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.DiscoveryCompleted,
+) : FujifilmAttemptBound
+data class ResolvedCamera(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.IdentityResolved,
+) : FujifilmAttemptBound
 
 data class BleSession(
+    override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.PairedOrReconnected,
     private val resource: FujifilmConnectionResource,
-) : FujifilmConnectionResource by resource
+) : FujifilmConnectionResource by resource, FujifilmAttemptBound
 
-data class TransferAuthorization(val evidence: CameraConnectionEvidence.TransferAuthorized)
-data class CameraAccessPoint(val evidence: CameraConnectionEvidence.CameraAccessPointReady)
+data class TransferAuthorization(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.TransferAuthorized,
+) : FujifilmAttemptBound
+data class CameraAccessPoint(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.CameraAccessPointReady,
+) : FujifilmAttemptBound
 
 data class WifiBinding(
+    override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.WifiBound,
     private val resource: FujifilmConnectionResource,
-) : FujifilmConnectionResource by resource
+) : FujifilmConnectionResource by resource, FujifilmAttemptBound
 
 data class PtpTransport(
+    override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.PtpTransportConnected,
     private val resource: FujifilmConnectionResource,
-) : FujifilmConnectionResource by resource
+) : FujifilmConnectionResource by resource, FujifilmAttemptBound
 
-data class InitializedPtp(val evidence: CameraConnectionEvidence.PtpInitAcknowledged)
+data class InitializedPtp(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.PtpInitAcknowledged,
+) : FujifilmAttemptBound
 
 data class OpenCameraSession(
+    override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.PtpSessionOpened,
     private val resource: FujifilmConnectionResource,
-) : FujifilmConnectionResource by resource
+) : FujifilmConnectionResource by resource, FujifilmAttemptBound
 
-data class NegotiatedGalleryFunction(val evidence: CameraConnectionEvidence.FunctionNegotiated)
+data class NegotiatedGalleryFunction(
+    override val fence: FujifilmAttemptFence,
+    val evidence: CameraConnectionEvidence.FunctionNegotiated,
+) : FujifilmAttemptBound
 
 class FujifilmEngineAttemptException(
     message: String,
@@ -61,12 +98,13 @@ class FujifilmEngineAttemptException(
 }
 
 class FujifilmPreparedGallerySession internal constructor(
+    override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.GallerySessionPrepared,
     val identity: CameraSessionIdentity,
     val capabilities: CameraMediaCapabilities,
     internal val operations: CameraTransportOperations,
     resource: FujifilmConnectionResource?,
-) {
+) : FujifilmAttemptBound {
     val resource: FujifilmConnectionResource = requireNotNull(resource) {
         "prepared gallery session must own a cleanup resource"
     }

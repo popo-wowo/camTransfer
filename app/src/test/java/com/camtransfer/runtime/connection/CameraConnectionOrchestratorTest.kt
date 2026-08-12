@@ -69,6 +69,28 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun discoveryFailureUsesTransportTaxonomy() = runTest {
+        val orchestrator = orchestrator(ScriptedEngine(failAt = "discover"))
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
+        assertEquals(CameraConnectionBarrier.DISCOVERING, failure.failure.barrier)
+    }
+
+    @Test
+    fun crossAttemptHandleFenceFailsStaleBeforeCompletingBarrier() = runTest {
+        val engine = ScriptedEngine(foreignFenceAt = "authorizeTransfer")
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
+        assertFalse(orchestrator.executionState.completedBarriers.contains(CameraConnectionBarrier.TRANSFER_AUTHORIZED))
+        assertEquals(1, engine.calls.count { it == "authorizeTransfer" })
+    }
+
+    @Test
     fun staleGenerationStopsBeforeRecordingReturnedEvidence() = runTest {
         var current = true
         val engine = ScriptedEngine(afterCall = { call -> if (call == "reconnectOrPair") current = false })
@@ -331,6 +353,34 @@ class CameraConnectionOrchestratorTest {
         assertEquals(0, engine.cleanupCalls)
     }
 
+    @Test
+    fun orchestratorRejectsSecondConnectOnTheSameInstance() = runTest {
+        val engine = ScriptedEngine()
+        val orchestrator = orchestrator(engine)
+
+        val prepared = orchestrator.connect()
+        val rejected = assertThrows(IllegalStateException::class.java) {
+            kotlinx.coroutines.test.runTest { orchestrator.connect() }
+        }
+
+        assertTrue(rejected.message.orEmpty().contains("one-shot"))
+        assertEquals(1, engine.calls.count { it == "discover" })
+        prepared.close("done")
+    }
+
+    @Test
+    fun orchestratorRejectsConcurrentConnectOnTheSameInstance() = runTest {
+        val engine = ScriptedEngine(cancelAt = "authorizeTransfer")
+        val orchestrator = orchestrator(engine)
+        val first = async { orchestrator.connect() }
+        runCurrent()
+
+        assertThrows(IllegalStateException::class.java) {
+            kotlinx.coroutines.test.runTest { orchestrator.connect() }
+        }
+        first.cancel()
+    }
+
     private fun orchestrator(
         engine: ScriptedEngine,
         retryAttempts: Int = 1,
@@ -405,6 +455,7 @@ class CameraConnectionOrchestratorTest {
         private val cleanupFails: Boolean = false,
         private val cleanupFailsAtCall: Int? = null,
         private val functionNotRequired: Boolean = false,
+        private val foreignFenceAt: String? = null,
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
@@ -414,12 +465,12 @@ class CameraConnectionOrchestratorTest {
         var catalogCalls = 0
         private val attempts = mutableMapOf<String, Int>()
 
-        override suspend fun discover(attempt: FujifilmConnectionAttempt) = DiscoveredEndpoint(step(
+        override suspend fun discover(attempt: FujifilmConnectionAttempt) = DiscoveredEndpoint(attempt.fence(), step(
             "discover",
             CameraConnectionEvidence.DiscoveryCompleted(attempt.plan.revision, "red-family", 1),
         ).evidence)
 
-        override suspend fun resolveIdentity(discovered: DiscoveredEndpoint, attempt: FujifilmConnectionAttempt) = ResolvedCamera(step(
+        override suspend fun resolveIdentity(discovered: DiscoveredEndpoint, attempt: FujifilmConnectionAttempt) = ResolvedCamera(attempt.fence(), step(
             "resolveIdentity",
             CameraConnectionEvidence.IdentityResolved(
                 attempt.plan.revision,
@@ -447,14 +498,19 @@ class CameraConnectionOrchestratorTest {
                 ),
                 TestResource("ble"),
             )
-            return BleSession(step.evidence, requireNotNull(step.resource))
+            return BleSession(attempt.fence(), step.evidence, requireNotNull(step.resource))
         }
 
         override suspend fun authorizeTransfer(ble: BleSession, attempt: FujifilmConnectionAttempt): TransferAuthorization {
             if (partialResourceAt == "authorizeTransfer") {
                 attempt.acquired(TestResource("attempt-authorizeTransfer"))
             }
-            return TransferAuthorization(step(
+            val fence = if (foreignFenceAt == "authorizeTransfer") {
+                attempt.fence().copy(generation = attempt.fence().generation + 1)
+            } else {
+                attempt.fence()
+            }
+            return TransferAuthorization(fence, step(
                 "authorizeTransfer",
                 CameraConnectionEvidence.TransferAuthorized(
                     attempt.plan.revision,
@@ -464,7 +520,7 @@ class CameraConnectionOrchestratorTest {
             ).evidence)
         }
 
-        override suspend fun activateWirelessGallery(authorization: TransferAuthorization, attempt: FujifilmConnectionAttempt) = CameraAccessPoint(step(
+        override suspend fun activateWirelessGallery(authorization: TransferAuthorization, attempt: FujifilmConnectionAttempt) = CameraAccessPoint(attempt.fence(), step(
             "activateWirelessGallery",
             CameraConnectionEvidence.CameraAccessPointReady(
                 attempt.plan.revision,
@@ -488,7 +544,7 @@ class CameraConnectionOrchestratorTest {
                 ),
                 TestResource("wifi"),
             )
-            return WifiBinding(step.evidence, requireNotNull(step.resource))
+            return WifiBinding(attempt.fence(), step.evidence, requireNotNull(step.resource))
         }
 
         override suspend fun openPtpTransport(wifi: WifiBinding, attempt: FujifilmConnectionAttempt): PtpTransport {
@@ -503,10 +559,10 @@ class CameraConnectionOrchestratorTest {
                 ),
                 TestResource("ptp-transport"),
             )
-            return PtpTransport(step.evidence, requireNotNull(step.resource))
+            return PtpTransport(attempt.fence(), step.evidence, requireNotNull(step.resource))
         }
 
-        override suspend fun initializePtp(transport: PtpTransport, attempt: FujifilmConnectionAttempt) = InitializedPtp(step(
+        override suspend fun initializePtp(transport: PtpTransport, attempt: FujifilmConnectionAttempt) = InitializedPtp(attempt.fence(), step(
             "initializePtp",
             CameraConnectionEvidence.PtpInitAcknowledged(
                 attempt.plan.revision,
@@ -522,10 +578,10 @@ class CameraConnectionOrchestratorTest {
                 CameraConnectionEvidence.PtpSessionOpened(attempt.plan.revision, "red-gatt", "ptp-session"),
                 TestResource("ptp-session"),
             )
-            return OpenCameraSession(step.evidence, requireNotNull(step.resource))
+            return OpenCameraSession(attempt.fence(), step.evidence, requireNotNull(step.resource))
         }
 
-        override suspend fun inspectGalleryFunction(session: OpenCameraSession, attempt: FujifilmConnectionAttempt) = NegotiatedGalleryFunction(step(
+        override suspend fun inspectGalleryFunction(session: OpenCameraSession, attempt: FujifilmConnectionAttempt) = NegotiatedGalleryFunction(attempt.fence(), step(
             "inspectGalleryFunction",
             CameraConnectionEvidence.FunctionNegotiated(
                 attempt.plan.revision,
@@ -553,6 +609,7 @@ class CameraConnectionOrchestratorTest {
                 TestResource("gallery"),
             )
             return FujifilmPreparedGallerySession(
+                fence = attempt.fence(),
                 evidence = step.evidence,
                 identity = attempt.expectedIdentity.copy(cameraID = preparedIdentity),
                 capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
