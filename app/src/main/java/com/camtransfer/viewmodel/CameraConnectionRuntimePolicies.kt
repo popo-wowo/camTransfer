@@ -16,7 +16,6 @@ internal object CameraConnectionRetryPolicy {
     fun targetForStep(step: CameraConnectionStep?): CameraConnectionRetryTarget = when (step) {
         CameraConnectionStep.PairingConfirmation -> CameraConnectionRetryTarget.PairingConfirmation
         CameraConnectionStep.JoinCameraWifi -> CameraConnectionRetryTarget.WifiHandoffWithoutBle
-        CameraConnectionStep.LoadGallery -> CameraConnectionRetryTarget.GalleryEntryWithBle
         CameraConnectionStep.ConnectPtp,
         CameraConnectionStep.RegistrationConsistencyCheck,
         -> CameraConnectionRetryTarget.ResetConnection
@@ -27,7 +26,14 @@ internal object CameraConnectionRetryPolicy {
         null,
         -> CameraConnectionRetryTarget.PairingScan
         CameraConnectionStep.CameraPairingMode -> CameraConnectionRetryTarget.PairingModeConfirmation
-        else -> CameraConnectionRetryTarget.GalleryEntryWithBle
+        CameraConnectionStep.ConfirmGalleryMode,
+        CameraConnectionStep.ReconnectPairedBle,
+        CameraConnectionStep.TransferAuthorization,
+        CameraConnectionStep.ActivateCameraWifi,
+        CameraConnectionStep.WaitCameraWifiReady,
+        CameraConnectionStep.ExistingPtpProbe,
+        CameraConnectionStep.SavePairing,
+        -> CameraConnectionRetryTarget.GalleryEntryWithBle
     }
 }
 

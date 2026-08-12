@@ -106,6 +106,24 @@ class CameraRuntimeOwnerGraphTest {
     }
 
     @Test
+    fun legacyStepLedgerAndLoadGalleryStepAreDeletedButRuntimeCatalogCommandRemains() {
+        assertTrue(
+            runCatching {
+                Class.forName("com.camtransfer.service.CameraVendorOfficialGalleryConnectionPolicy")
+            }.isFailure,
+        )
+        assertTrue(
+            runCatching {
+                Class.forName("com.camtransfer.service.CameraVendorOfficialGalleryConnectionAdapter")
+            }.isFailure,
+        )
+        assertFalse(com.camtransfer.service.CameraConnectionStep.entries.any { it.name == "LoadGallery" })
+
+        val command = CameraRuntimeCommand.LoadGallery("all-media")
+        assertEquals("all-media", command.queryFingerprint)
+    }
+
+    @Test
     fun catalogStartupIsRuntimeOwnedAndAbsentFromConnectionGraph() {
         val runtime = source("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt")
         val orchestrator = source("src/main/java/com/camtransfer/runtime/connection/CameraConnectionOrchestrator.kt")

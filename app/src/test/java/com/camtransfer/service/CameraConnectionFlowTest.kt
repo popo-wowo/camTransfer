@@ -3,8 +3,6 @@ package com.camtransfer.service
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
-import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
@@ -21,87 +19,6 @@ class CameraConnectionFlowTest {
 
         assertTrue(cleanupAttempted)
         assertTrue(primary === preserved)
-    }
-
-    @Test
-    fun officialGalleryConnectionStepsFollowConfirmedProtocolOrder() {
-        assertEquals(
-            listOf(
-                CameraConnectionStep.ReconnectPairedBle,
-                CameraConnectionStep.TransferAuthorization,
-                CameraConnectionStep.ActivateCameraWifi,
-                CameraConnectionStep.WaitCameraWifiReady,
-                CameraConnectionStep.JoinCameraWifi,
-                CameraConnectionStep.ConnectPtp,
-                CameraConnectionStep.ConfirmGalleryMode,
-                CameraConnectionStep.LoadGallery,
-            ),
-            CameraVendorOfficialGalleryConnectionPolicy.RequiredSteps,
-        )
-    }
-
-    @Test
-    fun officialGalleryConnectionCannotSkipRequiredConfirmedSteps() {
-        val completed = listOf(CameraConnectionStep.ReconnectPairedBle)
-
-        assertTrue(
-            CameraVendorOfficialGalleryConnectionPolicy.canRunStep(
-                CameraConnectionStep.TransferAuthorization,
-                completed,
-            )
-        )
-        assertFalse(
-            CameraVendorOfficialGalleryConnectionPolicy.canRunStep(
-                CameraConnectionStep.JoinCameraWifi,
-                completed,
-            )
-        )
-    }
-
-    @Test
-    fun transferAuthorizationUsesSingleFreshOfficialWifiConfiguration() {
-        val officialConfiguration = CameraVendorWifiNetworkConfiguration(
-            ssid = "FUJIFILM-X-T5-003B",
-            passphrase = "12345678",
-            isHidden = false,
-            bssid = "aa:bb:cc:dd:ee:ff",
-        )
-
-        assertEquals(
-            listOf(officialConfiguration),
-            CameraVendorOfficialGalleryConnectionPolicy.officialWifiConfigurations(officialConfiguration),
-        )
-    }
-
-    @Test
-    fun transferAuthorizationDoesNotFallBackToRememberedWifiConfiguration() {
-        val result = runCatching {
-            CameraVendorOfficialGalleryConnectionPolicy.officialWifiConfigurations(null)
-        }
-
-        assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("官方 Wi-Fi"))
-    }
-
-    @Test
-    fun officialGalleryConnectionWaitsForPtpServiceBeforeOpeningAlbumChannel() {
-        assertEquals(
-            CameraVendorPtpConnectionStartupPolicy.STARTUP_DELAY_MS,
-            CameraVendorOfficialGalleryConnectionPolicy.delayBeforeStepMs(CameraConnectionStep.ConnectPtp),
-        )
-        assertEquals(0L, CameraVendorOfficialGalleryConnectionPolicy.delayBeforeStepMs(CameraConnectionStep.JoinCameraWifi))
-    }
-
-    @Test
-    fun officialGalleryConnectionAdapterRecordsOnlySuccessfulSteps() = runBlocking {
-        val adapter = CameraVendorOfficialGalleryConnectionAdapter()
-        adapter.confirmStep(CameraConnectionStep.ReconnectPairedBle) { "ble" }
-
-        runCatching {
-            adapter.confirmStep(CameraConnectionStep.ActivateCameraWifi) { "wifi" }
-        }
-
-        assertEquals(listOf(CameraConnectionStep.ReconnectPairedBle), adapter.confirmedSteps())
     }
 
     @Test
@@ -278,11 +195,11 @@ class CameraConnectionFlowTest {
     @Test
     fun notConnectedToCameraWhileLoadingGalleryClassifiesAsGalleryLoadFailure() {
         val issue = CameraConnectionIssueClassifier.fromThrowable(
-            step = CameraConnectionStep.LoadGallery,
+            step = CameraConnectionStep.ConfirmGalleryMode,
             throwable = IllegalStateException("Not connected to camera"),
         )
 
         assertEquals(CameraConnectionFailure.GalleryLoadFailed, issue.failure)
-        assertEquals(CameraConnectionStep.LoadGallery, issue.step)
+        assertEquals(CameraConnectionStep.ConfirmGalleryMode, issue.step)
     }
 }

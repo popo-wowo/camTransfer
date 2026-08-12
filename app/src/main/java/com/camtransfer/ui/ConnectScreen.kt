@@ -424,8 +424,7 @@ internal object ConnectionCameraIdentityPolicy {
                 activeStep == CameraConnectionStep.WaitCameraWifiReady ||
                 activeStep == CameraConnectionStep.JoinCameraWifi ||
                 activeStep == CameraConnectionStep.ConnectPtp ||
-                activeStep == CameraConnectionStep.ConfirmGalleryMode ||
-                activeStep == CameraConnectionStep.LoadGallery -> CameraIdentityRingState.Connecting
+                activeStep == CameraConnectionStep.ConfirmGalleryMode -> CameraIdentityRingState.Connecting
             statusText.startsWith("相机在线") ||
                 state == ConnectionState.CONNECTED -> CameraIdentityRingState.BleOnline
             else -> CameraIdentityRingState.Neutral
@@ -1097,7 +1096,7 @@ internal object ConnectionLiveGuidancePolicy {
             CameraConnectionStep.StaleBondCheck -> "请先确认"
             CameraConnectionStep.JoinCameraWifi,
             CameraConnectionStep.ConnectPtp,
-            CameraConnectionStep.LoadGallery -> "需要你处理"
+            CameraConnectionStep.ConfirmGalleryMode -> "需要你处理"
             else -> "实时提醒"
         }
 
@@ -1110,7 +1109,7 @@ internal object ConnectionLiveGuidancePolicy {
             ConnectionState.PAIRED -> CameraConnectionStep.SavePairing
             ConnectionState.CONNECTING_WIFI -> CameraConnectionStep.JoinCameraWifi
             ConnectionState.CONNECTING_PTP -> CameraConnectionStep.ConnectPtp
-            ConnectionState.CONNECTED -> CameraConnectionStep.LoadGallery
+            ConnectionState.CONNECTED -> CameraConnectionStep.ConfirmGalleryMode
             ConnectionState.ERROR -> CameraConnectionStep.EnvironmentCheck
         }
 
@@ -1234,7 +1233,7 @@ private fun StatusIndicator(
 }
 
 private val ConnectionLiveGuidanceContent.isSuccess: Boolean
-    get() = step == CameraConnectionStep.LoadGallery && title == "已连接"
+    get() = step == CameraConnectionStep.ConfirmGalleryMode && title == "已连接"
 
 private fun liveGuidanceAccentColor(content: ConnectionLiveGuidanceContent): Color =
     when {

@@ -48,7 +48,6 @@ class CameraConnectionStatusPolicyTest {
         assertEquals(ConnectionState.CONNECTING_WIFI, CameraConnectionUiPolicy.stateForStep(CameraConnectionStep.JoinCameraWifi))
         assertEquals(ConnectionState.CONNECTING_PTP, CameraConnectionUiPolicy.stateForStep(CameraConnectionStep.ConnectPtp))
         assertEquals(ConnectionState.CONNECTING_PTP, CameraConnectionUiPolicy.stateForStep(CameraConnectionStep.ConfirmGalleryMode))
-        assertEquals(ConnectionState.CONNECTING_PTP, CameraConnectionUiPolicy.stateForStep(CameraConnectionStep.LoadGallery))
     }
 
     @Test
@@ -66,8 +65,8 @@ class CameraConnectionStatusPolicyTest {
     }
 
     @Test
-    fun galleryLoadFailureRetriesGalleryEntryWithBleInsteadOfPtpProbe() {
-        val target = CameraConnectionRetryPolicy.targetForStep(CameraConnectionStep.LoadGallery)
+    fun galleryBootstrapFailureRetriesGalleryEntryWithBleInsteadOfPtpProbe() {
+        val target = CameraConnectionRetryPolicy.targetForStep(CameraConnectionStep.ConfirmGalleryMode)
 
         assertEquals(CameraConnectionRetryTarget.GalleryEntryWithBle, target)
     }
