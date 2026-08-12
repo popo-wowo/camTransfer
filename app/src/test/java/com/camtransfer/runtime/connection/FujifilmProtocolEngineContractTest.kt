@@ -3,6 +3,7 @@ package com.camtransfer.runtime.connection
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FujifilmProtocolEngineContractTest {
@@ -20,6 +21,35 @@ class FujifilmProtocolEngineContractTest {
             names,
         )
         assertFalse(names.any { it.contains("catalog", ignoreCase = true) || it.contains("loadGallery", ignoreCase = true) })
+    }
+
+    @Test
+    fun engineMethodsConsumeTypedPreviousStageHandles() {
+        val previousHandleByMethod = mapOf(
+            "resolveIdentity" to "DiscoveredEndpoint",
+            "reconnectOrPair" to "ResolvedCamera",
+            "authorizeTransfer" to "BleSession",
+            "activateWirelessGallery" to "TransferAuthorization",
+            "joinCameraWifi" to "CameraAccessPoint",
+            "openPtpTransport" to "WifiBinding",
+            "initializePtp" to "PtpTransport",
+            "openCameraSession" to "InitializedPtp",
+            "inspectGalleryFunction" to "OpenCameraSession",
+            "prepareGallerySession" to "NegotiatedGalleryFunction",
+        )
+
+        previousHandleByMethod.forEach { (methodName, expectedType) ->
+            val parameterNames = FujifilmProtocolEngine::class.java.declaredMethods
+                .single { it.name == methodName }
+                .parameterTypes
+                .map { it.simpleName }
+            assertEquals(listOf(expectedType, "FujifilmConnectionAttempt", "Continuation"), parameterNames)
+        }
+        listOf("BleSession", "WifiBinding", "PtpTransport", "OpenCameraSession").forEach { typeName ->
+            val type = Class.forName("com.camtransfer.runtime.connection.$typeName")
+            assertTrue(FujifilmConnectionResource::class.java.isAssignableFrom(type))
+        }
+        Class.forName("com.camtransfer.runtime.connection.FujifilmEngineAttemptException")
     }
 
     @Test
