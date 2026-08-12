@@ -61,6 +61,41 @@ class ProductionFujifilmProtocolEngineAdapterTest {
     }
 
     @Test
+    fun targetRecordWithoutAddressRejectsAmbiguousSameNameAdvertisements() {
+        val target = pairedRecord(
+            cameraID = "SERIAL_CANONICAL",
+            deviceName = "Same Camera Name",
+            bluetoothAddress = null,
+        )
+        val matches = listOf(
+            FujifilmBleAdvertisement("Same Camera Name", "AA:BB:CC:DD:EE:01"),
+            FujifilmBleAdvertisement("Same Camera Name", "AA:BB:CC:DD:EE:02"),
+        ).filter { FujifilmTargetPairingRecordMatcher.matches(target, it) }
+
+        assertEquals(2, matches.size)
+        assertEquals(null, FujifilmTargetPairingRecordMatcher.requireUnique(target, matches))
+    }
+
+    @Test
+    fun pairingAndActivationDispatchRejectUnknownStrategiesBeforeWire() = runTest {
+        var wireCalls = 0
+
+        listOf(PairingStrategyID.UNSUPPORTED, PairingStrategyID("unknown-pairing")).forEach { strategy ->
+            val failure = runCatching {
+                FujifilmBleStrategyDispatcher.pairing(strategy) { wireCalls += 1 }
+            }.exceptionOrNull()
+            assertTrue(failure is FujifilmProtocolStrategyException)
+        }
+        listOf(ActivationStrategyID.UNSUPPORTED, ActivationStrategyID("unknown-activation")).forEach { strategy ->
+            val failure = runCatching {
+                FujifilmBleStrategyDispatcher.activation(strategy) { wireCalls += 1 }
+            }.exceptionOrNull()
+            assertTrue(failure is FujifilmProtocolStrategyException)
+        }
+        assertEquals(0, wireCalls)
+    }
+
+    @Test
     fun missingTargetRecordOrAdvertisementFailsSafelyWithoutSelectingAnotherCamera() {
         val records = listOf(pairedRecord("camera-b", "Camera B", "AA:BB:CC:DD:EE:02"))
         var connectCalls = 0
@@ -308,7 +343,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         ).readText()
 
         assertTrue(
-            productionSource.indexOf("acquired(resource)\n            handshake.performHandshake") >= 0,
+            productionSource.indexOf("acquired(resource)\n            FujifilmBleStrategyDispatcher.pairing") >= 0,
         )
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            val network = wifiConnector.connect") >= 0,
@@ -318,6 +353,12 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         )
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            val response = connection.openSessionOnce") >= 0,
+        )
+        assertTrue(
+            productionSource.contains("mediaSession(attempt.expectedIdentity, inspected.connection, acquired)"),
+        )
+        assertTrue(
+            productionSource.contains("ptpConnection.reopenTransportForInitRetry()"),
         )
     }
 

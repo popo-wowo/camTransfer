@@ -9,6 +9,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import com.camtransfer.protocol.CameraVendorPtpInitPolicy
 
 data class CameraConnectionTimeoutPolicy(
     val attemptTimeoutMillis: Long,
@@ -136,10 +137,7 @@ class CameraConnectionOrchestrator(
             }
             record(transport.evidence)
 
-            val initialized = execute(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
-                requireInputFence(transport.fence, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
-                engine.initializePtp(transport, it)
-            }
+            val initialized = initializePtpWithFallback(transport)
             record(initialized.evidence)
             reviseAfterPtpInit(initialized.evidence)
 
@@ -326,6 +324,60 @@ class CameraConnectionOrchestrator(
         )
     }
 
+    private suspend fun initializePtpWithFallback(transport: PtpTransport): InitializedPtp {
+        val variants = CameraVendorPtpInitPolicy.sequenceForStrategy(executionState.plan.ptpInitStrategy.value)
+        var lastFailure: CameraConnectionException? = null
+        variants.forEachIndexed { index, (strategyID, _) ->
+            try {
+                val initialized = executeOnce(
+                    CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+                    ptpInitStrategy = PtpInitStrategyID(strategyID),
+                ) { attempt ->
+                    requireInputFence(transport.fence, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
+                    engine.initializePtp(transport, attempt)
+                }
+                executionState.recordPtpInitAttempt(CameraPtpInitAttempt(initialized.evidence.strategy, succeeded = true))
+                return initialized
+            } catch (failure: CameraConnectionException) {
+                executionState.recordPtpInitAttempt(
+                    CameraPtpInitAttempt(PtpInitStrategyID(strategyID), succeeded = false, failureDetail = failure.failure.detail),
+                )
+                lastFailure = failure
+                if (index + 1 == variants.size) throw failure
+            }
+        }
+        throw checkNotNull(lastFailure)
+    }
+
+    private suspend fun <T : FujifilmAttemptBound> executeOnce(
+        barrier: CameraConnectionBarrier,
+        ptpInitStrategy: PtpInitStrategyID,
+        operation: suspend (FujifilmConnectionAttempt) -> T,
+    ): T {
+        requireCurrent(barrier)
+        val attempt = attempt(ptpInitStrategy)
+        try {
+            val result = withTimeout(timeoutPolicy.attemptTimeoutMillis) { operation(attempt) }
+            requireFence(result.fence, barrier)
+            requireCurrent(barrier)
+            attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
+            return result
+        } catch (timeout: TimeoutCancellationException) {
+            val timeoutFailure = FujifilmEngineAttemptException("${barrier.name} timed out", timeout, attempt.resources())
+            cleanupAttemptResources(timeoutFailure.partialResources, barrier, timeoutFailure)
+            throw failure(failureKind(barrier), barrier, "${barrier.name} timed out", timeoutFailure)
+        } catch (cancelled: CancellationException) {
+            cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, cancelled)
+            throw cancelled
+        } catch (connection: CameraConnectionException) {
+            cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, connection)
+            throw connection
+        } catch (cause: Throwable) {
+            val cleaned = cleanupAttemptFailure(cause, barrier, attempt.resources())
+            throw failure(failureKind(barrier), barrier, cleaned.message ?: "engine attempt failed", cleaned)
+        }
+    }
+
     private fun record(evidence: CameraConnectionEvidence) {
         executionState.complete(evidence.barrier, evidence)
     }
@@ -440,7 +492,8 @@ class CameraConnectionOrchestrator(
         functionEvidence = functionEvidence,
     )
 
-    private fun attempt() = FujifilmConnectionAttempt(expectedIdentity, executionState.facts, executionState.plan)
+    private fun attempt(ptpInitStrategy: PtpInitStrategyID = executionState.plan.ptpInitStrategy) =
+        FujifilmConnectionAttempt(expectedIdentity, executionState.facts, executionState.plan, ptpInitStrategy)
 
     private fun requireCurrent(barrier: CameraConnectionBarrier) {
         if (!isCurrent()) {

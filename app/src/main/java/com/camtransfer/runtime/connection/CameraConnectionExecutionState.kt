@@ -1,6 +1,17 @@
 package com.camtransfer.runtime.connection
 
 import java.util.UUID
+import com.camtransfer.protocol.CameraVendorPtpInitPolicy
+
+data class CameraPtpInitAttempt(
+    val strategy: PtpInitStrategyID,
+    val succeeded: Boolean,
+    val failureDetail: String? = null,
+) {
+    init {
+        require(succeeded || !failureDetail.isNullOrBlank()) { "failed PTP INIT attempt needs a detail" }
+    }
+}
 
 data class CameraPlanRevisionRecord(
     val previousRevision: Int,
@@ -21,6 +32,7 @@ class CameraConnectionExecutionState private constructor(
     private val completed = linkedSetOf<CameraConnectionBarrier>()
     private val evidenceByBarrier = linkedMapOf<CameraConnectionBarrier, CameraConnectionEvidence>()
     private val revisions = mutableListOf<CameraPlanRevisionRecord>()
+    private val initAttempts = mutableListOf<CameraPtpInitAttempt>()
 
     var plan: CameraConnectionPlan = plan
         private set
@@ -36,6 +48,19 @@ class CameraConnectionExecutionState private constructor(
         private set
     val revisionHistory: List<CameraPlanRevisionRecord>
         get() = revisions.toList()
+    val ptpInitAttempts: List<CameraPtpInitAttempt>
+        get() = initAttempts.toList()
+
+    fun recordPtpInitAttempt(attempt: CameraPtpInitAttempt) {
+        check(firstFailure == null) { "failed connection state is terminal" }
+        require(currentBarrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
+            "PTP INIT attempts are only valid at the PTP INIT barrier"
+        }
+        require(allowedPtpInitStrategies(plan.ptpInitStrategy).contains(attempt.strategy)) {
+            "PTP INIT attempt is not allowed by the current plan"
+        }
+        initAttempts += attempt
+    }
 
     fun complete(barrier: CameraConnectionBarrier, barrierEvidence: CameraConnectionEvidence) {
         check(firstFailure == null) { "failed connection state is terminal" }
@@ -46,7 +71,7 @@ class CameraConnectionExecutionState private constructor(
         require(barrierEvidence.ruleId.isNotBlank()) { "evidence rule id must not be blank" }
         when (barrierEvidence) {
             is CameraConnectionEvidence.PtpInitAcknowledged -> require(
-                barrierEvidence.strategy == plan.ptpInitStrategy,
+                allowedPtpInitStrategies(plan.ptpInitStrategy).contains(barrierEvidence.strategy),
             ) { "PTP INIT evidence strategy must match current plan" }
             is CameraConnectionEvidence.FunctionNegotiated -> {
                 require(barrierEvidence.strategy == plan.negotiationStrategy) {
@@ -191,6 +216,10 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     initialCatalog = initialCatalogStrategy,
     retryPolicy = retryPolicy,
 )
+
+private fun allowedPtpInitStrategies(strategy: PtpInitStrategyID): Set<PtpInitStrategyID> =
+    runCatching { CameraVendorPtpInitPolicy.sequenceForStrategy(strategy.value).map { PtpInitStrategyID(it.first) }.toSet() }
+        .getOrElse { setOf(strategy) }
 
 private fun CameraCompatibilityFacts.mergeMonotonically(
     newer: CameraCompatibilityFacts,

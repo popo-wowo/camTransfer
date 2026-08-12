@@ -88,7 +88,7 @@ data class CameraConnectionStrategies(
         fun baseline() = CameraConnectionStrategies(
             pairing = PairingStrategyID("current-baseline"),
             activation = ActivationStrategyID("current-baseline"),
-            ptpInit = PtpInitStrategyID("current-baseline"),
+            ptpInit = PtpInitStrategyID("current-baseline-sequence"),
             negotiation = SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
             galleryBootstrap = GalleryBootstrapStrategyID.CURRENT_BASELINE,
             initialCatalog = InitialCatalogStrategyID("current-baseline"),

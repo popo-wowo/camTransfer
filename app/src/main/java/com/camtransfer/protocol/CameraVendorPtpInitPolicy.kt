@@ -30,4 +30,15 @@ object CameraVendorPtpInitPolicy {
             "current-baseline-zero-ip" -> legacyInitVariants().last()
             else -> throw IllegalArgumentException("unsupported PTP INIT strategy: $strategyID")
         }
+
+    fun sequenceForStrategy(strategyID: String): List<Pair<String, CameraVendorPtpInitVariant>> =
+        when (strategyID) {
+            "current-baseline-sequence", "current-baseline" -> listOf(
+                "current-baseline-client-ip" to legacyInitVariants().first(),
+                "current-baseline-zero-ip" to legacyInitVariants().last(),
+            )
+            "current-baseline-client-ip" -> listOf(strategyID to legacyInitVariants().first())
+            "current-baseline-zero-ip" -> listOf(strategyID to legacyInitVariants().last())
+            else -> throw IllegalArgumentException("unsupported PTP INIT strategy: $strategyID")
+        }
 }

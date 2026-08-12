@@ -139,6 +139,27 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun ptpInitFallsBackToZeroIpVariantWithoutReplayingCompletedTransport() = runTest {
+        val engine = ScriptedEngine(failPtpInitStrategies = setOf("current-baseline-client-ip"))
+        val orchestrator = orchestrator(engine)
+
+        val prepared = orchestrator.connect()
+
+        assertEquals(1, engine.calls.count { it == "openPtpTransport" })
+        assertEquals(
+            listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            engine.ptpInitStrategies,
+        )
+        assertEquals(
+            listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            orchestrator.executionState.ptpInitAttempts.map { it.strategy.value },
+        )
+        assertFalse(orchestrator.executionState.ptpInitAttempts.first().succeeded)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.last().succeeded)
+        prepared.close("done")
+    }
+
+    @Test
     fun accessPointTimeoutUsesBarrierSpecificTaxonomy() = runTest {
         val engine = ScriptedEngine(delayAt = "activateWirelessGallery")
         val orchestrator = orchestrator(engine, timeoutPolicy = CameraConnectionTimeoutPolicy(1))
@@ -504,11 +525,13 @@ class CameraConnectionOrchestratorTest {
         private val cleanupFailsAtCall: Int? = null,
         private val functionNotRequired: Boolean = false,
         private val foreignFenceAt: String? = null,
+        private val failPtpInitStrategies: Set<String> = emptySet(),
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
         val cleanedResources = mutableListOf<String>()
         val cleanupBatches = mutableListOf<List<String>>()
+        val ptpInitStrategies = mutableListOf<String>()
         var cleanupCalls = 0
         var catalogCalls = 0
         private val attempts = mutableMapOf<String, Int>()
@@ -611,15 +634,19 @@ class CameraConnectionOrchestratorTest {
             return PtpTransport(outputFence("openPtpTransport", attempt), step.evidence, requireNotNull(step.resource))
         }
 
-        override suspend fun initializePtp(transport: PtpTransport, attempt: FujifilmConnectionAttempt) = InitializedPtp(attempt.fence(), step(
-            "initializePtp",
-            CameraConnectionEvidence.PtpInitAcknowledged(
-                attempt.plan.revision,
-                "red-gatt",
-                attempt.plan.ptpInitStrategy,
-                CameraPtpTransport.CAMERA_VENDOR_LEGACY,
-            ),
-        ).evidence)
+        override suspend fun initializePtp(transport: PtpTransport, attempt: FujifilmConnectionAttempt): InitializedPtp {
+            ptpInitStrategies += attempt.ptpInitStrategy.value
+            if (attempt.ptpInitStrategy.value in failPtpInitStrategies) error("${attempt.ptpInitStrategy.value} failed")
+            return InitializedPtp(attempt.fence(), step(
+                "initializePtp",
+                CameraConnectionEvidence.PtpInitAcknowledged(
+                    attempt.plan.revision,
+                    "red-gatt",
+                    attempt.ptpInitStrategy,
+                    CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                ),
+            ).evidence)
+        }
 
         override suspend fun openCameraSession(initialized: InitializedPtp, attempt: FujifilmConnectionAttempt): OpenCameraSession {
             val step = step(

@@ -122,6 +122,11 @@ class PtpConnection {
         }
     }
 
+    suspend fun reopenTransportForInitRetry() {
+        check(cmdSocket != null) { "PTP transport is not open" }
+        closeTransportSocket()
+    }
+
     suspend fun initializePtpOnce(
         variant: CameraVendorPtpInitVariant,
         clientName: String = "CamTransfer",

@@ -40,4 +40,16 @@ class CameraVendorPtpInitPolicyTest {
             CameraVendorPtpInitPolicy.variantForStrategy("current-baseline-zero-ip").includeClientIpInGuid,
         )
     }
+
+    @Test
+    fun baselineSequenceKeepsClientIpThenZeroIpFallbackAuditable() {
+        val sequence = CameraVendorPtpInitPolicy.sequenceForStrategy("current-baseline-sequence")
+
+        assertEquals(
+            listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            sequence.map { it.first },
+        )
+        assertEquals(true, sequence.first().second.includeClientIpInGuid)
+        assertEquals(false, sequence.last().second.includeClientIpInGuid)
+    }
 }
