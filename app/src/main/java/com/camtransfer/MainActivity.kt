@@ -255,19 +255,6 @@ fun CamTransferApp(trialDays: Long) {
 }
 
 internal object CameraScreenRoutePolicy {
-    fun shouldOpenBrowseFromGalleryConnectionEvent(
-        lastHandledGalleryConnectionEvent: Long,
-        galleryConnectionEvent: Long,
-        isReturningToConnect: Boolean,
-        connectionState: ConnectionState,
-        currentScreen: Screen,
-    ): Boolean =
-        galleryConnectionEvent > 0 &&
-            galleryConnectionEvent != lastHandledGalleryConnectionEvent &&
-            !isReturningToConnect &&
-            connectionState == ConnectionState.CONNECTED &&
-            currentScreen == Screen.CONNECT
-
     fun shouldReturnToConnect(
         isWiredImport: Boolean,
         hasActiveCameraSource: Boolean,

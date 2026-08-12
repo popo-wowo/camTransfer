@@ -1,11 +1,44 @@
 package com.camtransfer.runtime
 
 import java.util.UUID
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.camtransfer.runtime.connection.CameraConnectionBarrier
+import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
+import com.camtransfer.runtime.connection.CameraConnectionFailure
+import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 
 class CameraRuntimeSnapshotTest {
+
+    @Test
+    fun connectionExecutionIsObservableWithoutGalleryReady() {
+        val session = sessionIdentity(generation = 9)
+        val failure = CameraConnectionFailure(
+            kind = CameraConnectionFailureKind.PTP_INIT_REJECTED,
+            barrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            detail = "init rejected",
+        )
+        val execution = CameraConnectionExecutionSnapshot(
+            connectionSessionID = session.sessionID,
+            generation = session.generation,
+            planID = "plan-current",
+            planRevision = 2,
+            revisionHistory = emptyList(),
+            matchedRuleID = "rule-current",
+            completedBarriers = setOf(CameraConnectionBarrier.DISCOVERING),
+            evidence = emptyMap(),
+            currentBarrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            firstFailure = failure,
+        )
+
+        val snapshot = CameraRuntimeSnapshot.initial().copy(connection = execution)
+
+        assertFalse(snapshot.galleryReady)
+        assertEquals(2, snapshot.connection?.planRevision)
+        assertEquals(failure, snapshot.connection?.firstFailure)
+    }
 
     @Test
     fun initialSnapshotIsNotGalleryReady() {

@@ -13,6 +13,9 @@ import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeMediaKey
 import com.camtransfer.runtime.CameraSessionState
+import com.camtransfer.runtime.CameraRuntimeSnapshot
+import com.camtransfer.runtime.connection.CameraConnectionBarrier
+import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.service.CameraRuntimeClient
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraConnectionStep
@@ -23,6 +26,10 @@ import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 enum class ConnectionState {
@@ -37,6 +44,88 @@ enum class ConnectionState {
     ERROR,
 }
 
+data class CameraRuntimeConnectionPresentation(
+    val state: ConnectionState,
+    val statusText: String,
+    val error: String?,
+    val currentBarrier: CameraConnectionBarrier?,
+    val planRevision: Int?,
+    val firstFailure: CameraConnectionFailure?,
+    val galleryReady: Boolean,
+) {
+    companion object {
+        fun from(
+            snapshot: CameraRuntimeSnapshot,
+            hasRememberedPairing: Boolean,
+        ): CameraRuntimeConnectionPresentation {
+            val execution = snapshot.connection
+            val failure = execution?.firstFailure
+            val state = when {
+                failure != null || snapshot.session is CameraSessionState.Failed -> ConnectionState.ERROR
+                snapshot.session is CameraSessionState.TransportReady -> ConnectionState.CONNECTED
+                snapshot.session is CameraSessionState.Disconnecting -> ConnectionState.CONNECTING_PTP
+                snapshot.session is CameraSessionState.Connecting -> stateForBarrier(execution?.currentBarrier)
+                hasRememberedPairing -> ConnectionState.PAIRED
+                else -> ConnectionState.IDLE
+            }
+            val status = when {
+                failure != null -> "连接失败：${failure.barrier.name}"
+                snapshot.galleryReady -> "相机相册已就绪"
+                snapshot.session is CameraSessionState.TransportReady -> "相机会话已连接，可读取相册"
+                snapshot.session is CameraSessionState.Disconnecting -> "正在安全断开相机"
+                snapshot.session is CameraSessionState.Connecting -> statusForBarrier(execution?.currentBarrier)
+                hasRememberedPairing -> "相机已配对"
+                else -> "尚未配对相机"
+            }
+            return CameraRuntimeConnectionPresentation(
+                state = state,
+                statusText = status,
+                error = failure?.detail,
+                currentBarrier = execution?.currentBarrier,
+                planRevision = execution?.planRevision,
+                firstFailure = failure,
+                galleryReady = snapshot.galleryReady,
+            )
+        }
+
+        private fun stateForBarrier(barrier: CameraConnectionBarrier?): ConnectionState = when (barrier) {
+            CameraConnectionBarrier.DISCOVERING,
+            CameraConnectionBarrier.IDENTITY_RESOLVED,
+            -> ConnectionState.SCANNING
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+            CameraConnectionBarrier.TRANSFER_AUTHORIZED,
+            CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY,
+            -> ConnectionState.CONNECTING_BLE
+            CameraConnectionBarrier.WIFI_BOUND -> ConnectionState.CONNECTING_WIFI
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+            CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
+            -> ConnectionState.CONNECTING_PTP
+            null -> ConnectionState.CONNECTING_BLE
+        }
+
+        private fun statusForBarrier(barrier: CameraConnectionBarrier?): String = when (barrier) {
+            CameraConnectionBarrier.DISCOVERING -> "正在发现相机"
+            CameraConnectionBarrier.IDENTITY_RESOLVED -> "正在确认相机身份"
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> "正在连接相机蓝牙"
+            CameraConnectionBarrier.TRANSFER_AUTHORIZED -> "正在获取传输授权"
+            CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> "正在启动相机 Wi-Fi"
+            CameraConnectionBarrier.WIFI_BOUND -> "正在连接相机 Wi-Fi"
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+            CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
+            -> "正在建立相机会话"
+            null -> "正在准备相机会话"
+        }
+    }
+}
+
 class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     private val client = CameraRuntimeClient(app)
     private val pairingStore = CameraVendorPairedCameraStore(app)
@@ -45,22 +134,44 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     val snapshot = client.snapshot
     val gallerySession = client.gallerySession
 
-    private val _state = MutableStateFlow(ConnectionState.IDLE)
-    val state: StateFlow<ConnectionState> = _state.asStateFlow()
-    private val _statusText = MutableStateFlow("")
-    val statusText: StateFlow<String> = _statusText.asStateFlow()
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error.asStateFlow()
-    private val _connectionIssue = MutableStateFlow<CameraConnectionIssue?>(null)
-    val connectionIssue: StateFlow<CameraConnectionIssue?> = _connectionIssue.asStateFlow()
-    private val _activeStep = MutableStateFlow<CameraConnectionStep?>(null)
-    val activeStep: StateFlow<CameraConnectionStep?> = _activeStep.asStateFlow()
     private val _pairedCameras = MutableStateFlow<List<CameraVendorPairedCameraRecord>>(emptyList())
     val pairedCameras: StateFlow<List<CameraVendorPairedCameraRecord>> = _pairedCameras.asStateFlow()
     private val _selectedCameraId = MutableStateFlow<String?>(null)
     val selectedCameraId: StateFlow<String?> = _selectedCameraId.asStateFlow()
-    private val _galleryConnectionEvent = MutableStateFlow(0L)
-    val galleryConnectionEvent: StateFlow<Long> = _galleryConnectionEvent.asStateFlow()
+    val connectionPresentation = combine(snapshot, _pairedCameras) { current, cameras ->
+        CameraRuntimeConnectionPresentation.from(current, cameras.isNotEmpty())
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        CameraRuntimeConnectionPresentation.from(snapshot.value, pairingStore.loadAll().isNotEmpty()),
+    )
+    val state = connectionPresentation.map { it.state }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.state)
+    val statusText = connectionPresentation.map { it.statusText }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.statusText)
+    val error = connectionPresentation.map { it.error }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.error)
+    val connectionIssue = connectionPresentation.map<CameraRuntimeConnectionPresentation, CameraConnectionIssue?> { null }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val activeStep = connectionPresentation.map { presentation ->
+        when (presentation.currentBarrier) {
+            CameraConnectionBarrier.DISCOVERING -> CameraConnectionStep.BleScan
+            CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionStep.RegistrationConsistencyCheck
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionStep.ReconnectPairedBle
+            CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionStep.TransferAuthorization
+            CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> CameraConnectionStep.ActivateCameraWifi
+            CameraConnectionBarrier.WIFI_BOUND -> CameraConnectionStep.JoinCameraWifi
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            -> CameraConnectionStep.ConnectPtp
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+            CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
+            -> CameraConnectionStep.ConfirmGalleryMode
+            null -> null
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val _preferCompressedDownloads = MutableStateFlow(
         transferPrefs.getBoolean("downloadCompressionEnabled", false),
     )
@@ -81,21 +192,6 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             client.bind()
             client.snapshot.collect { current ->
-                _state.value = when (current.session) {
-                    CameraSessionState.Idle -> if (_pairedCameras.value.isEmpty()) ConnectionState.IDLE else ConnectionState.PAIRED
-                    is CameraSessionState.Connecting -> ConnectionState.CONNECTING_WIFI
-                    is CameraSessionState.TransportReady -> ConnectionState.CONNECTED
-                    is CameraSessionState.Disconnecting -> ConnectionState.CONNECTING_PTP
-                    is CameraSessionState.Failed -> ConnectionState.ERROR
-                }
-                _statusText.value = when (current.session) {
-                    CameraSessionState.Idle -> if (_pairedCameras.value.isEmpty()) "尚未配对相机" else "相机已配对"
-                    is CameraSessionState.Connecting -> "正在建立相机会话"
-                    is CameraSessionState.TransportReady -> if (current.galleryReady) "相机相册已就绪" else "正在读取相机相册"
-                    is CameraSessionState.Disconnecting -> "正在安全断开相机"
-                    is CameraSessionState.Failed -> "相机会话失败"
-                }
-                if (current.galleryReady) _galleryConnectionEvent.value += 1
                 applyDownloadState(current.download)
             }
         }
@@ -237,7 +333,6 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun runCommandFlow(pairWhenMissing: Boolean) {
-        _error.value = null
         val connectCommand = if (pairWhenMissing) {
             CameraRuntimeCommand.PairAndConnect
         } else {
@@ -250,7 +345,6 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             payloadFingerprint = connectCommand.toString(),
         )
         if (connectResult !is CameraRuntimeCommandResult.Completed) {
-            _error.value = (connectResult as? CameraRuntimeCommandResult.Failed)?.error?.message ?: "连接失败"
             return
         }
         refreshPairedCameras()
@@ -260,16 +354,13 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             payloadFingerprint = "all-media",
         )
         if (galleryResult !is CameraRuntimeCommandResult.Completed) {
-            _error.value = (galleryResult as? CameraRuntimeCommandResult.Failed)?.error?.message ?: "读取相册失败"
+            return
         }
     }
 
     private fun refreshPairedCameras() {
         _pairedCameras.value = pairingStore.loadAll()
         _selectedCameraId.value = pairingStore.load()?.cameraId
-        if (_pairedCameras.value.isNotEmpty() && _state.value == ConnectionState.IDLE) {
-            _state.value = ConnectionState.PAIRED
-        }
     }
 
     private fun applyDownloadState(download: CameraDownloadState) {

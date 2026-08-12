@@ -26,6 +26,32 @@ import org.junit.Test
 class SessionMutationCoordinatorTest {
 
     @Test
+    fun observerReceivesRealMutationIdentityAndRejectsStaleCallbacks() = runBlocking {
+        lateinit var firstContext: CameraSessionOpenContext
+        val observed = mutableListOf<Pair<CameraSessionIdentity, Int>>()
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { context ->
+                firstContext = context
+                CameraConnectionOrchestratorContract {
+                    context.publishConnectionExecution(
+                        executionSnapshot(context.identity, revision = 1),
+                    )
+                    prepared(context.identity)
+                }
+            },
+        )
+
+        val first = coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP) { identity, execution ->
+            observed += identity to execution.planRevision
+        }
+        coordinator.disconnect("replace")
+
+        firstContext.publishConnectionExecution(executionSnapshot(first.identity, revision = 2))
+
+        assertEquals(listOf(first.identity to 1), observed)
+    }
+
+    @Test
     fun onlyOneOrchestratorRunsInsideMutationFenceAndPreparedInstallIsAtomic() = runBlocking {
         val firstStarted = CompletableDeferred<CameraSessionOpenContext>()
         val releaseFirst = CompletableDeferred<Unit>()
@@ -291,6 +317,22 @@ class SessionMutationCoordinatorTest {
         capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
         operations = operations,
         cleanup = cleanup,
+    )
+
+    private fun executionSnapshot(
+        identity: CameraSessionIdentity,
+        revision: Int,
+    ) = com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot(
+        connectionSessionID = identity.sessionID,
+        generation = identity.generation,
+        planID = "plan",
+        planRevision = revision,
+        revisionHistory = emptyList(),
+        matchedRuleID = "rule",
+        completedBarriers = emptySet(),
+        evidence = emptyMap(),
+        currentBarrier = com.camtransfer.runtime.connection.CameraConnectionBarrier.DISCOVERING,
+        firstFailure = null,
     )
 
     private class RecordingTransportOperations(

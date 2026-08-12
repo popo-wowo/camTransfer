@@ -4,6 +4,7 @@ import com.camtransfer.media.ActiveCameraSession
 import com.camtransfer.media.ActiveSessionInstallProbe
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.runtime.connection.PreparedCameraSession
+import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.NonCancellable
@@ -53,6 +54,7 @@ class SessionMutationCoordinator private constructor(
     suspend fun connect(
         expectedCameraID: String,
         transport: CameraTransportKind,
+        connectionExecutionObserver: (CameraSessionIdentity, CameraConnectionExecutionSnapshot) -> Unit = { _, _ -> },
     ): ActiveCameraSession = mutationMutex.withLock {
         require(expectedCameraID.isNotBlank()) { "expected camera identity must not be blank" }
         val nextGeneration = generation.incrementAndGet()
@@ -67,6 +69,7 @@ class SessionMutationCoordinator private constructor(
             expectedCameraID = expectedCameraID,
             identity = identity,
             currentGeneration = generation::get,
+            connectionExecutionObserver = connectionExecutionObserver,
         )
 
         var prepared: PreparedCameraSession? = null

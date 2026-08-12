@@ -26,6 +26,10 @@ import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadCommitJournalPhase
 import com.camtransfer.persistence.RoomRuntimeJournal
 import com.camtransfer.runtime.connection.PreparedCameraSession
+import com.camtransfer.runtime.connection.CameraConnectionBarrier
+import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
+import com.camtransfer.runtime.connection.CameraConnectionFailure
+import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -59,6 +63,111 @@ class DefaultCameraSessionRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun reducerIgnoresStaleConnectionAndCatalogEvents() {
+        val currentSession = sessionIdentity("camera-current", generation = 8)
+        val currentExecution = executionSnapshot(currentSession, revision = 2)
+        val current = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.TransportReady(currentSession),
+            connection = currentExecution,
+        )
+        val staleSession = sessionIdentity("camera-current", generation = 7)
+        val staleExecution = executionSnapshot(staleSession, revision = 9)
+        val staleCatalog = CameraCatalogIdentity(
+            cameraID = staleSession.cameraID,
+            sessionID = staleSession.sessionID,
+            catalogGeneration = 1,
+            snapshotID = UUID.randomUUID(),
+            queryFingerprint = "stale",
+        )
+
+        val afterConnection = CameraRuntimeReducer.reduce(
+            current,
+            CameraRuntimeEvent.ConnectionExecutionChanged(staleExecution),
+        )
+        val afterCatalog = CameraRuntimeReducer.reduce(
+            afterConnection,
+            CameraRuntimeEvent.GalleryPublished(staleCatalog, staleSession.generation),
+        )
+
+        assertEquals(current, afterConnection)
+        assertEquals(current, afterCatalog)
+    }
+
+    @Test
+    fun catalogEventsCannotChangeConnectionExecution() {
+        val session = sessionIdentity("camera-current", generation = 4)
+        val execution = executionSnapshot(session, revision = 3)
+        val current = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.TransportReady(session),
+            connection = execution,
+        )
+
+        val loading = CameraRuntimeReducer.reduce(
+            current,
+            CameraRuntimeEvent.CatalogLoading(session, generation = 1),
+        )
+
+        assertEquals(execution, loading.connection)
+        assertFalse(loading.galleryReady)
+    }
+
+    @Test
+    fun retryAfterFailedGenerationAcceptsTheRealMutationExecutionIdentity() = runBlocking {
+        var attempt = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    attempt += 1
+                    context.publishConnectionExecution(executionSnapshot(context.identity, revision = 1))
+                    if (attempt == 1) throw IllegalStateException("first failed")
+                    preparedOrchestrator(context, FakeOperations()).connect()
+                }
+            }),
+            sink = NoOpSink,
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "first-generation", "first"))
+        val second = runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "second-generation", "second"))
+
+        assertTrue(second is CameraRuntimeCommandResult.Completed)
+        val ready = runtime.snapshot.value.session as CameraSessionState.TransportReady
+        assertEquals(ready.identity.generation, runtime.snapshot.value.connection?.generation)
+        assertEquals(ready.identity.sessionID, runtime.snapshot.value.connection?.connectionSessionID)
+        runtime.close()
+    }
+
+    @Test
+    fun connectionFailurePublishesFirstFailureWithoutGalleryReady() = runBlocking {
+        val failure = CameraConnectionFailure(
+            kind = CameraConnectionFailureKind.PTP_INIT_REJECTED,
+            barrier = CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            detail = "init rejected",
+        )
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    context.publishConnectionExecution(
+                        executionSnapshot(context.identity, revision = 2).copy(firstFailure = failure),
+                    )
+                    throw IllegalStateException("connect failed")
+                }
+            }),
+            sink = NoOpSink,
+        )
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "failed-connect", "camera-a"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
+        assertNull((runtime.snapshot.value.session as CameraSessionState.Failed).identity)
+        assertEquals(failure, runtime.snapshot.value.connection?.firstFailure)
+        assertFalse(runtime.snapshot.value.galleryReady)
+        runtime.close()
+    }
 
     @Test
     fun commandReplayAfterRuntimeReconstructionDoesNotRepeatSideEffect() = runBlocking {
@@ -253,6 +362,29 @@ class DefaultCameraSessionRuntimeTest {
         key: String,
         fingerprint: String,
     ) = CameraRuntimeCommandEnvelope(UUID.randomUUID(), key, fingerprint, command)
+
+    private fun sessionIdentity(cameraID: String, generation: Long) = CameraSessionIdentity(
+        sessionID = UUID.randomUUID(),
+        cameraID = cameraID,
+        transport = CameraTransportKind.WIFI_PTP,
+        generation = generation,
+    )
+
+    private fun executionSnapshot(
+        session: CameraSessionIdentity,
+        revision: Int,
+    ) = CameraConnectionExecutionSnapshot(
+        connectionSessionID = session.sessionID,
+        generation = session.generation,
+        planID = "plan",
+        planRevision = revision,
+        revisionHistory = emptyList(),
+        matchedRuleID = "rule",
+        completedBarriers = setOf(CameraConnectionBarrier.DISCOVERING),
+        evidence = emptyMap(),
+        currentBarrier = CameraConnectionBarrier.IDENTITY_RESOLVED,
+        firstFailure = null,
+    )
 
     private fun preparedOrchestrator(
         context: CameraSessionOpenContext,

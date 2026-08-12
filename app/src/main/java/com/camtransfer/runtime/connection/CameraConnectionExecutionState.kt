@@ -33,6 +33,25 @@ data class CameraPlanRevisionRecord(
     val newStrategies: CameraConnectionStrategies,
 )
 
+data class CameraConnectionExecutionSnapshot(
+    val connectionSessionID: UUID,
+    val generation: Long,
+    val planID: String,
+    val planRevision: Int,
+    val revisionHistory: List<CameraPlanRevisionRecord>,
+    val matchedRuleID: String?,
+    val completedBarriers: Set<CameraConnectionBarrier>,
+    val evidence: Map<CameraConnectionBarrier, CameraConnectionEvidence>,
+    val currentBarrier: CameraConnectionBarrier?,
+    val firstFailure: CameraConnectionFailure?,
+) {
+    init {
+        require(generation > 0) { "generation must be positive" }
+        require(planID.isNotBlank()) { "plan ID must not be blank" }
+        require(planRevision > 0) { "plan revision must be positive" }
+    }
+}
+
 class CameraConnectionExecutionState private constructor(
     val connectionSessionID: UUID,
     val generation: Long,
@@ -190,6 +209,19 @@ class CameraConnectionExecutionState private constructor(
     }
 
     fun shouldReplay(barrier: CameraConnectionBarrier): Boolean = barrier !in completed
+
+    fun snapshot(): CameraConnectionExecutionSnapshot = CameraConnectionExecutionSnapshot(
+        connectionSessionID = connectionSessionID,
+        generation = generation,
+        planID = plan.id.value,
+        planRevision = plan.revision,
+        revisionHistory = revisions.toList(),
+        matchedRuleID = plan.matchedRuleId,
+        completedBarriers = completed.toSet(),
+        evidence = evidenceByBarrier.toMap(),
+        currentBarrier = currentBarrier,
+        firstFailure = firstFailure,
+    )
 
     private fun requireCompletedStrategiesUnchanged(revisedPlan: CameraConnectionPlan) {
         if (CameraConnectionBarrier.PAIRED_OR_RECONNECTED in completed) {

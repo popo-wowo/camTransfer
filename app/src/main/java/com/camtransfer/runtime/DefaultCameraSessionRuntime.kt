@@ -147,6 +147,7 @@ class DefaultCameraSessionRuntime(
             CameraRuntimeCommandResult.Completed(envelope.commandID, reference)
         } catch (error: Throwable) {
             val issueID = UUID.randomUUID()
+            publish(CameraRuntimeEvent.Failed(mutation.currentSession()?.identity, issueID))
             journal.completeCommand(envelope.commandID, "failed:$issueID", clock())
             CameraRuntimeCommandResult.Failed(envelope.commandID, issueID, error)
         }
@@ -168,9 +169,9 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun connect(command: CameraRuntimeCommand.Connect): String {
-        val nextGeneration = (mutation.currentSession()?.identity?.generation ?: 0) + 1
-        publish(CameraRuntimeEvent.SessionConnecting(nextGeneration))
-        val session = mutation.connect(command.cameraID, CameraTransportKind.WIFI_PTP)
+        val session = mutation.connect(command.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
+            publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
+        }
         catalogRuntime.beginSession(session.identity)
         publish(CameraRuntimeEvent.SessionReady(session.identity))
         return session.identity.sessionID.toString()
@@ -182,7 +183,7 @@ class DefaultCameraSessionRuntime(
             (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
         publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextCatalogGeneration))
         val candidate = catalogRuntime.query(session.catalogGateway, command.queryFingerprint)
-        publish(CameraRuntimeEvent.CatalogValidated(candidate.identity))
+        publish(CameraRuntimeEvent.CatalogValidated(session.identity, candidate.identity))
         val published = catalogRuntime.installGallerySnapshot(candidate)
         _gallerySession.value = CameraGallerySession(
             snapshot = published,
@@ -201,7 +202,7 @@ class DefaultCameraSessionRuntime(
                 }
             },
         )
-        publish(CameraRuntimeEvent.GalleryPublished(published.identity))
+        publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
         return published.identity.snapshotID.toString()
     }
 
@@ -262,9 +263,9 @@ class DefaultCameraSessionRuntime(
             publish(CameraRuntimeEvent.Disconnecting(current.identity))
             mutation.disconnect("recovery-new-session")
         }
-        val nextGeneration = (mutation.currentSession()?.identity?.generation ?: 0) + 1
-        publish(CameraRuntimeEvent.SessionConnecting(nextGeneration))
-        val session = mutation.connect(batch.cameraID, CameraTransportKind.WIFI_PTP)
+        val session = mutation.connect(batch.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
+            publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
+        }
         catalogRuntime.beginSession(session.identity)
         publish(CameraRuntimeEvent.SessionReady(session.identity))
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID)))

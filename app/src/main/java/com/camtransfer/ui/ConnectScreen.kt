@@ -80,9 +80,10 @@ fun ConnectScreen(
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    val statusText by viewModel.statusText.collectAsState()
-    val error by viewModel.error.collectAsState()
+    val presentation by viewModel.connectionPresentation.collectAsState()
+    val state = presentation.state
+    val statusText = presentation.statusText
+    val error = presentation.error
     val connectionIssue by viewModel.connectionIssue.collectAsState()
     val activeStep by viewModel.activeStep.collectAsState()
     val pairedCameras by viewModel.pairedCameras.collectAsState()

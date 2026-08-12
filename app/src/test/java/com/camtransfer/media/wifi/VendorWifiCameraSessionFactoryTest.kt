@@ -60,6 +60,7 @@ class VendorWifiCameraSessionFactoryTest {
         expectedCameraID = identity.cameraID,
         identity = identity,
         currentGeneration = { currentGeneration },
+        connectionExecutionObserver = { _, _ -> },
     )
 
     private fun identity(generation: Long) = CameraSessionIdentity(

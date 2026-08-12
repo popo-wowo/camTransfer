@@ -44,6 +44,7 @@ class CameraConnectionOrchestrator(
     private val engine: FujifilmProtocolEngine,
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
     private val endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = ::productionBleEndpointRouteTimeoutMillis,
+    private val onExecutionChanged: (CameraConnectionExecutionSnapshot) -> Unit = {},
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,
@@ -68,6 +69,7 @@ class CameraConnectionOrchestrator(
             initialFacts,
             initialDecision.plan,
         )
+        publishExecution()
     }
 
     suspend fun connect(): PreparedCameraSession {
@@ -129,15 +131,18 @@ class CameraConnectionOrchestrator(
             record(cameraOpen.transport.evidence)
             record(cameraOpen.initialized.evidence)
             executionState.revisePlan(cameraOpen.ptpPlan, cameraOpen.ptpFacts)
+            publishExecution()
             val session = cameraOpen.session
             record(session.evidence)
             val function = cameraOpen.function
             record(function.evidence)
             if (cameraOpen.functionPlan.revision > executionState.plan.revision) {
                 executionState.revisePlan(cameraOpen.functionPlan, cameraOpen.functionFacts)
+                publishExecution()
             }
             val gallery = cameraOpen.gallery
             executionState.complete(CameraConnectionBarrier.GALLERY_SESSION_PREPARED, gallery.evidence)
+            publishExecution()
             executionState.complete(
                 CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
                 CameraConnectionEvidence.PreparedCameraSession(
@@ -146,6 +151,7 @@ class CameraConnectionOrchestrator(
                     gallery.identity.sessionID.toString(),
                 ),
             )
+            publishExecution()
             return PreparedCameraSession(
                 identity = gallery.identity,
                 capabilities = gallery.capabilities,
@@ -160,10 +166,12 @@ class CameraConnectionOrchestrator(
                     "connection cancelled",
                 ),
             )
+            publishExecution()
             cleanupAfterFailure("cancelled")
             throw cancelled
         } catch (connection: CameraConnectionException) {
             executionState.recordFailure(connection.failure)
+            publishExecution()
             cleanupAfterFailure(connection.failure.detail)
             throw connection
         } catch (cause: Throwable) {
@@ -172,6 +180,7 @@ class CameraConnectionOrchestrator(
                 ?: CameraConnectionBarrier.PREPARED_CAMERA_SESSION
             val terminal = failure(failureKind(barrier), barrier, cause.message ?: "connection failed", cause)
             executionState.recordFailure(terminal.failure)
+            publishExecution()
             cleanupAfterFailure(terminal.failure.detail)
             throw terminal
         }
@@ -654,7 +663,10 @@ class CameraConnectionOrchestrator(
 
     private fun record(evidence: CameraConnectionEvidence) {
         executionState.complete(evidence.barrier, evidence)
+        publishExecution()
     }
+
+    private fun publishExecution() = onExecutionChanged(executionState.snapshot())
 
     private suspend fun cleanupAttemptFailure(
         failure: Throwable,
@@ -717,6 +729,7 @@ class CameraConnectionOrchestrator(
             resolveProvisionalRevision(executionState.plan, facts, checkpoint),
             facts,
         )
+        publishExecution()
     }
 
     private fun resolveProvisionalRevision(
@@ -817,6 +830,7 @@ class CameraConnectionOrchestrator(
                     cleanupFailure.message ?: "cleanup incomplete",
                 ),
             )
+            publishExecution()
         }
     }
 

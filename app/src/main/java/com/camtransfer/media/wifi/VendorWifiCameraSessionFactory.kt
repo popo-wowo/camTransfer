@@ -103,6 +103,7 @@ internal class VendorWifiCameraSessionFactory(
                 registry = productionCompatibilityRegistry(productionWifiAttemptTimeoutMillis()),
                 engine = engine,
                 timeoutPolicy = productionConnectionTimeoutPolicy(),
+                onExecutionChanged = context::publishConnectionExecution,
             )
             CameraConnectionOrchestratorContract(orchestrator::connect)
         }

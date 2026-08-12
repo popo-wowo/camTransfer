@@ -1,6 +1,7 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.runtime.connection.PreparedCameraSession
+import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import java.util.UUID
 
 fun interface CameraSessionFactory {
@@ -15,6 +16,7 @@ class CameraSessionOpenContext internal constructor(
     val expectedCameraID: String,
     val identity: CameraSessionIdentity,
     private val currentGeneration: () -> Long,
+    private val connectionExecutionObserver: (CameraSessionIdentity, CameraConnectionExecutionSnapshot) -> Unit,
 ) {
     fun acceptsCallback(cameraID: String): Boolean =
         cameraID == expectedCameraID && currentGeneration() == identity.generation
@@ -26,6 +28,12 @@ class CameraSessionOpenContext internal constructor(
         check(currentGeneration() == identity.generation) {
             "camera callback belongs to stale session generation ${identity.generation}"
         }
+    }
+
+    fun publishConnectionExecution(execution: CameraConnectionExecutionSnapshot) {
+        if (!acceptsCallback(expectedCameraID)) return
+        if (execution.connectionSessionID != identity.sessionID || execution.generation != identity.generation) return
+        connectionExecutionObserver(identity, execution)
     }
 }
 

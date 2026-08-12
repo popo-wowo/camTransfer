@@ -1,5 +1,6 @@
 package com.camtransfer.runtime
 
+import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import java.util.UUID
 
 sealed interface CameraSessionState {
@@ -72,6 +73,7 @@ enum class ForegroundExecutionState {
 
 data class CameraRuntimeSnapshot(
     val session: CameraSessionState,
+    val connection: CameraConnectionExecutionSnapshot?,
     val catalog: CameraCatalogState,
     val download: CameraDownloadState,
     val proofing: LocalProofingState,
@@ -90,6 +92,7 @@ data class CameraRuntimeSnapshot(
     companion object {
         fun initial(): CameraRuntimeSnapshot = CameraRuntimeSnapshot(
             session = CameraSessionState.Idle,
+            connection = null,
             catalog = CameraCatalogState.Absent,
             download = CameraDownloadState.Idle,
             proofing = LocalProofingState.Inactive,
