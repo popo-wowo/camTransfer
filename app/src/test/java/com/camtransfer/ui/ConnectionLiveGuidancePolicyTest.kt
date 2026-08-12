@@ -119,6 +119,17 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
+    fun typedConfirmationActionsArePreservedByFailurePolicy() {
+        val pairingReady = CameraConnectionIssue.pairingAckPending()
+        val wifiReady = CameraConnectionIssue.wifiJoinTimeout()
+
+        assertEquals(CameraConnectionAction.ConfirmCameraReady, ConnectionFailureActionPolicy.primaryAction(pairingReady))
+        assertEquals("我已在相机上确认，继续", ConnectionFailureActionPolicy.primaryLabel(pairingReady))
+        assertEquals(CameraConnectionAction.ConfirmWifiJoined, ConnectionFailureActionPolicy.primaryAction(wifiReady))
+        assertEquals("手机已连上相机 Wi-Fi", ConnectionFailureActionPolicy.primaryLabel(wifiReady))
+    }
+
+    @Test
     fun failureActionUsesConnectionResetForPtpConflict() {
         val issue = CameraConnectionIssue.ptpNotReady()
 

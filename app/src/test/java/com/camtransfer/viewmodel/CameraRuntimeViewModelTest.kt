@@ -77,7 +77,7 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
-    fun failedPairingStartupWithoutExecutionStillHasGenericUserAction() {
+    fun failedPairingStartupWithoutExecutionReturnsToPairingPreflightAction() {
         val presentation = CameraRuntimeConnectionPresentation.from(
             CameraRuntimeSnapshot.initial().copy(
                 session = CameraSessionState.Failed(identity = null, issueID = UUID.randomUUID()),
@@ -86,8 +86,11 @@ class CameraRuntimeViewModelTest {
         )
 
         assertEquals(ConnectionState.ERROR, presentation.state)
-        assertEquals(com.camtransfer.service.CameraConnectionFailure.Unknown, presentation.connectionIssue?.failure)
-        assertEquals(com.camtransfer.service.CameraConnectionAction.RetryStep, presentation.connectionIssue?.primaryAction)
+        assertEquals(com.camtransfer.service.CameraConnectionFailure.CameraNotInPairingMode, presentation.connectionIssue?.failure)
+        assertEquals(
+            com.camtransfer.service.CameraConnectionAction.ConfirmCameraPairingMode,
+            presentation.connectionIssue?.primaryAction,
+        )
     }
 
     @Test
@@ -217,6 +220,8 @@ class CameraRuntimeViewModelTest {
         assertTrue(viewModel.contains("fun confirmPairingModeAndConnect()"))
         assertTrue(viewModel.contains("submitConnect(pairWhenMissing = true)"))
         assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()"))
+        assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()"))
+        assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmWifiJoined -> viewModel.confirmWifiJoined()"))
         assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()"))
         assertTrue(viewModel.contains(".withPairingPreflight(awaitingPreflight)"))
     }

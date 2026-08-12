@@ -257,11 +257,7 @@ internal object ConnectionStartActionPolicy {
 internal object ConnectionFailureActionPolicy {
     fun primaryAction(issue: CameraConnectionIssue?): CameraConnectionAction =
         when {
-            issue?.primaryAction == CameraConnectionAction.ConfirmCameraPairingMode ->
-                CameraConnectionAction.ConfirmCameraPairingMode
-            issue?.primaryAction == CameraConnectionAction.ExportDiagnosticLog ->
-                CameraConnectionAction.ExportDiagnosticLog
-            issue?.primaryAction == CameraConnectionAction.ResetConnection -> CameraConnectionAction.ResetConnection
+            issue?.primaryAction != null -> issue.primaryAction
             issue?.phase == CameraConnectionPhase.PAIR_CAMERA -> CameraConnectionAction.RestartPairing
             else -> CameraConnectionAction.RetryStep
         }
@@ -269,6 +265,8 @@ internal object ConnectionFailureActionPolicy {
     fun primaryLabel(issue: CameraConnectionIssue?): String =
         when (primaryAction(issue)) {
             CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
+            CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
+            CameraConnectionAction.ConfirmWifiJoined -> "手机已连上相机 Wi-Fi"
             CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
             CameraConnectionAction.RestartPairing -> "重新配对"
             CameraConnectionAction.ResetConnection -> "重置连接"
@@ -1524,6 +1522,8 @@ private fun ConnectionActions(
                     onClick = {
                         when (ConnectionFailureActionPolicy.primaryAction(issue)) {
                             CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
+                            CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
+                            CameraConnectionAction.ConfirmWifiJoined -> viewModel.confirmWifiJoined()
                             CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                             CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
                             CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()

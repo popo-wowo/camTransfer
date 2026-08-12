@@ -91,10 +91,7 @@ data class CameraRuntimeConnectionPresentation(
             val execution = snapshot.connection
             val failure = execution?.firstFailure
             val issue = failure?.toConnectionIssue() ?: if (snapshot.session is CameraSessionState.Failed) {
-                CameraConnectionIssue.unknown(
-                    CameraConnectionStep.CameraPairingMode,
-                    "相机连接没有开始，请重试配对或连接。",
-                )
+                CameraConnectionIssue.cameraPairingModeRequired()
             } else null
             val state = when {
                 failure != null || snapshot.session is CameraSessionState.Failed -> ConnectionState.ERROR
@@ -329,6 +326,7 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun confirmCameraPairingSucceeded() = enterCameraAlbum()
+    fun confirmWifiJoined() = enterCameraAlbum()
     fun retryCurrentIssue() = enterCameraAlbum()
 
     fun disconnect() {
