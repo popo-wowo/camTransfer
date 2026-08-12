@@ -455,9 +455,11 @@ internal fun productionBleEndpointTimeoutMillis(strategy: BleEndpointStrategyID)
 }
 
 internal const val PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS = 30_000L
+internal const val PRODUCTION_BLE_ROUTE_MARGIN_MS = 2_000L
 
 internal fun productionBleEndpointRouteTimeoutMillis(strategy: BleEndpointStrategyID): Long =
-    productionBleEndpointTimeoutMillis(strategy) + PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS
+    productionBleEndpointTimeoutMillis(strategy) + PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS +
+        PRODUCTION_BLE_ROUTE_MARGIN_MS
 
 internal object FujifilmProductionActivation {
     suspend fun execute(

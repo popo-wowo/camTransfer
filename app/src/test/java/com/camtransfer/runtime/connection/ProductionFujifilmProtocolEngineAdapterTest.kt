@@ -158,12 +158,12 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertTrue(
             productionBleEndpointRouteTimeoutMillis(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) >=
                 com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS +
-                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS,
+                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS + PRODUCTION_BLE_ROUTE_MARGIN_MS,
         )
         assertTrue(
             productionBleEndpointRouteTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN) >=
                 com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS +
-                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS,
+                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS + PRODUCTION_BLE_ROUTE_MARGIN_MS,
         )
     }
 

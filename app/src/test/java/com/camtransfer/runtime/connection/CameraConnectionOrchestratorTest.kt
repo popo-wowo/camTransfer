@@ -144,17 +144,20 @@ class CameraConnectionOrchestratorTest {
                 BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS to 1L,
                 BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN to 11_000L,
             ),
+            delayMillisByEndpointReconnect = mapOf(
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN to 30_000L,
+            ),
         )
         val orchestrator = orchestrator(
             engine,
             endpointTimeoutMillis = { strategy ->
-                if (strategy == BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) 5L else 42_000L
+                if (strategy == BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) 5L else 44_000L
             },
         )
 
         val prepared = orchestrator.connect()
 
-        assertEquals(11_001L, currentTime)
+        assertEquals(41_001L, currentTime)
         prepared.close("done")
     }
 
@@ -942,6 +945,7 @@ class CameraConnectionOrchestratorTest {
         private val gattCharacteristics: Set<UUID> = setOf(CHARACTERISTIC),
         private val failBleEndpointStrategies: Set<BleEndpointStrategyID> = emptySet(),
         private val delayMillisByEndpointStage: Map<BleEndpointStrategyID, Long> = emptyMap(),
+        private val delayMillisByEndpointReconnect: Map<BleEndpointStrategyID, Long> = emptyMap(),
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
@@ -975,6 +979,7 @@ class CameraConnectionOrchestratorTest {
         ).evidence)
 
         override suspend fun reconnectOrPair(camera: ResolvedCamera, attempt: FujifilmConnectionAttempt): BleSession {
+            delayMillisByEndpointReconnect[attempt.bleEndpointStrategy]?.let { delay(it) }
             if (attempt.bleEndpointStrategy in failBleEndpointStrategies) {
                 val resource = TestResource("direct-ble")
                 attempt.acquired(resource)
