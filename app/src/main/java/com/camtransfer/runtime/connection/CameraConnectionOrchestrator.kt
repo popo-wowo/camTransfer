@@ -43,7 +43,7 @@ class CameraConnectionOrchestrator(
     private val registry: CameraCompatibilityRegistry,
     private val engine: FujifilmProtocolEngine,
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
-    private val endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = ::productionBleEndpointTimeoutMillis,
+    private val endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = ::productionBleEndpointRouteTimeoutMillis,
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,

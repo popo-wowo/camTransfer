@@ -113,6 +113,30 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun officialScanHandshakeFailureIsRecordedAndCleansItsGattBeforeTerminalFailure() = runTest {
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = setOf(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+            ),
+        )
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(
+            listOf(
+                CameraBleEndpointAttempt(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS, false, "direct address unavailable"),
+                CameraBleEndpointAttempt(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN, false, "direct address unavailable"),
+            ),
+            orchestrator.executionState.bleEndpointAttempts,
+        )
+        assertEquals(listOf(listOf("direct-ble"), listOf("direct-ble")), engine.cleanupBatches.take(2))
+        assertEquals(2, engine.cleanupCalls)
+    }
+
+    @Test
     fun productionRegistryRejectsKnownGattProfileMissingAnyActivationCharacteristicBeforeActivation() = runTest {
         val required = setOf(
             CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,

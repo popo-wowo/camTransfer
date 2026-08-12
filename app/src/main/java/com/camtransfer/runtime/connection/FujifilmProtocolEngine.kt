@@ -25,6 +25,8 @@ import com.camtransfer.wifi.WifiConnector
 import java.util.UUID
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 data class FujifilmAttemptFence(
     val connectionSessionID: UUID,
@@ -280,6 +282,48 @@ internal object FujifilmTargetPairingRecordMatcher {
     private fun String?.normalizedBluetoothAddress(): String = this?.trim()?.uppercase().orEmpty()
 }
 
+internal object FujifilmOfficialScanCandidateSelector {
+    fun select(
+        record: CameraVendorPairedCameraRecord,
+        advertisements: List<FujifilmBleAdvertisement>,
+    ): FujifilmBleAdvertisement {
+        if (record.bluetoothAddress.isNullOrBlank()) {
+            throw FujifilmBleEndpointAttemptException(
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+                "official reconnect scan requires a stored Bluetooth address",
+            )
+        }
+        val matches = advertisements.filter { FujifilmTargetPairingRecordMatcher.matches(record, it) }
+        return FujifilmTargetPairingRecordMatcher.requireUnique(record, matches)
+            ?: throw FujifilmBleEndpointAttemptException(
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+                "official reconnect scan requires exactly one target advertisement; matches=${matches.size}",
+            )
+    }
+}
+
+internal data class FujifilmOfficialScanObservation<T>(
+    val advertisement: FujifilmBleAdvertisement,
+    val value: T,
+)
+
+internal object FujifilmOfficialScanCandidateCollector {
+    suspend fun <T> select(
+        record: CameraVendorPairedCameraRecord,
+        observations: Flow<FujifilmOfficialScanObservation<T>>,
+    ): T {
+        if (record.bluetoothAddress.isNullOrBlank()) {
+            throw FujifilmBleEndpointAttemptException(
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+                "official reconnect scan requires a stored Bluetooth address",
+            )
+        }
+        return observations.first {
+            FujifilmTargetPairingRecordMatcher.matches(record, it.advertisement)
+        }.value
+    }
+}
+
 internal data class FujifilmBleSessionResult(
     val gattIdentity: String,
     val targetRecordIdentity: String,
@@ -374,11 +418,21 @@ internal object FujifilmProductionEndpointDispatcher {
         directAddress: suspend (String) -> T,
         officialScan: suspend () -> T,
     ): T = when (strategy) {
-        BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS -> directAddress(
-            requireNotNull(record.bluetoothAddress?.takeIf { it.isNotBlank() }) {
-                "remembered direct-address attempt requires a stored Bluetooth address"
-            },
-        )
+        BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS -> try {
+            directAddress(
+                requireNotNull(record.bluetoothAddress?.takeIf { it.isNotBlank() }) {
+                    "remembered direct-address attempt requires a stored Bluetooth address"
+                },
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            throw FujifilmBleEndpointAttemptException(
+                strategy,
+                failure.message ?: "direct Bluetooth endpoint resolution failed",
+                failure,
+            )
+        }
         BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN -> officialScan()
     }
 }
@@ -387,6 +441,11 @@ internal fun productionBleEndpointTimeoutMillis(strategy: BleEndpointStrategyID)
     BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS -> CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS
     BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN -> CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS
 }
+
+internal const val PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS = 30_000L
+
+internal fun productionBleEndpointRouteTimeoutMillis(strategy: BleEndpointStrategyID): Long =
+    productionBleEndpointTimeoutMillis(strategy) + PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS
 
 internal object FujifilmProductionActivation {
     suspend fun execute(
@@ -596,12 +655,18 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 record = record,
                 directAddress = { address -> DirectDeviceHandle(directBluetoothDevice(address), record) },
                 officialScan = {
-                    val result = scanner.scanAll().first { scan ->
-                        FujifilmTargetPairingRecordMatcher.matches(record, FujifilmBleAdvertisement(
-                            deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
-                            bluetoothAddress = scan.device.address,
-                        ))
-                    }
+                    val result = FujifilmOfficialScanCandidateCollector.select(
+                        record,
+                        scanner.scanAll().map { scan ->
+                            FujifilmOfficialScanObservation(
+                                FujifilmBleAdvertisement(
+                                    deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
+                                    bluetoothAddress = scan.device.address,
+                                ),
+                                scan,
+                            )
+                        },
+                    )
                     DiscoveredScanHandle(result, record)
                 },
             )
@@ -645,15 +710,12 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                if (attempt.bleEndpointStrategy == BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) {
-                    throw FujifilmBleEndpointAttemptException(
-                        attempt.bleEndpointStrategy,
-                        failure.message ?: "direct BLE endpoint failed",
-                        failure,
-                        listOf(resource),
-                    )
-                }
-                throw failure
+                throw FujifilmBleEndpointAttemptException(
+                    attempt.bleEndpointStrategy,
+                    failure.message ?: "BLE endpoint handshake failed",
+                    failure,
+                    listOf(resource),
+                )
             }
             val gatt = handshake.currentGattFacts()
             val cameraID = CameraVendorCameraIdentityPolicy.cameraId(

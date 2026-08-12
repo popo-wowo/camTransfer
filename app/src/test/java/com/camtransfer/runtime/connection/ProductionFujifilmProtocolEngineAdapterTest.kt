@@ -18,6 +18,8 @@ import com.camtransfer.service.CameraVendorPairedCameraRecord
 import java.util.UUID
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.delay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -57,6 +59,109 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertEquals(
             com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS,
             productionBleEndpointTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN),
+        )
+    }
+
+    @Test
+    fun addresslessRecordAndRemoteDeviceFailureBecomeTypedDirectFailuresEligibleForScanFallback() = runTest {
+        val addressless = pairedRecord("camera-a", "Camera A", null)
+        val addressFailure = runCatching {
+            FujifilmProductionEndpointDispatcher.discover(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+                addressless,
+                directAddress = { Handle("direct") },
+                officialScan = { Handle("scan") },
+            )
+        }.exceptionOrNull()
+        val remoteFailure = runCatching {
+            FujifilmProductionEndpointDispatcher.discover(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+                pairedRecord("camera-a", "Camera A", "not-a-valid-address"),
+                directAddress = { error("invalid Bluetooth address") },
+                officialScan = { Handle("scan") },
+            )
+        }.exceptionOrNull()
+
+        assertTrue(addressFailure is FujifilmBleEndpointAttemptException)
+        assertEquals(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS, (addressFailure as FujifilmBleEndpointAttemptException).strategy)
+        assertTrue(remoteFailure is FujifilmBleEndpointAttemptException)
+        assertEquals(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS, (remoteFailure as FujifilmBleEndpointAttemptException).strategy)
+    }
+
+    @Test
+    fun officialScanNameOnlySelectionFailsClosedEvenWithOneAdvertisement() {
+        val record = pairedRecord("camera-a", "Same Camera", null)
+        val one = runCatching {
+            FujifilmOfficialScanCandidateSelector.select(
+                record,
+                listOf(FujifilmBleAdvertisement("Same Camera", "AA:BB:CC:DD:EE:01")),
+            )
+        }.exceptionOrNull()
+        val ambiguous = runCatching {
+            FujifilmOfficialScanCandidateSelector.select(
+                record,
+                listOf(
+                    FujifilmBleAdvertisement("Same Camera", "AA:BB:CC:DD:EE:01"),
+                    FujifilmBleAdvertisement("Same Camera", "AA:BB:CC:DD:EE:02"),
+                ),
+            )
+        }.exceptionOrNull()
+        val missing = runCatching {
+            FujifilmOfficialScanCandidateSelector.select(record, emptyList())
+        }.exceptionOrNull()
+
+        assertTrue(one is FujifilmBleEndpointAttemptException)
+        assertTrue(ambiguous is FujifilmBleEndpointAttemptException)
+        assertTrue(missing is FujifilmBleEndpointAttemptException)
+    }
+
+    @Test
+    fun officialScanAddressSelectionStillRequiresExactRememberedAddress() {
+        val record = pairedRecord("camera-a", "Stored Name", "AA:BB:CC:DD:EE:02")
+
+        val selected = FujifilmOfficialScanCandidateSelector.select(
+            record,
+            listOf(
+                FujifilmBleAdvertisement("Stored Name", "AA:BB:CC:DD:EE:01"),
+                FujifilmBleAdvertisement("Different Name", "AA:BB:CC:DD:EE:02"),
+            ),
+        )
+
+        assertEquals("AA:BB:CC:DD:EE:02", selected.bluetoothAddress)
+    }
+
+    @Test
+    fun productionOfficialScanCollectorRejectsNameOnlyBeforeConsumingAdvertisements() = runTest {
+        val record = pairedRecord("camera-a", "Same Camera", null)
+        var emissions = 0
+        val failure = runCatching {
+            FujifilmOfficialScanCandidateCollector.select(
+                record,
+                flow {
+                    emissions += 1
+                    emit(FujifilmOfficialScanObservation(
+                        FujifilmBleAdvertisement("Same Camera", "AA:BB:CC:DD:EE:01"),
+                        "one",
+                    ))
+                },
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is FujifilmBleEndpointAttemptException)
+        assertEquals(0, emissions)
+    }
+
+    @Test
+    fun endpointRouteBudgetSeparatesScanWindowFromGattHandshakeBudget() {
+        assertTrue(
+            productionBleEndpointRouteTimeoutMillis(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) >=
+                com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS +
+                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS,
+        )
+        assertTrue(
+            productionBleEndpointRouteTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN) >=
+                com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS +
+                    PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS,
         )
     }
 
