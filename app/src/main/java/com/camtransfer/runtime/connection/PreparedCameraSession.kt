@@ -14,6 +14,8 @@ import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 class PreparedCameraSessionOwnership internal constructor(
     private val cleanupOwner: TerminalCleanupOwner,
@@ -29,7 +31,9 @@ internal class TerminalCleanupOwner(
 
     suspend fun close(reason: String) {
         val result = mutex.withLock {
-            terminalResult ?: runCatching { cleanup(reason) }.also { terminalResult = it }
+            terminalResult ?: withContext(NonCancellable) {
+                runCatching { cleanup(reason) }
+            }.also { terminalResult = it }
         }
         result.getOrThrow()
     }

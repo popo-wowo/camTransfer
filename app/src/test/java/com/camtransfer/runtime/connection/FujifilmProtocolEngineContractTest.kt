@@ -3,6 +3,10 @@ package com.camtransfer.runtime.connection
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -12,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class FujifilmProtocolEngineContractTest {
     @Test
     fun engineExposesOnlyOneAttemptConnectionMethodsAndNoCatalogMethod() {
@@ -127,6 +132,46 @@ class FujifilmProtocolEngineContractTest {
         val failures = List(8) { async { runCatching { failed.close("failure-$it") }.exceptionOrNull() } }.awaitAll()
         assertEquals(1, failedAttempts)
         assertTrue(failures.all { it === cleanupFailure })
+    }
+
+    @Test
+    fun cancelledPreparedCloseCompletesPhysicalCleanupAndCachesRealSuccess() = runTest {
+        var attempts = 0
+        var completed = false
+        val session = PreparedCameraSession.forTesting {
+            attempts += 1
+            delay(10)
+            completed = true
+        }
+        val closing = launch { session.close("cancelled-caller") }
+        runCurrent()
+
+        closing.cancel()
+        closing.join()
+
+        session.close("normal-caller")
+        assertTrue(completed)
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun cancelledOwnershipCloseCachesRealCleanupFailure() = runTest {
+        val cleanupFailure = IllegalStateException("real cleanup failure")
+        var attempts = 0
+        val owner = PreparedCameraSession.forTesting {
+            attempts += 1
+            delay(10)
+            throw cleanupFailure
+        }.transferOwnership()
+        val closing = launch { runCatching { owner.close("cancelled-owner") } }
+        runCurrent()
+
+        closing.cancel()
+        closing.join()
+
+        val later = runCatching { owner.close("normal-owner") }.exceptionOrNull()
+        assertTrue(later === cleanupFailure)
+        assertEquals(1, attempts)
     }
 
     @Test
