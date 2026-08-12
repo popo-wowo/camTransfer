@@ -372,9 +372,16 @@ class CameraConnectionOrchestrator(
                 val retryable = failure.failure.kind == CameraConnectionFailureKind.PTP_TRANSPORT_FAILED ||
                     failure.isFallbackEligiblePtpInitRejection()
                 if (!retryable || round == policy.cameraOpenMaxAttempts ||
-                    policy.cameraOpenMaxAttempts == policy.maxAttempts
+                    policy.cameraOpenMode != CameraOpenRetryMode.COMPLETE_ROUNDS
                 ) throw failure
-                transport?.let { cleanupCommittedResourceForRetry(it, "PTP camera-open round $round failed") }
+                transport?.let {
+                    try {
+                        cleanupCommittedResourceForRetry(it, "PTP camera-open round $round failed")
+                    } catch (cleanupFailure: Throwable) {
+                        failure.addSuppressed(cleanupFailure)
+                        throw failure
+                    }
+                }
                 val delayMillis = policy.cameraOpenBackoffBaseMillis * round
                 if (delayMillis > 0) kotlinx.coroutines.delay(delayMillis)
             }
@@ -399,13 +406,14 @@ class CameraConnectionOrchestrator(
         resource: (T) -> FujifilmConnectionResource? = { null },
         operation: suspend (FujifilmConnectionAttempt) -> T,
     ): T {
-        if (!isPendingCameraOpenInit(barrier)) requireCurrent(barrier)
+        requireCurrent(barrier)
+        requireBarrierOrder(barrier)
         val attempt = attempt(ptpInitStrategy)
         try {
             val result = withTimeout(executionState.plan.retryPolicy.attemptTimeoutMillis(barrier, timeoutPolicy.attemptTimeoutMillis)) { operation(attempt) }
             resource(result)?.let { attempt.acquired(it) }
             requireFence(result.fence, barrier)
-            if (!isPendingCameraOpenInit(barrier)) requireCurrent(barrier)
+            requireCurrent(barrier)
             attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
             return result
         } catch (timeout: TimeoutCancellationException) {
@@ -547,9 +555,13 @@ class CameraConnectionOrchestrator(
         }
     }
 
-    private fun isPendingCameraOpenInit(barrier: CameraConnectionBarrier): Boolean =
-        barrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED &&
+    private fun requireBarrierOrder(barrier: CameraConnectionBarrier) {
+        if (barrier == executionState.currentBarrier) return
+        if (barrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED &&
             executionState.currentBarrier == CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED
+        ) return
+        error("barrier $barrier cannot execute while ${executionState.currentBarrier} is pending")
+    }
 
     private fun requireFence(fence: FujifilmAttemptFence, barrier: CameraConnectionBarrier) {
         if (fence.connectionSessionID != expectedIdentity.sessionID) {

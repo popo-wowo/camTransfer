@@ -55,6 +55,7 @@ data class CameraConnectionRetryPolicy(
     val maxAttempts: Int,
     val backoffMillis: Long,
     val wifiMaxAttempts: Int = maxAttempts,
+    val cameraOpenMode: CameraOpenRetryMode = CameraOpenRetryMode.SINGLE_ROUND,
     val cameraOpenMaxAttempts: Int = maxAttempts,
     val cameraOpenBackoffBaseMillis: Long = backoffMillis,
     val attemptTimeoutMillisByBarrier: Map<CameraConnectionBarrier, Long> = emptyMap(),
@@ -88,6 +89,7 @@ data class CameraConnectionRetryPolicy(
             maxAttempts = 3,
             backoffMillis = 500,
             wifiMaxAttempts = 1,
+            cameraOpenMode = CameraOpenRetryMode.COMPLETE_ROUNDS,
             cameraOpenMaxAttempts = 5,
             cameraOpenBackoffBaseMillis = 500,
             attemptTimeoutMillisByBarrier = mapOf(
@@ -97,6 +99,11 @@ data class CameraConnectionRetryPolicy(
         )
         val UNSUPPORTED = CameraConnectionRetryPolicy(maxAttempts = 1, backoffMillis = 0)
     }
+}
+
+enum class CameraOpenRetryMode {
+    SINGLE_ROUND,
+    COMPLETE_ROUNDS,
 }
 
 data class CameraConnectionStrategies(

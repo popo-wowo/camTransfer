@@ -185,6 +185,37 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun cameraOpenRetryModeIsExplicitAndNotInferredFromEqualAttemptCounts() = runTest {
+        val engine = ScriptedEngine(failPtpInitStrategies = setOf(
+            "current-baseline-client-ip", "current-baseline-zero-ip",
+        ))
+        val policy = CameraConnectionRetryPolicy(
+            maxAttempts = 2,
+            backoffMillis = 0,
+            cameraOpenMode = CameraOpenRetryMode.COMPLETE_ROUNDS,
+            cameraOpenMaxAttempts = 2,
+            cameraOpenBackoffBaseMillis = 0,
+        )
+
+        expectConnectionFailure { orchestrator(engine, retryPolicy = policy).connect() }
+
+        assertEquals(2, engine.calls.count { it == "openPtpTransport" })
+        assertEquals(4, engine.ptpInitStrategies.size)
+    }
+
+    @Test
+    fun pendingInitStillChecksGenerationBeforeAndAfterWire() = runTest {
+        var currentChecks = 0
+        val engine = ScriptedEngine()
+        val orchestrator = orchestrator(engine, isCurrent = { ++currentChecks < 9 })
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
+        assertTrue(engine.ptpInitStrategies.size <= 1)
+    }
+
+    @Test
     fun staleGenerationAfterFirstInitWireCallStopsBeforeFallbackAndDoesNotRecordRejectedAttempt() = runTest {
         var current = true
         val engine = ScriptedEngine(afterCall = { if (it == "initializePtp") current = false })
@@ -194,8 +225,7 @@ class CameraConnectionOrchestratorTest {
 
         assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
         assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
-        assertEquals(1, orchestrator.executionState.ptpInitAttempts.size)
-        assertTrue(orchestrator.executionState.ptpInitAttempts.single().succeeded)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.isEmpty())
     }
 
     @Test
@@ -224,6 +254,22 @@ class CameraConnectionOrchestratorTest {
         assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
         assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
         assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+    }
+
+    @Test
+    fun roundCleanupFailureKeepsPtpInitRejectionPrimaryAndStopsFurtherRounds() = runTest {
+        val engine = ScriptedEngine(
+            failPtpInitStrategies = setOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            cleanupFailsAtCall = 1,
+        )
+        val failure = expectConnectionFailure {
+            orchestrator(engine, useBaselineRetryPolicy = true).connect()
+        }
+
+        assertEquals(CameraConnectionFailureKind.PTP_INIT_REJECTED, failure.failure.kind)
+        assertEquals(1, engine.calls.count { it == "openPtpTransport" })
+        assertTrue(failure.suppressedExceptions.any { it.message == "cleanup failed" } ||
+            failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
     }
 
     @Test
@@ -534,8 +580,9 @@ class CameraConnectionOrchestratorTest {
         isCurrent: () -> Boolean = { true },
         timeoutPolicy: CameraConnectionTimeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
         useBaselineRetryPolicy: Boolean = false,
+        retryPolicy: CameraConnectionRetryPolicy? = null,
     ): CameraConnectionOrchestrator {
-        val registry = registry(retryAttempts, retryBackoffMillis, useBaselineRetryPolicy)
+        val registry = registry(retryAttempts, retryBackoffMillis, useBaselineRetryPolicy, retryPolicy)
         return CameraConnectionOrchestrator(
             expectedCameraID = "camera-a",
             connectionSessionID = UUID.fromString("00000000-0000-0000-0000-000000000100"),
@@ -552,8 +599,10 @@ class CameraConnectionOrchestratorTest {
         retryAttempts: Int,
         retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
         useBaselineRetryPolicy: Boolean = false,
+        retryPolicy: CameraConnectionRetryPolicy? = null,
     ): CameraCompatibilityRegistry {
-        val strategies = if (useBaselineRetryPolicy) CameraConnectionStrategies.baseline() else {
+        val strategies = if (retryPolicy != null) CameraConnectionStrategies.baseline().copy(retryPolicy = retryPolicy)
+        else if (useBaselineRetryPolicy) CameraConnectionStrategies.baseline() else {
             CameraConnectionStrategies.baseline().copy(
                 retryPolicy = CameraConnectionRetryPolicy(retryAttempts, retryBackoffMillis),
             )
