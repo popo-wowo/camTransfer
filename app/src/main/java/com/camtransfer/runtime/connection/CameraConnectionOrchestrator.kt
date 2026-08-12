@@ -22,6 +22,16 @@ class CameraConnectionException(
     cause: Throwable? = null,
 ) : RuntimeException(failure.detail, cause)
 
+private class AttemptCleanupException(
+    val primary: Throwable,
+    cleanupFailure: Throwable,
+) : RuntimeException(primary.message, primary) {
+    init {
+        primary.addSuppressed(cleanupFailure)
+        addSuppressed(cleanupFailure)
+    }
+}
+
 class CameraConnectionOrchestrator(
     private val expectedCameraID: String,
     connectionSessionID: UUID,
@@ -179,7 +189,7 @@ class CameraConnectionOrchestrator(
         operation: suspend (FujifilmConnectionAttempt) -> T,
     ): T {
         var lastFailure: Throwable? = null
-        repeat(executionState.plan.retryPolicy.maxAttempts) { attemptIndex ->
+        for (attemptIndex in 0 until executionState.plan.retryPolicy.maxAttempts) {
             requireCurrent(barrier)
             val attempt = attempt()
             try {
@@ -205,6 +215,7 @@ class CameraConnectionOrchestrator(
             } catch (failure: Throwable) {
                 lastFailure = cleanupAttemptFailure(failure, barrier, attempt.resources())
                 if (lastFailure is CancellationException) throw lastFailure
+                if (lastFailure is AttemptCleanupException) break
             }
             if (attemptIndex + 1 < executionState.plan.retryPolicy.maxAttempts &&
                 executionState.plan.retryPolicy.backoffMillis > 0
@@ -212,13 +223,16 @@ class CameraConnectionOrchestrator(
                 kotlinx.coroutines.delay(executionState.plan.retryPolicy.backoffMillis)
             }
         }
-        val cause = lastFailure ?: error("attempt failed without cause")
-        val timedOut = cause is TimeoutCancellationException || cause.cause is TimeoutCancellationException
+        val attemptCleanupFailure = lastFailure as? AttemptCleanupException
+        val primaryCause = attemptCleanupFailure?.primary
+            ?: lastFailure
+            ?: error("attempt failed without cause")
+        val timedOut = primaryCause is TimeoutCancellationException || primaryCause.cause is TimeoutCancellationException
         throw failure(
             failureKind(barrier),
             barrier,
-            if (timedOut) "${barrier.name} timed out" else cause.message ?: "engine attempt failed",
-            cause,
+            if (timedOut) "${barrier.name} timed out" else primaryCause.message ?: "engine attempt failed",
+            attemptCleanupFailure ?: primaryCause,
         )
     }
 
@@ -226,7 +240,7 @@ class CameraConnectionOrchestrator(
         operation: suspend (FujifilmConnectionAttempt) -> FujifilmPreparedGallerySession,
     ): FujifilmPreparedGallerySession {
         var lastFailure: Throwable? = null
-        repeat(executionState.plan.retryPolicy.maxAttempts) {
+        for (attemptIndex in 0 until executionState.plan.retryPolicy.maxAttempts) {
             requireCurrent(CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
             val attempt = attempt()
             try {
@@ -268,15 +282,24 @@ class CameraConnectionOrchestrator(
                     attempt.resources(),
                 )
                 if (lastFailure is CancellationException) throw lastFailure
+                if (lastFailure is AttemptCleanupException) break
+            }
+            if (attemptIndex + 1 < executionState.plan.retryPolicy.maxAttempts &&
+                executionState.plan.retryPolicy.backoffMillis > 0
+            ) {
+                kotlinx.coroutines.delay(executionState.plan.retryPolicy.backoffMillis)
             }
         }
-        val cause = lastFailure ?: error("gallery preparation failed without cause")
-        val timedOut = cause is TimeoutCancellationException || cause.cause is TimeoutCancellationException
+        val attemptCleanupFailure = lastFailure as? AttemptCleanupException
+        val primaryCause = attemptCleanupFailure?.primary
+            ?: lastFailure
+            ?: error("gallery preparation failed without cause")
+        val timedOut = primaryCause is TimeoutCancellationException || primaryCause.cause is TimeoutCancellationException
         throw failure(
             CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
             CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-            if (timedOut) "GALLERY_SESSION_PREPARED timed out" else cause.message ?: "gallery preparation failed",
-            cause,
+            if (timedOut) "GALLERY_SESSION_PREPARED timed out" else primaryCause.message ?: "gallery preparation failed",
+            attemptCleanupFailure ?: primaryCause,
         )
     }
 
@@ -315,7 +338,8 @@ class CameraConnectionOrchestrator(
                 engine.cleanup(uniqueResources.asReversed(), "${barrier.name} attempt failed")
             }
         } catch (cleanupFailure: Throwable) {
-            owner?.addSuppressed(cleanupFailure)
+            if (owner != null) throw AttemptCleanupException(owner, cleanupFailure)
+            throw cleanupFailure
         }
     }
 

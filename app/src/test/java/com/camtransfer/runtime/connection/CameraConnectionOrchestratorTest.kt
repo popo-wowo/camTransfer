@@ -15,6 +15,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -128,6 +129,38 @@ class CameraConnectionOrchestratorTest {
             ),
             engine.cleanupBatches,
         )
+    }
+
+    @Test
+    fun attemptCleanupFailureStopsRetryAndPreservesPrimaryFailure() = runTest {
+        val engine = ScriptedEngine(
+            partialFailureOnceAt = "authorizeTransfer",
+            cleanupFailsAtCall = 1,
+        )
+        val orchestrator = orchestrator(engine, retryAttempts = 2)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING, orchestrator.executionState.firstFailure?.kind)
+        assertEquals(1, engine.calls.count { it == "authorizeTransfer" })
+        assertEquals(2, engine.cleanupCalls)
+        assertEquals(
+            listOf(listOf("attempt-authorizeTransfer"), listOf("ble")),
+            engine.cleanupBatches,
+        )
+        assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+    }
+
+    @Test
+    fun galleryRetryUsesConfiguredBackoff() = runTest {
+        val engine = ScriptedEngine(failOnceAt = "prepareGallerySession")
+        val orchestrator = orchestrator(engine, retryAttempts = 2, retryBackoffMillis = 25)
+
+        orchestrator.connect()
+
+        assertEquals(2, engine.calls.count { it == "prepareGallerySession" })
+        assertEquals(25, currentTime)
     }
 
     @Test
@@ -258,10 +291,11 @@ class CameraConnectionOrchestratorTest {
     private fun orchestrator(
         engine: ScriptedEngine,
         retryAttempts: Int = 1,
+        retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
         isCurrent: () -> Boolean = { true },
         timeoutPolicy: CameraConnectionTimeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
     ): CameraConnectionOrchestrator {
-        val registry = registry(retryAttempts)
+        val registry = registry(retryAttempts, retryBackoffMillis)
         return CameraConnectionOrchestrator(
             expectedCameraID = "camera-a",
             connectionSessionID = UUID.fromString("00000000-0000-0000-0000-000000000100"),
@@ -274,9 +308,12 @@ class CameraConnectionOrchestratorTest {
         )
     }
 
-    private fun registry(retryAttempts: Int): CameraCompatibilityRegistry {
+    private fun registry(
+        retryAttempts: Int,
+        retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
+    ): CameraCompatibilityRegistry {
         val strategies = CameraConnectionStrategies.baseline().copy(
-            retryPolicy = CameraConnectionRetryPolicy(retryAttempts, if (retryAttempts == 1) 1 else 0),
+            retryPolicy = CameraConnectionRetryPolicy(retryAttempts, retryBackoffMillis),
         )
         return CameraCompatibilityRegistry(
             schemaVersion = 1,
@@ -323,6 +360,7 @@ class CameraConnectionOrchestratorTest {
         private val partialResourceAt: String? = null,
         private val cancelAt: String? = null,
         private val cleanupFails: Boolean = false,
+        private val cleanupFailsAtCall: Int? = null,
         private val functionNotRequired: Boolean = false,
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
@@ -477,7 +515,7 @@ class CameraConnectionOrchestratorTest {
             val cleaned = resources.map { it.resourceID }
             cleanupBatches += cleaned
             cleanedResources += cleaned
-            if (cleanupFails) error("cleanup failed")
+            if (cleanupFails || cleanupFailsAtCall == cleanupCalls) error("cleanup failed")
         }
 
         private suspend fun <E : CameraConnectionEvidence> step(
