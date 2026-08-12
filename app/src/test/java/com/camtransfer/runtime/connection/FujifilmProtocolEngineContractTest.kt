@@ -7,6 +7,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CompletableDeferred
+import kotlin.coroutines.coroutineContext
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -167,6 +171,57 @@ class FujifilmProtocolEngineContractTest {
         runCurrent()
 
         closing.cancel()
+        closing.join()
+
+        val later = runCatching { owner.close("normal-owner") }.exceptionOrNull()
+        assertTrue(later === cleanupFailure)
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun preCancelledPreparedCloseStillCachesRealSuccess() = runTest {
+        var attempts = 0
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val session = PreparedCameraSession.forTesting {
+            attempts += 1
+            entered.complete(Unit)
+            release.await()
+        }
+        val first = launch { session.close("first-prepared") }
+        entered.await()
+        val closing = launch(start = CoroutineStart.UNDISPATCHED) {
+            coroutineContext.cancel()
+            session.close("pre-cancelled-prepared")
+        }
+        release.complete(Unit)
+        first.join()
+        closing.join()
+
+        session.close("normal-prepared")
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun preCancelledOwnershipCloseStillCachesRealFailure() = runTest {
+        val cleanupFailure = IllegalStateException("pre-cancelled real failure")
+        var attempts = 0
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val owner = PreparedCameraSession.forTesting {
+            attempts += 1
+            entered.complete(Unit)
+            release.await()
+            throw cleanupFailure
+        }.transferOwnership()
+        val first = launch { runCatching { owner.close("first-owner") } }
+        entered.await()
+        val closing = launch(start = CoroutineStart.UNDISPATCHED) {
+            coroutineContext.cancel()
+            runCatching { owner.close("pre-cancelled-owner") }
+        }
+        release.complete(Unit)
+        first.join()
         closing.join()
 
         val later = runCatching { owner.close("normal-owner") }.exceptionOrNull()

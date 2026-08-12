@@ -30,10 +30,10 @@ internal class TerminalCleanupOwner(
     private var terminalResult: Result<Unit>? = null
 
     suspend fun close(reason: String) {
-        val result = mutex.withLock {
-            terminalResult ?: withContext(NonCancellable) {
-                runCatching { cleanup(reason) }
-            }.also { terminalResult = it }
+        val result = withContext(NonCancellable) {
+            mutex.withLock {
+                terminalResult ?: runCatching { cleanup(reason) }.also { terminalResult = it }
+            }
         }
         result.getOrThrow()
     }
