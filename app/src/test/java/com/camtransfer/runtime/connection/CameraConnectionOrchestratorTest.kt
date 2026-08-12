@@ -91,46 +91,6 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
-    fun foreignBleInputFenceIsRejectedBeforeAuthorizeEngineCall() = runTest {
-        assertForeignInputRejectedBeforeDownstreamCall("reconnectOrPair", "authorizeTransfer")
-    }
-
-    @Test
-    fun foreignWifiInputFenceIsRejectedBeforeOpenTransportEngineCall() = runTest {
-        assertForeignInputRejectedBeforeDownstreamCall("joinCameraWifi", "openPtpTransport")
-    }
-
-    @Test
-    fun foreignPtpInputFenceIsRejectedBeforeInitializeEngineCall() = runTest {
-        assertForeignInputRejectedBeforeDownstreamCall("openPtpTransport", "initializePtp")
-    }
-
-    @Test
-    fun foreignOpenSessionInputFenceIsRejectedBeforeFunctionEngineCall() = runTest {
-        assertForeignInputRejectedBeforeDownstreamCall("openCameraSession", "inspectGalleryFunction")
-    }
-
-    private suspend fun assertForeignInputRejectedBeforeDownstreamCall(
-        foreignFenceAt: String,
-        downstreamCall: String,
-    ) {
-        val engine = ScriptedEngine()
-        val upcomingBarrier = when (foreignFenceAt) {
-            "reconnectOrPair" -> CameraConnectionBarrier.TRANSFER_AUTHORIZED
-            "joinCameraWifi" -> CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED
-            "openPtpTransport" -> CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED
-            "openCameraSession" -> CameraConnectionBarrier.FUNCTION_NEGOTIATED
-            else -> error("unsupported foreign input stage")
-        }
-        val orchestrator = orchestrator(engine, foreignInputFenceAt = upcomingBarrier)
-
-        val failure = expectConnectionFailure { orchestrator.connect() }
-
-        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
-        assertEquals(0, engine.calls.count { it == downstreamCall })
-    }
-
-    @Test
     fun staleGenerationStopsBeforeRecordingReturnedEvidence() = runTest {
         var current = true
         val engine = ScriptedEngine(afterCall = { call -> if (call == "reconnectOrPair") current = false })
@@ -427,7 +387,6 @@ class CameraConnectionOrchestratorTest {
         retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
         isCurrent: () -> Boolean = { true },
         timeoutPolicy: CameraConnectionTimeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
-        foreignInputFenceAt: CameraConnectionBarrier? = null,
     ): CameraConnectionOrchestrator {
         val registry = registry(retryAttempts, retryBackoffMillis)
         return CameraConnectionOrchestrator(
@@ -439,9 +398,6 @@ class CameraConnectionOrchestratorTest {
             registry = registry,
             engine = engine,
             timeoutPolicy = timeoutPolicy,
-            inputFenceTransform = { barrier, fence ->
-                if (barrier == foreignInputFenceAt) fence.copy(generation = fence.generation + 1) else fence
-            },
         )
     }
 

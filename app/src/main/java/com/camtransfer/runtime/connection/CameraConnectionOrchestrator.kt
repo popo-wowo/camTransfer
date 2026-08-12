@@ -42,7 +42,6 @@ class CameraConnectionOrchestrator(
     private val registry: CameraCompatibilityRegistry,
     private val engine: FujifilmProtocolEngine,
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
-    private val inputFenceTransform: (CameraConnectionBarrier, FujifilmAttemptFence) -> FujifilmAttemptFence = { _, fence -> fence },
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,
@@ -455,12 +454,14 @@ class CameraConnectionOrchestrator(
     }
 
     private fun requireInputFence(fence: FujifilmAttemptFence, barrier: CameraConnectionBarrier) {
-        val checkedFence = inputFenceTransform(barrier, fence)
-        if (checkedFence.connectionSessionID != expectedIdentity.sessionID) {
-            throw failure(CameraConnectionFailureKind.IDENTITY_MISMATCH, barrier, "input handle belongs to another session")
-        }
-        if (checkedFence.generation != expectedIdentity.generation) {
-            throw failure(CameraConnectionFailureKind.STALE_GENERATION, barrier, "input handle generation is stale")
+        try {
+            fence.requireInputFor(expectedIdentity)
+        } catch (invalid: FujifilmInputFenceException) {
+            val kind = when (invalid.kind) {
+                FujifilmInputFenceFailureKind.FOREIGN_SESSION -> CameraConnectionFailureKind.IDENTITY_MISMATCH
+                FujifilmInputFenceFailureKind.STALE_GENERATION -> CameraConnectionFailureKind.STALE_GENERATION
+            }
+            throw failure(kind, barrier, invalid.message ?: "invalid input handle fence", invalid)
         }
     }
 

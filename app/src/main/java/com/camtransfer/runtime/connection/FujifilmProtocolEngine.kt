@@ -11,6 +11,31 @@ data class FujifilmAttemptFence(
     val planRevision: Int,
 )
 
+enum class FujifilmInputFenceFailureKind {
+    FOREIGN_SESSION,
+    STALE_GENERATION,
+}
+
+class FujifilmInputFenceException(
+    val kind: FujifilmInputFenceFailureKind,
+    message: String,
+) : IllegalArgumentException(message)
+
+internal fun FujifilmAttemptFence.requireInputFor(expectedIdentity: CameraSessionIdentity) {
+    if (connectionSessionID != expectedIdentity.sessionID) {
+        throw FujifilmInputFenceException(
+            FujifilmInputFenceFailureKind.FOREIGN_SESSION,
+            "input handle belongs to another session",
+        )
+    }
+    if (generation != expectedIdentity.generation) {
+        throw FujifilmInputFenceException(
+            FujifilmInputFenceFailureKind.STALE_GENERATION,
+            "input handle generation is stale",
+        )
+    }
+}
+
 interface FujifilmAttemptBound {
     val fence: FujifilmAttemptFence
 }

@@ -137,6 +137,31 @@ class FujifilmProtocolEngineContractTest {
         }
     }
 
+    @Test
+    fun inputFenceValidatorRejectsForeignSessionAndGenerationButAllowsOldPlanRevision() {
+        val expected = com.camtransfer.runtime.CameraSessionIdentity(
+            UUID.fromString("00000000-0000-0000-0000-000000000333"),
+            "camera-a",
+            com.camtransfer.runtime.CameraTransportKind.WIFI_PTP,
+            3,
+        )
+        val validOldRevision = FujifilmAttemptFence(expected.sessionID, expected.generation, planRevision = 1)
+
+        validOldRevision.requireInputFor(expected)
+        assertThrows(FujifilmInputFenceException::class.java) {
+            validOldRevision.copy(connectionSessionID = UUID.randomUUID()).requireInputFor(expected)
+        }
+        assertThrows(FujifilmInputFenceException::class.java) {
+            validOldRevision.copy(generation = expected.generation + 1).requireInputFor(expected)
+        }
+    }
+
+    @Test
+    fun orchestratorPublicConstructorHasNoFenceTransformHook() {
+        val fields = CameraConnectionOrchestrator::class.java.declaredFields.map { it.name }
+        assertFalse(fields.any { it.contains("fenceTransform", ignoreCase = true) })
+    }
+
     private fun testAttempt(): FujifilmConnectionAttempt {
         val identity = com.camtransfer.runtime.CameraSessionIdentity(
             UUID.fromString("00000000-0000-0000-0000-000000000222"),
