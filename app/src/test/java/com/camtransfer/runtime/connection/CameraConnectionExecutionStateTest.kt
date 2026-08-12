@@ -182,7 +182,7 @@ class CameraConnectionExecutionStateTest {
                 ruleId = "pair-rule",
                 gattIdentity = "camera-a",
                 targetRecordIdentity = "camera-a",
-                firstPairingPersisted = true,
+                persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
                 discoveredServices = emptySet(),
                 discoveredCharacteristics = emptySet(),
             )
@@ -200,7 +200,7 @@ class CameraConnectionExecutionStateTest {
             ruleId = "pair-rule",
             gattIdentity = "camera-a",
             targetRecordIdentity = "camera-a",
-            firstPairingPersisted = true,
+            persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
             discoveredServices = services,
             discoveredCharacteristics = characteristics,
         )
@@ -210,6 +210,22 @@ class CameraConnectionExecutionStateTest {
 
         assertEquals(setOf(service), evidence.discoveredServices)
         assertEquals(setOf(characteristic), evidence.discoveredCharacteristics)
+    }
+
+    @Test
+    fun pairingPersistenceDistinguishesRememberedReconnectFromFirstPairing() {
+        val remembered = pairedEvidence(
+            persistence = CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+        )
+        val firstPairing = pairedEvidence(
+            persistence = CameraPairingPersistenceEvidence.FirstPairingPersisted("record-digest"),
+        )
+
+        assertTrue(remembered.persistence is CameraPairingPersistenceEvidence.RememberedRecordVerified)
+        assertTrue(firstPairing.persistence is CameraPairingPersistenceEvidence.FirstPairingPersisted)
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraPairingPersistenceEvidence.FirstPairingPersisted(" ")
+        }
     }
 
     @Test
@@ -326,12 +342,14 @@ class CameraConnectionExecutionStateTest {
     private fun pairedEvidence(
         planRevision: Int = plan.revision,
         ruleId: String = "pair-rule",
+        persistence: CameraPairingPersistenceEvidence =
+            CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
     ) = CameraConnectionEvidence.PairedOrReconnected(
         planRevision = planRevision,
         ruleId = ruleId,
         gattIdentity = "camera-a",
         targetRecordIdentity = "camera-a",
-        firstPairingPersisted = true,
+        persistence = persistence,
         discoveredServices = setOf(UUID.fromString("00000000-0000-0000-0000-000000000001")),
         discoveredCharacteristics = setOf(UUID.fromString("00000000-0000-0000-0000-000000000002")),
     )

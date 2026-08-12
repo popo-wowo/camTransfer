@@ -73,6 +73,26 @@ data class CameraTargetNetworkEvidence(
     }
 }
 
+sealed interface CameraPairingPersistenceEvidence {
+    val recordDigest: String
+
+    data class RememberedRecordVerified(
+        override val recordDigest: String,
+    ) : CameraPairingPersistenceEvidence {
+        init {
+            require(recordDigest.isNotBlank()) { "remembered pairing record digest must not be blank" }
+        }
+    }
+
+    data class FirstPairingPersisted(
+        override val recordDigest: String,
+    ) : CameraPairingPersistenceEvidence {
+        init {
+            require(recordDigest.isNotBlank()) { "persisted pairing record digest must not be blank" }
+        }
+    }
+}
+
 sealed interface CameraConnectionEvidence {
     val barrier: CameraConnectionBarrier
     val planRevision: Int
@@ -109,7 +129,7 @@ sealed interface CameraConnectionEvidence {
         override val ruleId: String,
         val gattIdentity: String,
         val targetRecordIdentity: String,
-        val firstPairingPersisted: Boolean,
+        val persistence: CameraPairingPersistenceEvidence,
         discoveredServices: Set<UUID>,
         discoveredCharacteristics: Set<UUID>,
     ) : CameraConnectionEvidence {
