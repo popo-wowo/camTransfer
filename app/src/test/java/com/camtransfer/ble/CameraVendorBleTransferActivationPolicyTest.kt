@@ -100,4 +100,13 @@ class CameraVendorBleTransferActivationPolicyTest {
                 .contains("原图")
         )
     }
+
+    @Test
+    fun transferCredentialEvidenceIsOnlyASha256Reference() {
+        val digest = CameraVendorBleTransferActivationPolicy.credentialReferenceDigest("camera-secret")
+
+        assertTrue(digest.matches(Regex("sha256:[0-9a-f]{64}")))
+        assertFalse(digest.contains("camera-secret"))
+        assertEquals(digest, CameraVendorBleTransferActivationPolicy.credentialReferenceDigest("camera-secret"))
+    }
 }

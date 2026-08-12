@@ -1,10 +1,26 @@
 package com.camtransfer.ble
 
+import java.util.UUID
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraVendorBleHandshakeCoordinatorTest {
+
+    @Test
+    fun discoveredGattFactsPreserveExactServiceAndCharacteristicIdentity() {
+        val service = UUID.fromString("123d8f06-62a1-4935-9322-833c531ee225")
+        val characteristic = UUID.fromString("85b9163e-62d1-49ff-a6f5-054b4630d4a1")
+
+        val facts = CameraVendorBleGattFacts.from(
+            mapOf(service to setOf(characteristic)),
+        )
+
+        assertEquals(setOf(service), facts.services)
+        assertEquals(setOf(characteristic), facts.characteristics)
+        assertEquals(CameraVendorBleProfileType.MODERN_TOKEN, facts.profile)
+    }
 
     @Test
     fun handshakeWaitsForMetadataReadToFinish() {

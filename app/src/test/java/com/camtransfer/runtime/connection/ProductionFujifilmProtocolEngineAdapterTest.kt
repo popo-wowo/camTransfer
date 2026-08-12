@@ -1,0 +1,251 @@
+package com.camtransfer.runtime.connection
+
+import com.camtransfer.media.CameraCatalogQuery
+import com.camtransfer.media.CameraCatalogSnapshot
+import com.camtransfer.media.CameraCommandContext
+import com.camtransfer.media.CameraDownloadSink
+import com.camtransfer.media.CameraMediaCapabilities
+import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraObjectDetails
+import com.camtransfer.media.CameraTransportOperations
+import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraTransportKind
+import java.util.UUID
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProductionFujifilmProtocolEngineAdapterTest {
+    @Test
+    fun productionAdapterMapsRealBackendResultsToTypedEvidenceWithoutCatalog() = runTest {
+        val backend = RecordingBackend()
+        val engine = DefaultFujifilmProtocolEngine(backend)
+        val attempt = testAttempt()
+
+        val discovered = engine.discover(attempt)
+        val resolved = engine.resolveIdentity(discovered, attempt)
+        val ble = engine.reconnectOrPair(resolved, attempt)
+        val authorization = engine.authorizeTransfer(ble, attempt)
+        val accessPoint = engine.activateWirelessGallery(authorization, attempt)
+        val wifi = engine.joinCameraWifi(accessPoint, attempt)
+        val transport = engine.openPtpTransport(wifi, attempt)
+        val initialized = engine.initializePtp(transport, attempt)
+        val session = engine.openCameraSession(initialized, attempt)
+        val function = engine.inspectGalleryFunction(session, attempt)
+        val prepared = engine.prepareGallerySession(function, attempt)
+
+        assertEquals(
+            listOf(
+                "discover", "resolveIdentity", "reconnectOrPair", "authorizeTransfer",
+                "activateWirelessGallery", "joinCameraWifi", "openPtpTransport",
+                "initializePtp", "openCameraSession", "inspectGalleryFunction",
+                "prepareGallerySession",
+            ),
+            backend.calls,
+        )
+        assertEquals(0, backend.catalogCalls)
+        assertEquals(attempt.fence(), prepared.fence)
+        assertSame(NoCatalogOperations, prepared.operations)
+        assertEquals(
+            listOf("ble", "wifi", "ptp-transport", "ptp-session", "gallery"),
+            attempt.resources().map { it.resourceID },
+        )
+        val auth = authorization.evidence.authorization as CameraTransferAuthorizationEvidence.CredentialReference
+        assertEquals("ble-gatt", auth.source)
+        assertEquals("sha256:${"a".repeat(64)}", auth.referenceDigest)
+        assertFalse(auth.toString().contains("camera-secret"))
+        assertEquals("CAMERA-SSID", wifi.evidence.ssid)
+        assertEquals("bssid-digest", wifi.evidence.bssid)
+        assertEquals("192.168.0.138", wifi.evidence.routeAddress)
+        assertTrue(wifi.evidence.network.socketBoundToTargetNetwork)
+        assertEquals(attempt.plan.ptpInitStrategy, initialized.evidence.strategy)
+        assertEquals(CameraPtpTransport.CAMERA_VENDOR_LEGACY, initialized.evidence.transport)
+        assertTrue(function.evidence.outcome is CameraNegotiationOutcome.Required)
+    }
+
+    @Test
+    fun everyEngineMethodMakesExactlyOneBackendAttemptAndCleanupPreservesRequestedOrder() = runTest {
+        val backend = RecordingBackend(failAt = "initializePtp")
+        val engine = DefaultFujifilmProtocolEngine(backend)
+        val attempt = testAttempt()
+        val discovered = engine.discover(attempt)
+        val resolved = engine.resolveIdentity(discovered, attempt)
+        val ble = engine.reconnectOrPair(resolved, attempt)
+        val authorization = engine.authorizeTransfer(ble, attempt)
+        val accessPoint = engine.activateWirelessGallery(authorization, attempt)
+        val wifi = engine.joinCameraWifi(accessPoint, attempt)
+        val transport = engine.openPtpTransport(wifi, attempt)
+
+        runCatching { engine.initializePtp(transport, attempt) }
+        engine.cleanup(attempt.resources().asReversed(), "failed")
+
+        assertEquals(1, backend.calls.count { it == "initializePtp" })
+        assertEquals(
+            listOf("ptp-transport", "wifi", "ble"),
+            backend.cleanupBatches.single(),
+        )
+    }
+
+    private fun testAttempt(): FujifilmConnectionAttempt {
+        val identity = CameraSessionIdentity(
+            UUID.fromString("00000000-0000-0000-0000-000000000444"),
+            "camera-a",
+            CameraTransportKind.WIFI_PTP,
+            4,
+        )
+        val strategies = CameraConnectionStrategies.baseline()
+        val plan = CameraConnectionPlan(
+            id = CameraConnectionPlanID("test-plan"),
+            revision = 1,
+            registryVersion = 1,
+            supportStatus = CameraSupportStatus.VERIFIED,
+            pairingStrategy = strategies.pairing,
+            activationStrategy = strategies.activation,
+            ptpInitStrategy = strategies.ptpInit,
+            negotiationStrategy = strategies.negotiation,
+            galleryBootstrapStrategy = strategies.galleryBootstrap,
+            initialCatalogStrategy = strategies.initialCatalog,
+            retryPolicy = strategies.retryPolicy,
+            matchedRuleId = "wire-rule",
+        )
+        return FujifilmConnectionAttempt(
+            expectedIdentity = identity,
+            facts = CameraCompatibilityFacts(compatibilityFamily = CameraCompatibilityFamily.RED),
+            plan = plan,
+        )
+    }
+
+    private class RecordingBackend(
+        private val failAt: String? = null,
+    ) : FujifilmProtocolEngineBackend {
+        val calls = mutableListOf<String>()
+        val cleanupBatches = mutableListOf<List<String>>()
+        var catalogCalls = 0
+
+        override suspend fun discover(attempt: FujifilmConnectionAttempt) = step("discover") {
+            FujifilmDiscoveredEndpointResult(endpointCount = 1, handle = Handle("discovery"))
+        }
+
+        override suspend fun resolveIdentity(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("resolveIdentity") {
+            FujifilmResolvedCameraResult(
+                cameraID = "camera-a",
+                endpointDigest = "endpoint-digest",
+                compatibilityFamily = CameraCompatibilityFamilyEvidence.Known(CameraCompatibilityFamily.RED, "gatt"),
+                handle = Handle("resolved"),
+            )
+        }
+
+        override suspend fun reconnectOrPair(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("reconnectOrPair") {
+            FujifilmBleSessionResult(
+                gattIdentity = "camera-a",
+                targetRecordIdentity = "camera-a",
+                persistence = CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+                discoveredServices = setOf(UUID.fromString("123d8f06-62a1-4935-9322-833c531ee225")),
+                discoveredCharacteristics = setOf(UUID.fromString("85b9163e-62d1-49ff-a6f5-054b4630d4a1")),
+                handle = Handle("ble-handle"),
+                resource = Resource("ble"),
+            )
+        }
+
+        override suspend fun authorizeTransfer(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("authorizeTransfer") {
+            FujifilmTransferAuthorizationResult(
+                credentialSource = "ble-gatt",
+                credentialReferenceDigest = "sha256:${"a".repeat(64)}",
+                handle = Handle("authorization"),
+            )
+        }
+
+        override suspend fun activateWirelessGallery(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("activateWirelessGallery") {
+            FujifilmCameraAccessPointResult(
+                activationAcknowledged = true,
+                transferState = CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
+                handle = Handle("access-point"),
+            )
+        }
+
+        override suspend fun joinCameraWifi(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("joinCameraWifi") {
+            FujifilmWifiBindingResult(
+                ssid = "CAMERA-SSID",
+                bssidDigest = "bssid-digest",
+                networkHandleDigest = "network-digest",
+                routeAddress = "192.168.0.138",
+                routeMatchesCamera = true,
+                socketBoundToTargetNetwork = true,
+                handle = Handle("wifi-handle"),
+                resource = Resource("wifi"),
+            )
+        }
+
+        override suspend fun openPtpTransport(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("openPtpTransport") {
+            FujifilmPtpTransportResult(
+                host = "192.168.0.1",
+                port = 55740,
+                networkHandleDigest = "network-digest",
+                socketBoundToTargetNetwork = true,
+                handle = Handle("ptp-transport-handle"),
+                resource = Resource("ptp-transport"),
+            )
+        }
+
+        override suspend fun initializePtp(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("initializePtp") {
+            FujifilmInitializedPtpResult(
+                strategy = attempt.plan.ptpInitStrategy,
+                transport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                handle = Handle("initialized"),
+            )
+        }
+
+        override suspend fun openCameraSession(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("openCameraSession") {
+            FujifilmOpenCameraSessionResult(
+                sessionID = "ptp-session-1",
+                handle = Handle("session"),
+                resource = Resource("ptp-session"),
+            )
+        }
+
+        override suspend fun inspectGalleryFunction(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("inspectGalleryFunction") {
+            FujifilmNegotiatedGalleryFunctionResult(
+                outcome = CameraNegotiationOutcome.Required(CameraFunctionEvidence(1u, 2u, 2u)),
+                handle = Handle("function"),
+            )
+        }
+
+        override suspend fun prepareGallerySession(handle: FujifilmBackendHandle, attempt: FujifilmConnectionAttempt) = step("prepareGallerySession") {
+            FujifilmPreparedGallerySessionResult(
+                identity = attempt.expectedIdentity,
+                capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+                operations = NoCatalogOperations,
+                resource = Resource("gallery"),
+            )
+        }
+
+        override suspend fun cleanup(resources: List<FujifilmConnectionResource>, reason: String) {
+            cleanupBatches += resources.map { it.resourceID }
+        }
+
+        private fun <T> step(name: String, value: () -> T): T {
+            calls += name
+            if (failAt == name) error("$name failed")
+            return value()
+        }
+    }
+
+    private data class Resource(override val resourceID: String) : FujifilmConnectionResource
+    private data class Handle(val value: String) : FujifilmBackendHandle
+}
+
+private object NoCatalogOperations : CameraTransportOperations {
+    override suspend fun queryCatalog(context: CameraCommandContext, query: CameraCatalogQuery): CameraCatalogSnapshot =
+        error("Catalog is Runtime-owned")
+    override suspend fun readObjectInfo(context: CameraCommandContext, media: CameraMediaReference): CameraObjectDetails = error("unused")
+    override suspend fun readThumbnail(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
+    override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
+    override suspend fun writeOriginal(context: CameraCommandContext, media: CameraMediaReference, sink: CameraDownloadSink): Long = error("unused")
+    override suspend fun writeCompressed(context: CameraCommandContext, media: CameraMediaReference, sink: CameraDownloadSink): Long = error("unused")
+    override suspend fun drainCancelledCommand(context: CameraCommandContext): PhysicalCleanupOutcome = PhysicalCleanupOutcome.DRAINED
+    override suspend fun close(reason: String): PhysicalCleanupOutcome = PhysicalCleanupOutcome.CLOSED
+}

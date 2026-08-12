@@ -23,4 +23,11 @@ object CameraVendorPtpInitPolicy {
 
     fun clientIpForVariant(variant: CameraVendorPtpInitVariant, socketLocalIp: String?): String? =
         socketLocalIp.takeIf { variant.includeClientIpInGuid }
+
+    fun variantForStrategy(strategyID: String): CameraVendorPtpInitVariant =
+        when (strategyID) {
+            "current-baseline-client-ip", "current-baseline" -> legacyInitVariants().first()
+            "current-baseline-zero-ip" -> legacyInitVariants().last()
+            else -> throw IllegalArgumentException("unsupported PTP INIT strategy: $strategyID")
+        }
 }

@@ -43,3 +43,27 @@ object CameraVendorBleProfile {
 enum class CameraVendorBleProfileType {
     LEGACY_BASIC, MODERN_TOKEN, MODERN_SECURE, UNKNOWN
 }
+
+data class CameraVendorBleGattFacts(
+    val services: Set<UUID>,
+    val characteristics: Set<UUID>,
+    val profile: CameraVendorBleProfileType,
+) {
+    companion object {
+        fun from(characteristicsByService: Map<UUID, Set<UUID>>): CameraVendorBleGattFacts {
+            val services = characteristicsByService.keys.toSet()
+            val characteristics = characteristicsByService.values.flatten().toSet()
+            val profile = when {
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services &&
+                    CameraVendorBleProfile.SECURE_STATUS_CHAR in characteristics ->
+                    CameraVendorBleProfileType.MODERN_SECURE
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services ->
+                    CameraVendorBleProfileType.MODERN_TOKEN
+                CameraVendorBleProfile.LEGACY_PAIR_SERVICE in services ->
+                    CameraVendorBleProfileType.LEGACY_BASIC
+                else -> CameraVendorBleProfileType.UNKNOWN
+            }
+            return CameraVendorBleGattFacts(services, characteristics, profile)
+        }
+    }
+}

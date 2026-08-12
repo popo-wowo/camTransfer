@@ -1,9 +1,52 @@
 package com.camtransfer.wifi
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraVendorWifiJoinPolicyTest {
+    @Test
+    fun exactJoinEvidenceRequiresTargetIdentityRouteAndBoundNetwork() {
+        assertTrue(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = "00:11:22:33:44:55",
+                actualSsid = "\"CAMERA-SSID\"",
+                actualBssid = "00:11:22:33:44:55",
+                routeAddress = "192.168.0.138",
+                networkBound = true,
+            ),
+        )
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = "00:11:22:33:44:55",
+                actualSsid = "OTHER",
+                actualBssid = "00:11:22:33:44:55",
+                routeAddress = "192.168.0.138",
+                networkBound = true,
+            ),
+        )
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = null,
+                actualSsid = "CAMERA-SSID",
+                actualBssid = null,
+                routeAddress = null,
+                networkBound = true,
+            ),
+        )
+    }
+
+    @Test
+    fun networkEvidenceDigestDoesNotExposeRawNetworkHandle() {
+        val digest = CameraVendorWifiJoinEvidencePolicy.networkHandleDigest(42L)
+
+        assertTrue(digest.matches(Regex("sha256:[0-9a-f]{64}")))
+        assertFalse(digest == "42")
+    }
     @Test
     fun autoJoinTimeoutAllowsAndroidHiddenNetworkMatchingToComplete() {
         assertEquals(30_000L, CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS)

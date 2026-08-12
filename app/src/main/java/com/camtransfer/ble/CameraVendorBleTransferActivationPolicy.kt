@@ -1,5 +1,7 @@
 package com.camtransfer.ble
 
+import java.security.MessageDigest
+
 object CameraVendorBleTransferActivationPolicy {
     private val ResizeDisabledPayload = byteArrayOf(0x00)
     private val ResizeEnabledPayload = byteArrayOf(0x01)
@@ -38,6 +40,11 @@ object CameraVendorBleTransferActivationPolicy {
         } else {
             "当前模式：原图"
         }
+
+    fun credentialReferenceDigest(rawCredential: String): String =
+        "sha256:" + MessageDigest.getInstance("SHA-256")
+            .digest(rawCredential.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     fun shouldFastHandoffAfterCommandWrites(): Boolean = false
 

@@ -28,4 +28,16 @@ class CameraVendorPtpInitPolicyTest {
             CameraVendorPtpInitPolicy.clientIpForVariant(variants[1], "192.168.0.138"),
         )
     }
+
+    @Test
+    fun strategySelectsExactlyOneInitVariantPerEngineAttempt() {
+        assertEquals(
+            true,
+            CameraVendorPtpInitPolicy.variantForStrategy("current-baseline-client-ip").includeClientIpInGuid,
+        )
+        assertEquals(
+            false,
+            CameraVendorPtpInitPolicy.variantForStrategy("current-baseline-zero-ip").includeClientIpInGuid,
+        )
+    }
 }
