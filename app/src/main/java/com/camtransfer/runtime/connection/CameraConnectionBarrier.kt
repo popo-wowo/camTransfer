@@ -124,18 +124,17 @@ sealed interface CameraConnectionEvidence {
         }
     }
 
-    class PairedOrReconnected(
+    @ConsistentCopyVisibility
+    data class PairedOrReconnected private constructor(
         override val planRevision: Int,
         override val ruleId: String,
         val gattIdentity: String,
         val targetRecordIdentity: String,
         val persistence: CameraPairingPersistenceEvidence,
-        discoveredServices: Set<UUID>,
-        discoveredCharacteristics: Set<UUID>,
+        val discoveredServices: Set<UUID>,
+        val discoveredCharacteristics: Set<UUID>,
     ) : CameraConnectionEvidence {
         override val barrier = CameraConnectionBarrier.PAIRED_OR_RECONNECTED
-        val discoveredServices: Set<UUID> = discoveredServices.toSet()
-        val discoveredCharacteristics: Set<UUID> = discoveredCharacteristics.toSet()
         init {
             validateCommon(planRevision, ruleId)
             require(gattIdentity.isNotBlank()) { "GATT identity must not be blank" }
@@ -143,6 +142,26 @@ sealed interface CameraConnectionEvidence {
             require(gattIdentity == targetRecordIdentity) { "GATT identity must match target record" }
             require(discoveredServices.isNotEmpty()) { "discovered services must not be empty" }
             require(discoveredCharacteristics.isNotEmpty()) { "discovered characteristics must not be empty" }
+        }
+
+        companion object {
+            operator fun invoke(
+                planRevision: Int,
+                ruleId: String,
+                gattIdentity: String,
+                targetRecordIdentity: String,
+                persistence: CameraPairingPersistenceEvidence,
+                discoveredServices: Set<UUID>,
+                discoveredCharacteristics: Set<UUID>,
+            ) = PairedOrReconnected(
+                planRevision,
+                ruleId,
+                gattIdentity,
+                targetRecordIdentity,
+                persistence,
+                discoveredServices.toSet(),
+                discoveredCharacteristics.toSet(),
+            )
         }
     }
 

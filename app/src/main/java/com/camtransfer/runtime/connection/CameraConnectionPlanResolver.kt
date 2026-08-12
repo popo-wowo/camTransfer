@@ -128,10 +128,12 @@ object CameraConnectionPlanResolver {
                 (facts.modelName == null || rule.model == null || rule.model == facts.modelName) &&
                 (facts.firmwareVersion == null || rule.firmwareVersion == null ||
                     rule.firmwareVersion == facts.firmwareVersion) &&
-                (rule.requiredAdvertisedServices.isNotEmpty() || rule.requiredDiscoveredCharacteristics.isNotEmpty())
+                (rule.requiredAdvertisedServices.isNotEmpty() || rule.requiredDiscoveredServices.isNotEmpty() ||
+                    rule.requiredDiscoveredCharacteristics.isNotEmpty())
         }
         if (capabilityRules.isNotEmpty() && capabilityRules.none { rule ->
                 facts.advertisedServices.containsAll(rule.requiredAdvertisedServices) &&
+                    facts.discoveredServices.containsAll(rule.requiredDiscoveredServices) &&
                     facts.discoveredCharacteristics.containsAll(rule.requiredDiscoveredCharacteristics)
             }
         ) {

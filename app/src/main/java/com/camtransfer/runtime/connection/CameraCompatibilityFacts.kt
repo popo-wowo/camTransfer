@@ -29,11 +29,13 @@ class CameraCompatibilityFacts(
     val modelName: String? = null,
     val firmwareVersion: String? = null,
     advertisedServices: Set<UUID> = emptySet(),
+    discoveredServices: Set<UUID> = emptySet(),
     discoveredCharacteristics: Set<UUID> = emptySet(),
     val successfulInit: CameraPtpInitEvidence? = null,
     val operationTransport: CameraPtpTransport? = null,
     val functionEvidence: CameraFunctionEvidence? = null,
 ) {
     val advertisedServices: Set<UUID> = advertisedServices.toSet()
+    val discoveredServices: Set<UUID> = discoveredServices.toSet()
     val discoveredCharacteristics: Set<UUID> = discoveredCharacteristics.toSet()
 }

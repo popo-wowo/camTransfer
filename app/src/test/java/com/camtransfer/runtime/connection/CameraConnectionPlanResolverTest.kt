@@ -4,6 +4,7 @@ import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CameraConnectionPlanResolverTest {
@@ -26,6 +27,7 @@ class CameraConnectionPlanResolverTest {
             compatibilityFamily = CameraCompatibilityFamily.RED,
             modelName = "X-T5",
             advertisedServices = setOf(service),
+            discoveredServices = setOf(service),
             discoveredCharacteristics = setOf(characteristic),
             successfulInit = CameraPtpInitEvidence(PtpInitStrategyID("wire-init"), CameraPtpTransport.CAMERA_VENDOR_LEGACY),
         )
@@ -54,6 +56,7 @@ class CameraConnectionPlanResolverTest {
             modelName = "X-T5",
             firmwareVersion = "4.20",
             advertisedServices = setOf(service),
+            discoveredServices = setOf(service),
             discoveredCharacteristics = setOf(characteristic),
         )
 
@@ -108,12 +111,43 @@ class CameraConnectionPlanResolverTest {
         val facts = CameraCompatibilityFacts(
             compatibilityFamily = CameraCompatibilityFamily.RED,
             advertisedServices = setOf(service),
+            discoveredServices = setOf(service),
             discoveredCharacteristics = setOf(legacyCharacteristic),
         )
 
         val decision = CameraConnectionPlanResolver.resolve(facts, registry)
 
         assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES))
+    }
+
+    @Test
+    fun resolverCannotProduceSupportedPlanWithUnsupportedStrategyOrRetry() {
+        val invalidStrategies = CameraConnectionStrategies.baseline().copy(
+            ptpInit = PtpInitStrategyID.UNSUPPORTED,
+        )
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraCompatibilityRule(
+                id = "invalid",
+                evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+                family = CameraCompatibilityFamily.RED,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance("test", "invalid"),
+                strategies = invalidStrategies,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraCompatibilityRule(
+                id = "invalid-retry",
+                evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+                family = CameraCompatibilityFamily.RED,
+                supportStatus = CameraSupportStatus.VERIFIED,
+                provenance = CameraRuleProvenance("test", "invalid-retry"),
+                strategies = CameraConnectionStrategies.baseline().copy(
+                    retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+                ),
+            )
+        }
     }
 
     @Test
@@ -182,6 +216,7 @@ class CameraConnectionPlanResolverTest {
     private fun fullGattFacts() = CameraCompatibilityFacts(
         compatibilityFamily = CameraCompatibilityFamily.RED,
         advertisedServices = setOf(service),
+        discoveredServices = setOf(service),
         discoveredCharacteristics = setOf(characteristic),
     )
 
@@ -202,6 +237,7 @@ class CameraConnectionPlanResolverTest {
         model = model,
         firmwareVersion = firmware,
         requiredAdvertisedServices = setOf(service),
+        requiredDiscoveredServices = setOf(service),
         requiredDiscoveredCharacteristics = requiredChars,
         successfulInit = init,
         supportStatus = supportStatus,

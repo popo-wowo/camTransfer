@@ -31,6 +31,7 @@ enum class CameraRuleRejectionReason {
     MODEL,
     FIRMWARE,
     REQUIRED_SERVICES,
+    REQUIRED_DISCOVERED_SERVICES,
     REQUIRED_CHARACTERISTICS,
     SUCCESSFUL_INIT,
     OPERATION_TRANSPORT,
@@ -47,6 +48,7 @@ class CameraCompatibilityRule(
     val model: String? = null,
     val firmwareVersion: String? = null,
     requiredAdvertisedServices: Set<UUID> = emptySet(),
+    requiredDiscoveredServices: Set<UUID> = emptySet(),
     requiredDiscoveredCharacteristics: Set<UUID> = emptySet(),
     val successfulInit: CameraPtpInitEvidence? = null,
     val operationTransport: CameraPtpTransport? = null,
@@ -56,16 +58,21 @@ class CameraCompatibilityRule(
     val strategies: CameraConnectionStrategies,
 ) {
     val requiredAdvertisedServices: Set<UUID> = requiredAdvertisedServices.toSet()
+    val requiredDiscoveredServices: Set<UUID> = requiredDiscoveredServices.toSet()
     val requiredDiscoveredCharacteristics: Set<UUID> = requiredDiscoveredCharacteristics.toSet()
 
     init {
         require(id.isNotBlank()) { "rule id must not be blank" }
+        if (supportStatus != CameraSupportStatus.UNSUPPORTED) {
+            require(strategies.isExecutable) { "supported rules require executable strategies" }
+        }
         when (evidenceTier) {
             CameraCompatibilityEvidenceTier.FAMILY_BASELINE -> requireNotNull(family)
             CameraCompatibilityEvidenceTier.VERIFIED_MODEL -> require(!model.isNullOrBlank())
             CameraCompatibilityEvidenceTier.VERIFIED_FIRMWARE -> require(!firmwareVersion.isNullOrBlank())
             CameraCompatibilityEvidenceTier.GATT_CAPABILITIES -> require(
-                requiredAdvertisedServices.isNotEmpty() || requiredDiscoveredCharacteristics.isNotEmpty(),
+                requiredAdvertisedServices.isNotEmpty() || requiredDiscoveredServices.isNotEmpty() ||
+                    requiredDiscoveredCharacteristics.isNotEmpty(),
             )
             CameraCompatibilityEvidenceTier.TYPED_WIRE_EVIDENCE -> require(
                 successfulInit != null || operationTransport != null || functionEvidence != null,
@@ -83,6 +90,9 @@ class CameraCompatibilityRule(
         }
         if (!facts.advertisedServices.containsAll(requiredAdvertisedServices)) {
             add(CameraRuleRejectionReason.REQUIRED_SERVICES)
+        }
+        if (!facts.discoveredServices.containsAll(requiredDiscoveredServices)) {
+            add(CameraRuleRejectionReason.REQUIRED_DISCOVERED_SERVICES)
         }
         if (!facts.discoveredCharacteristics.containsAll(requiredDiscoveredCharacteristics)) {
             add(CameraRuleRejectionReason.REQUIRED_CHARACTERISTICS)

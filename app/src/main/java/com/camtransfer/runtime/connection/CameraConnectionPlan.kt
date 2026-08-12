@@ -67,6 +67,15 @@ data class CameraConnectionStrategies(
     val initialCatalog: InitialCatalogStrategyID,
     val retryPolicy: CameraConnectionRetryPolicy,
 ) {
+    val isExecutable: Boolean
+        get() = pairing != PairingStrategyID.UNSUPPORTED &&
+            activation != ActivationStrategyID.UNSUPPORTED &&
+            ptpInit != PtpInitStrategyID.UNSUPPORTED &&
+            negotiation != SessionNegotiationStrategyID.UNSUPPORTED &&
+            galleryBootstrap != GalleryBootstrapStrategyID.UNSUPPORTED &&
+            initialCatalog != InitialCatalogStrategyID.UNSUPPORTED &&
+            retryPolicy != CameraConnectionRetryPolicy.UNSUPPORTED
+
     companion object {
         fun baseline() = CameraConnectionStrategies(
             pairing = PairingStrategyID("current-baseline"),
@@ -117,6 +126,7 @@ data class CameraConnectionPlan(
         require(registryVersion > 0) { "registryVersion must be positive" }
         if (supportStatus == CameraSupportStatus.VERIFIED || supportStatus == CameraSupportStatus.EXPERIMENTAL) {
             require(!matchedRuleId.isNullOrBlank()) { "supported plans must record a matched rule" }
+            require(strategies().isExecutable) { "supported plans require executable strategies" }
         }
         if (supportStatus == CameraSupportStatus.UNSUPPORTED) {
             require(pairingStrategy == PairingStrategyID.UNSUPPORTED &&
@@ -152,3 +162,13 @@ data class CameraConnectionPlan(
         )
     }
 }
+
+private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
+    pairingStrategy,
+    activationStrategy,
+    ptpInitStrategy,
+    negotiationStrategy,
+    galleryBootstrapStrategy,
+    initialCatalogStrategy,
+    retryPolicy,
+)

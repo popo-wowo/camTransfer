@@ -98,7 +98,7 @@ class CameraConnectionExecutionState private constructor(
                     evidence.discoveredServices.isNotEmpty() &&
                     evidence.discoveredCharacteristics.isNotEmpty()
                 ) { "GATT revision requires discovered service and characteristic facts" }
-                require(mergedFacts.advertisedServices.containsAll(evidence.discoveredServices) &&
+                require(mergedFacts.discoveredServices.containsAll(evidence.discoveredServices) &&
                     mergedFacts.discoveredCharacteristics.containsAll(evidence.discoveredCharacteristics)
                 ) { "GATT revision facts must include checkpoint UUID evidence" }
             }
@@ -199,6 +199,7 @@ private fun CameraCompatibilityFacts.mergeMonotonically(
     modelName = mergeFact("model", modelName, newer.modelName),
     firmwareVersion = mergeFact("firmware", firmwareVersion, newer.firmwareVersion),
     advertisedServices = advertisedServices + newer.advertisedServices,
+    discoveredServices = discoveredServices + newer.discoveredServices,
     discoveredCharacteristics = discoveredCharacteristics + newer.discoveredCharacteristics,
     successfulInit = mergeFact("successful INIT", successfulInit, newer.successfulInit),
     operationTransport = mergeFact("operation transport", operationTransport, newer.operationTransport),

@@ -64,7 +64,8 @@ class CameraConnectionExecutionStateTest {
         state.revisePlan(revised, gattFacts())
 
         assertEquals(2, state.plan.revision)
-        assertEquals(setOf(service), state.facts.advertisedServices)
+        assertEquals(emptySet<UUID>(), state.facts.advertisedServices)
+        assertEquals(setOf(service), state.facts.discoveredServices)
         assertEquals(setOf(characteristic), state.facts.discoveredCharacteristics)
         assertEquals(CameraCompatibilityFamily.RED, state.facts.compatibilityFamily)
         assertEquals(CameraPlanRevisionCheckpoint.GATT_DISCOVERY, state.revisionHistory.single().checkpoint)
@@ -135,6 +136,12 @@ class CameraConnectionExecutionStateTest {
     @Test
     fun planConstructorEnforcesSupportAndUnsupportedStrategyInvariants() {
         assertThrows(IllegalArgumentException::class.java) { verifiedPlan(matchedRuleId = null) }
+        assertThrows(IllegalArgumentException::class.java) {
+            verifiedPlan().copy(pairingStrategy = PairingStrategyID.UNSUPPORTED)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            verifiedPlan().copy(retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED)
+        }
         assertThrows(IllegalArgumentException::class.java) {
             CameraConnectionPlan.unsupported(1).copy(pairingStrategy = PairingStrategyID("unsafe"))
         }
@@ -228,6 +235,18 @@ class CameraConnectionExecutionStateTest {
 
         assertEquals(setOf(service), paired.discoveredServices)
         assertEquals(setOf(characteristic), paired.discoveredCharacteristics)
+        assertEquals(
+            paired,
+            CameraConnectionEvidence.PairedOrReconnected(
+                1,
+                "rule",
+                "camera-a",
+                "camera-a",
+                CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+                setOf(service),
+                setOf(characteristic),
+            ),
+        )
         assertThrows(IllegalArgumentException::class.java) {
             CameraConnectionEvidence.PairedOrReconnected(
                 1,
@@ -341,7 +360,7 @@ class CameraConnectionExecutionStateTest {
         function: CameraFunctionEvidence? = null,
     ) = CameraCompatibilityFacts(
         compatibilityFamily = CameraCompatibilityFamily.RED,
-        advertisedServices = setOf(service),
+        discoveredServices = setOf(service),
         discoveredCharacteristics = setOf(characteristic),
         successfulInit = successfulInit,
         operationTransport = transport,

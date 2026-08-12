@@ -3,6 +3,7 @@ package com.camtransfer.runtime.connection
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,5 +73,46 @@ class CameraCompatibilityRegistryTest {
 
         assertEquals(CameraPtpTransport.STANDARD_PTP_IP, facts.operationTransport)
         assertEquals(setOf(service), rule.requiredAdvertisedServices)
+    }
+
+    @Test
+    fun discoveredServicesAreIndependentSnapshotsWithDistinctRejectionReason() {
+        val advertised = UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val discovered = UUID.fromString("00000000-0000-0000-0000-000000000004")
+        val mutableDiscovered = mutableSetOf(discovered)
+        val facts = CameraCompatibilityFacts(
+            advertisedServices = setOf(advertised),
+            discoveredServices = mutableDiscovered,
+        )
+        mutableDiscovered.clear()
+        val rule = CameraCompatibilityRule(
+            id = "discovered-service",
+            evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+            requiredDiscoveredServices = setOf(discovered),
+            supportStatus = CameraSupportStatus.VERIFIED,
+            provenance = CameraRuleProvenance("test", "discovered-service"),
+            strategies = CameraConnectionStrategies.baseline(),
+        )
+
+        assertEquals(setOf(discovered), facts.discoveredServices)
+        assertTrue(rule.matches(facts))
+        assertTrue(
+            rule.rejectionReasons(CameraCompatibilityFacts(advertisedServices = setOf(discovered)))
+                .contains(CameraRuleRejectionReason.REQUIRED_DISCOVERED_SERVICES),
+        )
+    }
+
+    @Test
+    fun supportedRuleRejectsUnsupportedStrategiesAtConstruction() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraCompatibilityRule(
+                id = "invalid-supported",
+                evidenceTier = CameraCompatibilityEvidenceTier.FAMILY_BASELINE,
+                family = CameraCompatibilityFamily.RED,
+                supportStatus = CameraSupportStatus.VERIFIED,
+                provenance = CameraRuleProvenance("test", "invalid"),
+                strategies = CameraConnectionStrategies.unsupported(),
+            )
+        }
     }
 }
