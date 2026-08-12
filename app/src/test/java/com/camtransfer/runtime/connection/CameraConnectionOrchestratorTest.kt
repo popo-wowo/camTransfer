@@ -160,6 +160,58 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun staleGenerationAfterFirstInitWireCallStopsBeforeFallbackAndDoesNotRecordRejectedAttempt() = runTest {
+        var current = true
+        val engine = ScriptedEngine(afterCall = { if (it == "initializePtp") current = false })
+        val orchestrator = orchestrator(engine, isCurrent = { current })
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
+        assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.isEmpty())
+    }
+
+    @Test
+    fun identityMismatchAtPtpInitStopsBeforeFallbackAndDoesNotRecordRejectedAttempt() = runTest {
+        val engine = ScriptedEngine(ptpInitTerminalFailure = CameraConnectionFailureKind.IDENTITY_MISMATCH)
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.IDENTITY_MISMATCH, failure.failure.kind)
+        assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.isEmpty())
+    }
+
+    @Test
+    fun ptpInitCleanupFailureStopsBeforeFallback() = runTest {
+        val engine = ScriptedEngine(
+            failPtpInitStrategies = setOf("current-baseline-client-ip"),
+            partialResourceAt = "initializePtp",
+            cleanupFailsAtCall = 1,
+        )
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PTP_INIT_REJECTED, failure.failure.kind)
+        assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
+        assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+    }
+
+    @Test
+    fun untypedPtpInitFailureStopsBeforeFallbackAndDoesNotCreateWireEvidence() = runTest {
+        val engine = ScriptedEngine(untypedPtpInitFailure = true)
+        val orchestrator = orchestrator(engine)
+
+        expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.isEmpty())
+    }
+
+    @Test
     fun accessPointTimeoutUsesBarrierSpecificTaxonomy() = runTest {
         val engine = ScriptedEngine(delayAt = "activateWirelessGallery")
         val orchestrator = orchestrator(engine, timeoutPolicy = CameraConnectionTimeoutPolicy(1))
@@ -526,6 +578,8 @@ class CameraConnectionOrchestratorTest {
         private val functionNotRequired: Boolean = false,
         private val foreignFenceAt: String? = null,
         private val failPtpInitStrategies: Set<String> = emptySet(),
+        private val ptpInitTerminalFailure: CameraConnectionFailureKind? = null,
+        private val untypedPtpInitFailure: Boolean = false,
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
@@ -636,7 +690,16 @@ class CameraConnectionOrchestratorTest {
 
         override suspend fun initializePtp(transport: PtpTransport, attempt: FujifilmConnectionAttempt): InitializedPtp {
             ptpInitStrategies += attempt.ptpInitStrategy.value
-            if (attempt.ptpInitStrategy.value in failPtpInitStrategies) error("${attempt.ptpInitStrategy.value} failed")
+            if (partialResourceAt == "initializePtp") attempt.acquired(TestResource("attempt-initializePtp"))
+            ptpInitTerminalFailure?.let { kind ->
+                throw CameraConnectionException(
+                    CameraConnectionFailure(kind, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED, "terminal init failure"),
+                )
+            }
+            if (untypedPtpInitFailure) error("unexpected engine bug")
+            if (attempt.ptpInitStrategy.value in failPtpInitStrategies) {
+                throw FujifilmPtpInitWireException("${attempt.ptpInitStrategy.value} rejected")
+            }
             return InitializedPtp(attempt.fence(), step(
                 "initializePtp",
                 CameraConnectionEvidence.PtpInitAcknowledged(

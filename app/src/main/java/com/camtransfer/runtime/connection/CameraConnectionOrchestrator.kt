@@ -339,6 +339,7 @@ class CameraConnectionOrchestrator(
                 executionState.recordPtpInitAttempt(CameraPtpInitAttempt(initialized.evidence.strategy, succeeded = true))
                 return initialized
             } catch (failure: CameraConnectionException) {
+                if (!failure.isFallbackEligiblePtpInitRejection()) throw failure
                 executionState.recordPtpInitAttempt(
                     CameraPtpInitAttempt(PtpInitStrategyID(strategyID), succeeded = false, failureDetail = failure.failure.detail),
                 )
@@ -348,6 +349,12 @@ class CameraConnectionOrchestrator(
         }
         throw checkNotNull(lastFailure)
     }
+
+    private fun CameraConnectionException.isFallbackEligiblePtpInitRejection(): Boolean =
+        failure.kind == CameraConnectionFailureKind.PTP_INIT_REJECTED &&
+            failure.barrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED &&
+            cause !is AttemptCleanupException &&
+            (cause is FujifilmPtpInitWireException || cause?.cause is TimeoutCancellationException)
 
     private suspend fun <T : FujifilmAttemptBound> executeOnce(
         barrier: CameraConnectionBarrier,

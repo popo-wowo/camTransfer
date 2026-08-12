@@ -96,6 +96,34 @@ class ProductionFujifilmProtocolEngineAdapterTest {
     }
 
     @Test
+    fun ptpInitDispatcherKeepsFirstTransportAndReopensOnlyBeforeFallbackVariant() = runTest {
+        var reopenCalls = 0
+        val initialized = mutableListOf<String>()
+        val sequence = PtpInitStrategyID("current-baseline-sequence")
+
+        FujifilmPtpInitStrategyDispatcher.initialize(
+            sequence,
+            PtpInitStrategyID("current-baseline-client-ip"),
+            reopenTransport = { reopenCalls += 1 },
+            initialize = { initialized += it.value },
+        )
+        assertEquals(0, reopenCalls)
+
+        FujifilmPtpInitStrategyDispatcher.initialize(
+            sequence,
+            PtpInitStrategyID("current-baseline-zero-ip"),
+            reopenTransport = { reopenCalls += 1 },
+            initialize = { initialized += it.value },
+        )
+
+        assertEquals(1, reopenCalls)
+        assertEquals(
+            listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            initialized,
+        )
+    }
+
+    @Test
     fun missingTargetRecordOrAdvertisementFailsSafelyWithoutSelectingAnotherCamera() {
         val records = listOf(pairedRecord("camera-b", "Camera B", "AA:BB:CC:DD:EE:02"))
         var connectCalls = 0

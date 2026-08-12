@@ -183,6 +183,11 @@ class FujifilmEngineAttemptException(
     val partialResources: List<FujifilmConnectionResource> = partialResources.toList()
 }
 
+class FujifilmPtpInitWireException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
 class FujifilmPreparedGallerySession internal constructor(
     override val fence: FujifilmAttemptFence,
     val evidence: CameraConnectionEvidence.GallerySessionPrepared,
@@ -334,6 +339,21 @@ internal object FujifilmBleStrategyDispatcher {
             ActivationStrategyID("current-baseline") -> activate()
             else -> throw FujifilmProtocolStrategyException("activation", strategy.value)
         }
+    }
+}
+
+internal object FujifilmPtpInitStrategyDispatcher {
+    suspend fun initialize(
+        sequence: PtpInitStrategyID,
+        variant: PtpInitStrategyID,
+        reopenTransport: suspend () -> Unit,
+        initialize: suspend (PtpInitStrategyID) -> Unit,
+    ) {
+        val variants = CameraVendorPtpInitPolicy.sequenceForStrategy(sequence.value).map { PtpInitStrategyID(it.first) }
+        val index = variants.indexOf(variant)
+        if (index < 0) throw FujifilmProtocolStrategyException("PTP INIT", variant.value)
+        if (index > 0) reopenTransport()
+        initialize(variant)
     }
 }
 
@@ -629,12 +649,23 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
         initializePtp = { handle, attempt, acquired ->
             val transport = handle as PtpConnectionHandle
             val connection = transport.connection
-            if (attempt.ptpInitStrategy != attempt.plan.ptpInitStrategy) transport.reopenForInitRetry()
-            connection.initializePtpOnce(
-                variant = CameraVendorPtpInitPolicy.variantForStrategy(attempt.ptpInitStrategy.value),
-                clientName = ptpClientName(),
-                commandReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.COMMAND_READ_TIMEOUT_MS.toInt(),
-            )
+            FujifilmPtpInitStrategyDispatcher.initialize(
+                sequence = attempt.plan.ptpInitStrategy,
+                variant = attempt.ptpInitStrategy,
+                reopenTransport = transport.reopenForInitRetry,
+            ) { strategy ->
+                try {
+                    connection.initializePtpOnce(
+                        variant = CameraVendorPtpInitPolicy.variantForStrategy(strategy.value),
+                        clientName = ptpClientName(),
+                        commandReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.COMMAND_READ_TIMEOUT_MS.toInt(),
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    throw FujifilmPtpInitWireException("PTP INIT ${strategy.value} rejected", failure)
+                }
+            }
             FujifilmInitializedPtpResult(
                 strategy = attempt.ptpInitStrategy,
                 transport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
