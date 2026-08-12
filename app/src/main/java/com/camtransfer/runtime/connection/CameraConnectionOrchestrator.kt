@@ -42,6 +42,7 @@ class CameraConnectionOrchestrator(
     private val registry: CameraCompatibilityRegistry,
     private val engine: FujifilmProtocolEngine,
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
+    private val inputFenceTransform: (CameraConnectionBarrier, FujifilmAttemptFence) -> FujifilmAttemptFence = { _, fence -> fence },
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,
@@ -79,6 +80,7 @@ class CameraConnectionOrchestrator(
             val discovered = execute(CameraConnectionBarrier.DISCOVERING) { engine.discover(it) }
             record(discovered.evidence)
             val identity = execute(CameraConnectionBarrier.IDENTITY_RESOLVED) {
+                requireInputFence(discovered.fence, CameraConnectionBarrier.IDENTITY_RESOLVED)
                 engine.resolveIdentity(discovered, it)
             }
             requireCurrent(CameraConnectionBarrier.IDENTITY_RESOLVED)
@@ -94,7 +96,10 @@ class CameraConnectionOrchestrator(
             val paired = execute(
                 CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
                 resource = { it },
-            ) { engine.reconnectOrPair(identity, it) }
+            ) {
+                requireInputFence(identity.fence, CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
+                engine.reconnectOrPair(identity, it)
+            }
             if (paired.evidence.gattIdentity != expectedCameraID ||
                 paired.evidence.targetRecordIdentity != expectedCameraID
             ) {
@@ -108,39 +113,49 @@ class CameraConnectionOrchestrator(
             reviseAfterGatt(paired.evidence)
 
             val authorization = execute(CameraConnectionBarrier.TRANSFER_AUTHORIZED) {
+                requireInputFence(paired.fence, CameraConnectionBarrier.TRANSFER_AUTHORIZED)
                 engine.authorizeTransfer(paired, it)
             }
             record(authorization.evidence)
             val accessPoint = execute(CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY) {
+                requireInputFence(authorization.fence, CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY)
                 engine.activateWirelessGallery(authorization, it)
             }
             record(accessPoint.evidence)
             val wifi = execute(CameraConnectionBarrier.WIFI_BOUND, resource = { it }) {
+                requireInputFence(accessPoint.fence, CameraConnectionBarrier.WIFI_BOUND)
                 engine.joinCameraWifi(accessPoint, it)
             }
             record(wifi.evidence)
             val transport = execute(CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED, resource = { it }) {
+                requireInputFence(wifi.fence, CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED)
                 engine.openPtpTransport(wifi, it)
             }
             record(transport.evidence)
 
             val initialized = execute(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
+                requireInputFence(transport.fence, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
                 engine.initializePtp(transport, it)
             }
             record(initialized.evidence)
             reviseAfterPtpInit(initialized.evidence)
 
             val session = execute(CameraConnectionBarrier.PTP_SESSION_OPENED, resource = { it }) {
+                requireInputFence(initialized.fence, CameraConnectionBarrier.PTP_SESSION_OPENED)
                 engine.openCameraSession(initialized, it)
             }
             record(session.evidence)
             val function = execute(CameraConnectionBarrier.FUNCTION_NEGOTIATED) {
+                requireInputFence(session.fence, CameraConnectionBarrier.FUNCTION_NEGOTIATED)
                 engine.inspectGalleryFunction(session, it)
             }
             record(function.evidence)
             reviseAfterFunction(function.evidence)
 
-            val gallery = executePrepared { engine.prepareGallerySession(function, it) }
+            val gallery = executePrepared {
+                requireInputFence(function.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
+                engine.prepareGallerySession(function, it)
+            }
             if (gallery.identity != expectedIdentity) {
                 throw failure(
                     CameraConnectionFailureKind.IDENTITY_MISMATCH,
@@ -436,6 +451,16 @@ class CameraConnectionOrchestrator(
         }
         if (fence.generation != expectedIdentity.generation || fence.planRevision != executionState.plan.revision) {
             throw failure(CameraConnectionFailureKind.STALE_GENERATION, barrier, "engine handle fence is stale")
+        }
+    }
+
+    private fun requireInputFence(fence: FujifilmAttemptFence, barrier: CameraConnectionBarrier) {
+        val checkedFence = inputFenceTransform(barrier, fence)
+        if (checkedFence.connectionSessionID != expectedIdentity.sessionID) {
+            throw failure(CameraConnectionFailureKind.IDENTITY_MISMATCH, barrier, "input handle belongs to another session")
+        }
+        if (checkedFence.generation != expectedIdentity.generation) {
+            throw failure(CameraConnectionFailureKind.STALE_GENERATION, barrier, "input handle generation is stale")
         }
     }
 
