@@ -53,7 +53,8 @@ class CameraConnectionExecutionState private constructor(
 
     fun recordPtpInitAttempt(attempt: CameraPtpInitAttempt) {
         check(firstFailure == null) { "failed connection state is terminal" }
-        require(currentBarrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
+        require(currentBarrier == CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED ||
+            currentBarrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
             "PTP INIT attempts are only valid at the PTP INIT barrier"
         }
         require(allowedPtpInitStrategies(plan.ptpInitStrategy).contains(attempt.strategy)) {

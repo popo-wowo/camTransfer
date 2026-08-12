@@ -13,6 +13,7 @@ import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import java.util.UUID
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,6 +122,38 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
             initialized,
         )
+    }
+
+    @Test
+    fun productionPtpInitBoundaryDoesNotWrapUnexpectedProgrammingFailure() = runTest {
+        val unexpected = IllegalStateException("adapter programming error")
+
+        val failure = runCatching {
+            FujifilmPtpInitWireBoundary.run(PtpInitStrategyID("current-baseline-client-ip")) {
+                throw unexpected
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure === unexpected)
+    }
+
+    @Test
+    fun productionPtpInitBoundaryWrapsOnlyTypedProtocolRejectionAndSocketTimeout() = runTest {
+        val rejected = runCatching {
+            FujifilmPtpInitWireBoundary.run(PtpInitStrategyID("current-baseline-client-ip")) {
+                throw com.camtransfer.protocol.PtpInitRejectedException("invalid INIT ACK")
+            }
+        }.exceptionOrNull()
+        val timedOut = runCatching {
+            FujifilmPtpInitWireBoundary.run(PtpInitStrategyID("current-baseline-client-ip")) {
+                throw SocketTimeoutException("read timed out")
+            }
+        }.exceptionOrNull()
+
+        assertTrue(rejected is FujifilmPtpInitWireException)
+        assertTrue(rejected?.cause is com.camtransfer.protocol.PtpInitRejectedException)
+        assertTrue(timedOut is FujifilmPtpInitWireException)
+        assertTrue(timedOut?.cause is SocketTimeoutException)
     }
 
     @Test

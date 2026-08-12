@@ -13,6 +13,7 @@ import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
 import com.camtransfer.protocol.CameraVendorPtpInitPolicy
 import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
+import com.camtransfer.protocol.PtpInitRejectedException
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.service.CameraVendorCameraIdentityPolicy
 import com.camtransfer.service.CameraVendorPairedCameraRecord
@@ -20,6 +21,7 @@ import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.WifiConnector
 import java.util.UUID
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.first
 
 data class FujifilmAttemptFence(
@@ -187,6 +189,18 @@ class FujifilmPtpInitWireException(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
+
+internal object FujifilmPtpInitWireBoundary {
+    suspend fun <T> run(strategy: PtpInitStrategyID, operation: suspend () -> T): T = try {
+        operation()
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (rejected: PtpInitRejectedException) {
+        throw FujifilmPtpInitWireException("PTP INIT ${strategy.value} rejected", rejected)
+    } catch (timeout: SocketTimeoutException) {
+        throw FujifilmPtpInitWireException("PTP INIT ${strategy.value} timed out", timeout)
+    }
+}
 
 class FujifilmPreparedGallerySession internal constructor(
     override val fence: FujifilmAttemptFence,
@@ -654,16 +668,12 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 variant = attempt.ptpInitStrategy,
                 reopenTransport = transport.reopenForInitRetry,
             ) { strategy ->
-                try {
+                FujifilmPtpInitWireBoundary.run(strategy) {
                     connection.initializePtpOnce(
                         variant = CameraVendorPtpInitPolicy.variantForStrategy(strategy.value),
                         clientName = ptpClientName(),
                         commandReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.COMMAND_READ_TIMEOUT_MS.toInt(),
                     )
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    throw FujifilmPtpInitWireException("PTP INIT ${strategy.value} rejected", failure)
                 }
             }
             FujifilmInitializedPtpResult(

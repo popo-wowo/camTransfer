@@ -39,6 +39,8 @@ data class PtpInitAcknowledgement(
     val connectionNumber: Int,
 )
 
+class PtpInitRejectedException(message: String) : IllegalStateException(message)
+
 data class CameraVendorFunctionInspection(
     val functionMode: UInt?,
     val firstFunctionVersion: UInt?,
@@ -151,7 +153,7 @@ class PtpConnection {
 
         val ack = readStandardPacket(cmd.getInputStream())
         if (ack.type != PtpPacketType.INIT_COMMAND_ACK || ack.payload.size < 4) {
-            throw IllegalStateException("PTP INIT failed: packetType=0x${ack.type.toString(16)}")
+            throw PtpInitRejectedException("PTP INIT failed: packetType=0x${ack.type.toString(16)}")
         }
         val connectionNumber = ByteBuffer.wrap(ack.payload, 0, 4)
             .order(ByteOrder.LITTLE_ENDIAN)

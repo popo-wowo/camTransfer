@@ -160,6 +160,31 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun baselineWifiJoinIsSingleAttemptEvenWhenOtherBarriersUseRetries() = runTest {
+        val engine = ScriptedEngine(failAt = "joinCameraWifi")
+        val orchestrator = orchestrator(engine, useBaselineRetryPolicy = true)
+
+        expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(1, engine.calls.count { it == "joinCameraWifi" })
+    }
+
+    @Test
+    fun baselineCameraOpenRunsFiveCompleteTransportAndInitRoundsWithLinearBackoff() = runTest {
+        val engine = ScriptedEngine(failPtpInitStrategies = setOf(
+            "current-baseline-client-ip",
+            "current-baseline-zero-ip",
+        ))
+        val orchestrator = orchestrator(engine, useBaselineRetryPolicy = true)
+
+        expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(5, engine.calls.count { it == "openPtpTransport" })
+        assertEquals(10, engine.ptpInitStrategies.size)
+        assertEquals(5_000, currentTime)
+    }
+
+    @Test
     fun staleGenerationAfterFirstInitWireCallStopsBeforeFallbackAndDoesNotRecordRejectedAttempt() = runTest {
         var current = true
         val engine = ScriptedEngine(afterCall = { if (it == "initializePtp") current = false })
@@ -169,7 +194,8 @@ class CameraConnectionOrchestratorTest {
 
         assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
         assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
-        assertTrue(orchestrator.executionState.ptpInitAttempts.isEmpty())
+        assertEquals(1, orchestrator.executionState.ptpInitAttempts.size)
+        assertTrue(orchestrator.executionState.ptpInitAttempts.single().succeeded)
     }
 
     @Test
@@ -195,7 +221,7 @@ class CameraConnectionOrchestratorTest {
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PTP_INIT_REJECTED, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
         assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
         assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
     }
@@ -507,8 +533,9 @@ class CameraConnectionOrchestratorTest {
         retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
         isCurrent: () -> Boolean = { true },
         timeoutPolicy: CameraConnectionTimeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
+        useBaselineRetryPolicy: Boolean = false,
     ): CameraConnectionOrchestrator {
-        val registry = registry(retryAttempts, retryBackoffMillis)
+        val registry = registry(retryAttempts, retryBackoffMillis, useBaselineRetryPolicy)
         return CameraConnectionOrchestrator(
             expectedCameraID = "camera-a",
             connectionSessionID = UUID.fromString("00000000-0000-0000-0000-000000000100"),
@@ -524,10 +551,13 @@ class CameraConnectionOrchestratorTest {
     private fun registry(
         retryAttempts: Int,
         retryBackoffMillis: Long = if (retryAttempts == 1) 1 else 0,
+        useBaselineRetryPolicy: Boolean = false,
     ): CameraCompatibilityRegistry {
-        val strategies = CameraConnectionStrategies.baseline().copy(
-            retryPolicy = CameraConnectionRetryPolicy(retryAttempts, retryBackoffMillis),
-        )
+        val strategies = if (useBaselineRetryPolicy) CameraConnectionStrategies.baseline() else {
+            CameraConnectionStrategies.baseline().copy(
+                retryPolicy = CameraConnectionRetryPolicy(retryAttempts, retryBackoffMillis),
+            )
+        }
         return CameraCompatibilityRegistry(
             schemaVersion = 1,
             version = 1,
@@ -703,9 +733,7 @@ class CameraConnectionOrchestratorTest {
             return InitializedPtp(attempt.fence(), step(
                 "initializePtp",
                 CameraConnectionEvidence.PtpInitAcknowledged(
-                    attempt.plan.revision,
-                    "red-gatt",
-                    attempt.ptpInitStrategy,
+                    attempt.plan.revision, "red-gatt", attempt.ptpInitStrategy,
                     CameraPtpTransport.CAMERA_VENDOR_LEGACY,
                 ),
             ).evidence)

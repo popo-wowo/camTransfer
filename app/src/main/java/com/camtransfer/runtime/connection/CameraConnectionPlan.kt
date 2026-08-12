@@ -54,14 +54,47 @@ value class InitialCatalogStrategyID(val value: String) {
 data class CameraConnectionRetryPolicy(
     val maxAttempts: Int,
     val backoffMillis: Long,
+    val wifiMaxAttempts: Int = maxAttempts,
+    val cameraOpenMaxAttempts: Int = maxAttempts,
+    val cameraOpenBackoffBaseMillis: Long = backoffMillis,
+    val attemptTimeoutMillisByBarrier: Map<CameraConnectionBarrier, Long> = emptyMap(),
 ) {
     init {
         require(maxAttempts > 0) { "maxAttempts must be positive" }
         require(backoffMillis >= 0) { "backoffMillis must not be negative" }
+        require(wifiMaxAttempts > 0) { "wifiMaxAttempts must be positive" }
+        require(cameraOpenMaxAttempts > 0) { "cameraOpenMaxAttempts must be positive" }
+        require(cameraOpenBackoffBaseMillis >= 0) { "cameraOpenBackoffBaseMillis must not be negative" }
+        require(attemptTimeoutMillisByBarrier.values.all { it > 0 }) { "barrier timeouts must be positive" }
     }
 
+    fun maxAttemptsFor(barrier: CameraConnectionBarrier): Int = when (barrier) {
+        CameraConnectionBarrier.WIFI_BOUND -> wifiMaxAttempts
+        else -> maxAttempts
+    }
+
+    fun retryDelayMillis(barrier: CameraConnectionBarrier, afterFailedAttempt: Int): Long =
+        if (barrier == CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED) {
+            cameraOpenBackoffBaseMillis * afterFailedAttempt.coerceAtLeast(1)
+        } else {
+            backoffMillis
+        }
+
+    fun attemptTimeoutMillis(barrier: CameraConnectionBarrier, fallback: Long): Long =
+        attemptTimeoutMillisByBarrier[barrier] ?: fallback
+
     companion object {
-        val DEFAULT = CameraConnectionRetryPolicy(maxAttempts = 3, backoffMillis = 500)
+        val DEFAULT = CameraConnectionRetryPolicy(
+            maxAttempts = 3,
+            backoffMillis = 500,
+            wifiMaxAttempts = 1,
+            cameraOpenMaxAttempts = 5,
+            cameraOpenBackoffBaseMillis = 500,
+            attemptTimeoutMillisByBarrier = mapOf(
+                CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED to 1_500L,
+                CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED to 15_000L,
+            ),
+        )
         val UNSUPPORTED = CameraConnectionRetryPolicy(maxAttempts = 1, backoffMillis = 0)
     }
 }

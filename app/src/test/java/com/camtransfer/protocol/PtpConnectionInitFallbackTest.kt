@@ -69,7 +69,7 @@ class PtpConnectionInitFallbackTest {
         }.exceptionOrNull()
 
         assertEquals(1, factory.createdSockets)
-        assertEquals(true, failure is IllegalStateException)
+        assertEquals(true, failure is PtpInitRejectedException)
         assertEquals(true, failure?.message.orEmpty().contains("packetType=0x3"))
     }
 
