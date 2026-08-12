@@ -27,6 +27,8 @@ import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 data class FujifilmAttemptFence(
     val connectionSessionID: UUID,
@@ -318,9 +320,19 @@ internal object FujifilmOfficialScanCandidateCollector {
                 "official reconnect scan requires a stored Bluetooth address",
             )
         }
-        return observations.first {
-            FujifilmTargetPairingRecordMatcher.matches(record, it.advertisement)
-        }.value
+        return try {
+            withTimeout(productionBleEndpointTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN)) {
+                observations.first {
+                    FujifilmTargetPairingRecordMatcher.matches(record, it.advertisement)
+                }.value
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            throw FujifilmBleEndpointAttemptException(
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+                "official reconnect scan timed out",
+                timeout,
+            )
+        }
     }
 }
 

@@ -137,6 +137,28 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun lateOfficialScanMatchStillHasIndependentGattHandshakeBudget() = runTest {
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = setOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS),
+            delayMillisByEndpointStage = mapOf(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS to 1L,
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN to 11_000L,
+            ),
+        )
+        val orchestrator = orchestrator(
+            engine,
+            endpointTimeoutMillis = { strategy ->
+                if (strategy == BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) 5L else 42_000L
+            },
+        )
+
+        val prepared = orchestrator.connect()
+
+        assertEquals(11_001L, currentTime)
+        prepared.close("done")
+    }
+
+    @Test
     fun productionRegistryRejectsKnownGattProfileMissingAnyActivationCharacteristicBeforeActivation() = runTest {
         val required = setOf(
             CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
@@ -919,6 +941,7 @@ class CameraConnectionOrchestratorTest {
         private val gattServices: Set<UUID> = setOf(SERVICE),
         private val gattCharacteristics: Set<UUID> = setOf(CHARACTERISTIC),
         private val failBleEndpointStrategies: Set<BleEndpointStrategyID> = emptySet(),
+        private val delayMillisByEndpointStage: Map<BleEndpointStrategyID, Long> = emptyMap(),
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
@@ -932,6 +955,7 @@ class CameraConnectionOrchestratorTest {
 
         override suspend fun discover(attempt: FujifilmConnectionAttempt): DiscoveredEndpoint {
             bleEndpointStrategies += attempt.bleEndpointStrategy
+            delayMillisByEndpointStage[attempt.bleEndpointStrategy]?.let { delay(it) }
             return DiscoveredEndpoint(attempt.fence(), step(
                 "discover",
                 CameraConnectionEvidence.DiscoveryCompleted(attempt.plan.revision, "red-family", 1),

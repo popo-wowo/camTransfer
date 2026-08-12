@@ -19,6 +19,8 @@ import java.util.UUID
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.delay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -162,6 +164,24 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             productionBleEndpointRouteTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN) >=
                 com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS +
                     PRODUCTION_BLE_GATT_HANDSHAKE_BUDGET_MS,
+        )
+    }
+
+    @Test
+    fun officialScanWithoutExactAddressMatchStopsAtTwelveSecondStageTimeout() = runTest {
+        val record = pairedRecord("camera-a", "Stored", "AA:BB:CC:DD:EE:01")
+
+        val failure = runCatching {
+            FujifilmOfficialScanCandidateCollector.select(
+                record,
+                flow<FujifilmOfficialScanObservation<FujifilmBleAdvertisement>> { awaitCancellation() },
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is FujifilmBleEndpointAttemptException)
+        assertEquals(
+            com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS,
+            currentTime,
         )
     }
 
