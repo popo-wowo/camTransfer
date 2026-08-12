@@ -128,7 +128,6 @@ class CameraConnectionOrchestrator(
             reviseAfterFunction(function.evidence)
 
             val gallery = executePrepared { engine.prepareGallerySession(function, it) }
-            executionState.complete(CameraConnectionBarrier.GALLERY_SESSION_PREPARED, gallery.evidence)
             if (gallery.identity != expectedIdentity) {
                 throw failure(
                     CameraConnectionFailureKind.IDENTITY_MISMATCH,
@@ -136,6 +135,7 @@ class CameraConnectionOrchestrator(
                     "prepared session identity does not match connection attempt",
                 )
             }
+            executionState.complete(CameraConnectionBarrier.GALLERY_SESSION_PREPARED, gallery.evidence)
             executionState.complete(
                 CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
                 CameraConnectionEvidence.PreparedCameraSession(
@@ -338,7 +338,7 @@ class CameraConnectionOrchestrator(
     }
 
     private fun reviseAfterFunction(evidence: CameraConnectionEvidence.FunctionNegotiated) {
-        val function = (evidence.outcome as? CameraNegotiationOutcome.Required)?.evidence
+        val function = (evidence.outcome as? CameraNegotiationOutcome.Required)?.evidence ?: return
         revise(CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION, copyFacts(functionEvidence = function))
     }
 

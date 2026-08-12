@@ -206,6 +206,34 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun preparedIdentityMismatchDoesNotCompleteGalleryBarrierAndCleansGalleryResource() = runTest {
+        val engine = ScriptedEngine(preparedIdentity = "camera-b")
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.IDENTITY_MISMATCH, failure.failure.kind)
+        assertFalse(orchestrator.executionState.completedBarriers.contains(CameraConnectionBarrier.GALLERY_SESSION_PREPARED))
+        assertEquals(listOf("gallery", "ptp-session", "ptp-transport", "wifi", "ble"), engine.cleanedResources)
+    }
+
+    @Test
+    fun notRequiredFunctionNegotiationCompletesBarrierWithoutRevisingPlan() = runTest {
+        val engine = ScriptedEngine(functionNotRequired = true)
+        val orchestrator = orchestrator(engine)
+
+        val prepared = orchestrator.connect()
+
+        assertTrue(orchestrator.executionState.completedBarriers.contains(CameraConnectionBarrier.FUNCTION_NEGOTIATED))
+        assertEquals(3, orchestrator.executionState.plan.revision)
+        assertEquals(
+            listOf(CameraPlanRevisionCheckpoint.GATT_DISCOVERY, CameraPlanRevisionCheckpoint.PTP_INIT),
+            orchestrator.executionState.revisionHistory.map { it.checkpoint },
+        )
+        prepared.close("done")
+    }
+
+    @Test
     fun unsupportedInitialFactsFailTypedInConnectWithoutEngineOrCleanupCalls() = runTest {
         val engine = ScriptedEngine()
         val orchestrator = CameraConnectionOrchestrator(
@@ -285,6 +313,7 @@ class CameraConnectionOrchestratorTest {
 
     private class ScriptedEngine(
         private val identity: String = "camera-a",
+        private val preparedIdentity: String = identity,
         private val gattIdentity: String = identity,
         private val targetRecordIdentity: String = gattIdentity,
         private val failAt: String? = null,
@@ -294,6 +323,7 @@ class CameraConnectionOrchestratorTest {
         private val partialResourceAt: String? = null,
         private val cancelAt: String? = null,
         private val cleanupFails: Boolean = false,
+        private val functionNotRequired: Boolean = false,
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
@@ -412,7 +442,11 @@ class CameraConnectionOrchestratorTest {
                 attempt.plan.revision,
                 "red-gatt",
                 attempt.plan.negotiationStrategy,
-                CameraNegotiationOutcome.Required(CameraFunctionEvidence(1u, 2u, 2u)),
+                if (functionNotRequired) {
+                    CameraNegotiationOutcome.NotRequired("camera family uses no function negotiation")
+                } else {
+                    CameraNegotiationOutcome.Required(CameraFunctionEvidence(1u, 2u, 2u))
+                },
             ),
         ).evidence)
 
@@ -431,7 +465,7 @@ class CameraConnectionOrchestratorTest {
             )
             return FujifilmPreparedGallerySession(
                 evidence = step.evidence,
-                identity = attempt.expectedIdentity,
+                identity = attempt.expectedIdentity.copy(cameraID = preparedIdentity),
                 capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
                 operations = NoOpOperations,
                 resource = step.resource,
