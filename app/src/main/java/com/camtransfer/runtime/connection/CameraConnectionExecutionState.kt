@@ -81,6 +81,22 @@ class CameraConnectionExecutionState private constructor(
         require(requiredBarrier in completed && evidenceByBarrier[requiredBarrier] != null) {
             "plan revision checkpoint requires completed typed evidence"
         }
+        when (checkpoint) {
+            CameraPlanRevisionCheckpoint.GATT_DISCOVERY -> {
+                val evidence = evidenceByBarrier[requiredBarrier] as? CameraConnectionEvidence.PairedOrReconnected
+                require(evidence != null &&
+                    evidence.discoveredServices.isNotEmpty() &&
+                    evidence.discoveredCharacteristics.isNotEmpty()
+                ) { "GATT revision requires discovered service and characteristic facts" }
+            }
+            CameraPlanRevisionCheckpoint.PTP_INIT -> require(
+                evidenceByBarrier[requiredBarrier] is CameraConnectionEvidence.PtpInitAcknowledged,
+            ) { "PTP INIT revision requires typed acknowledgement evidence" }
+            CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION -> require(
+                evidenceByBarrier[requiredBarrier] is CameraConnectionEvidence.FunctionNegotiated,
+            ) { "function revision requires typed negotiation evidence" }
+        }
+        requireCompletedStrategiesUnchanged(revisedPlan)
         val matchedRuleId = requireNotNull(revisedPlan.matchedRuleId).takeIf { it.isNotBlank() }
             ?: error("plan revision must record a matched rule")
         val reason = requireNotNull(revisedPlan.revisionReason).takeIf { it.isNotBlank() }
@@ -99,6 +115,34 @@ class CameraConnectionExecutionState private constructor(
     }
 
     fun shouldReplay(barrier: CameraConnectionBarrier): Boolean = barrier !in completed
+
+    private fun requireCompletedStrategiesUnchanged(revisedPlan: CameraConnectionPlan) {
+        if (CameraConnectionBarrier.PAIRED_OR_RECONNECTED in completed) {
+            require(revisedPlan.pairingStrategy == plan.pairingStrategy) {
+                "completed pairing strategy must not change"
+            }
+        }
+        if (CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY in completed) {
+            require(revisedPlan.activationStrategy == plan.activationStrategy) {
+                "completed activation strategy must not change"
+            }
+        }
+        if (CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED in completed) {
+            require(revisedPlan.ptpInitStrategy == plan.ptpInitStrategy) {
+                "completed PTP INIT strategy must not change"
+            }
+        }
+        if (CameraConnectionBarrier.FUNCTION_NEGOTIATED in completed) {
+            require(revisedPlan.negotiationStrategy == plan.negotiationStrategy) {
+                "completed negotiation strategy must not change"
+            }
+        }
+        if (CameraConnectionBarrier.GALLERY_SESSION_PREPARED in completed) {
+            require(revisedPlan.galleryBootstrapStrategy == plan.galleryBootstrapStrategy) {
+                "completed gallery bootstrap strategy must not change"
+            }
+        }
+    }
 
     companion object {
         fun new(

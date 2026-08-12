@@ -9,31 +9,37 @@ value class CameraConnectionPlanID(val value: String) {
 
 @JvmInline
 value class PairingStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "pairing strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = PairingStrategyID("unsupported") }
 }
 
 @JvmInline
 value class ActivationStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "activation strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = ActivationStrategyID("unsupported") }
 }
 
 @JvmInline
 value class PtpInitStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "PTP INIT strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = PtpInitStrategyID("unsupported") }
 }
 
 @JvmInline
 value class SessionNegotiationStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "negotiation strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = SessionNegotiationStrategyID("unsupported") }
 }
 
 @JvmInline
 value class GalleryBootstrapStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "gallery bootstrap strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = GalleryBootstrapStrategyID("unsupported") }
 }
 
 @JvmInline
 value class InitialCatalogStrategyID(val value: String) {
+    init { require(value.isNotBlank()) { "initial catalog strategy ID must not be blank" } }
     companion object { val UNSUPPORTED = InitialCatalogStrategyID("unsupported") }
 }
 
