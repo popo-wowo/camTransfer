@@ -11,6 +11,7 @@ import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.protocol.CameraVendorConst
 import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
 import com.camtransfer.protocol.CameraVendorPtpInitPolicy
+import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.service.CameraVendorCameraIdentityPolicy
@@ -86,8 +87,29 @@ interface FujifilmConnectionResource {
     val physicalOwnerID: String get() = resourceID
 }
 
+internal interface FujifilmClosableConnectionResource : FujifilmConnectionResource {
+    suspend fun close(reason: String)
+}
+
 internal fun List<FujifilmConnectionResource>.distinctPhysicalResourcesForCleanup(): List<FujifilmConnectionResource> =
     distinctBy { it.physicalOwnerID }
+
+internal object FujifilmProductionResourceCleanup {
+    suspend fun cleanup(resources: List<FujifilmConnectionResource>, reason: String) {
+        var firstFailure: Throwable? = null
+        resources.distinctPhysicalResourcesForCleanup().forEach { resource ->
+            val result = runCatching {
+                val closable = resource as? FujifilmClosableConnectionResource
+                    ?: error("production resource is not closable: ${resource.resourceID}")
+                closable.close(reason)
+            }
+            result.exceptionOrNull()?.let { failure ->
+                if (firstFailure == null) firstFailure = failure else firstFailure?.addSuppressed(failure)
+            }
+        }
+        firstFailure?.let { throw it }
+    }
+}
 
 data class DiscoveredEndpoint(
     override val fence: FujifilmAttemptFence,
@@ -262,8 +284,57 @@ internal data class FujifilmPreparedGallerySessionResult(
     val identity: CameraSessionIdentity,
     val capabilities: CameraMediaCapabilities,
     val operations: CameraTransportOperations,
-    val resource: FujifilmConnectionResource,
+    val resource: FujifilmClosableConnectionResource,
 )
+
+internal class FujifilmProtocolStrategyException(
+    val strategyKind: String,
+    val strategyID: String,
+) : IllegalArgumentException("unsupported $strategyKind strategy: $strategyID")
+
+internal data class FujifilmGalleryInspectionDispatch(
+    val outcome: CameraNegotiationOutcome,
+    val inspection: CameraVendorFunctionInspection?,
+)
+
+internal object FujifilmGalleryStrategyDispatcher {
+    suspend fun inspect(
+        strategy: SessionNegotiationStrategyID,
+        inspect: suspend () -> CameraVendorFunctionInspection,
+    ): FujifilmGalleryInspectionDispatch = when (strategy) {
+        SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE -> FujifilmGalleryInspectionDispatch(
+            outcome = CameraNegotiationOutcome.NotRequired("current baseline defers function inspection to gallery bootstrap"),
+            inspection = null,
+        )
+        SessionNegotiationStrategyID.CAMERA_VENDOR_OFFICIAL_GALLERY -> {
+            val inspection = inspect()
+            FujifilmGalleryInspectionDispatch(
+                outcome = CameraNegotiationOutcome.Required(inspection.toFunctionEvidence()),
+                inspection = inspection,
+            )
+        }
+        else -> throw FujifilmProtocolStrategyException("session negotiation", strategy.value)
+    }
+
+    suspend fun bootstrap(
+        strategy: GalleryBootstrapStrategyID,
+        inspection: CameraVendorFunctionInspection?,
+        inspect: suspend () -> CameraVendorFunctionInspection,
+        bootstrap: suspend (CameraVendorFunctionInspection) -> Unit,
+    ) {
+        when (strategy) {
+            GalleryBootstrapStrategyID.CURRENT_BASELINE -> bootstrap(inspection ?: inspect())
+            GalleryBootstrapStrategyID.NOT_REQUIRED_CURRENT_BASELINE -> Unit
+            else -> throw FujifilmProtocolStrategyException("gallery bootstrap", strategy.value)
+        }
+    }
+
+    private fun CameraVendorFunctionInspection.toFunctionEvidence() = CameraFunctionEvidence(
+        functionMode = functionMode,
+        cameraFunctionVersion = cameraFunctionVersion,
+        selectedFunctionVersion = selectedFunctionVersion,
+    )
+}
 
 /**
  * Wire-facing one-attempt backend. Implementations return facts observed from the operation they
@@ -515,36 +586,33 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 resource = resource,
             )
         },
-        inspectGalleryFunction = { handle, _, _ ->
+        inspectGalleryFunction = { handle, attempt, _ ->
             val session = handle as OpenPtpSessionHandle
-            val inspection = session.connection.inspectCameraVendorGalleryFunctionOnce()
+            val dispatch = FujifilmGalleryStrategyDispatcher.inspect(
+                strategy = attempt.plan.negotiationStrategy,
+                inspect = session.connection::inspectCameraVendorGalleryFunctionOnce,
+            )
             FujifilmNegotiatedGalleryFunctionResult(
-                outcome = CameraNegotiationOutcome.Required(
-                    CameraFunctionEvidence(
-                        functionMode = inspection.functionMode,
-                        cameraFunctionVersion = inspection.cameraFunctionVersion,
-                        selectedFunctionVersion = inspection.selectedFunctionVersion,
-                    ),
-                ),
-                handle = InspectedPtpSessionHandle(session.connection, inspection),
+                outcome = dispatch.outcome,
+                handle = InspectedPtpSessionHandle(session.connection, dispatch.inspection),
             )
         },
         prepareGallerySession = { handle, attempt, acquired ->
             val inspected = handle as InspectedPtpSessionHandle
-            inspected.connection.bootstrapCameraVendorGallerySessionOnce(inspected.inspection)
+            FujifilmGalleryStrategyDispatcher.bootstrap(
+                strategy = attempt.plan.galleryBootstrapStrategy,
+                inspection = inspected.inspection,
+                inspect = inspected.connection::inspectCameraVendorGalleryFunctionOnce,
+                bootstrap = { inspection ->
+                    inspected.connection.bootstrapCameraVendorGallerySessionOnce(inspection)
+                },
+            )
             val result = mediaSession(attempt.expectedIdentity, inspected.connection)
             acquired(result.resource)
             result
         },
         cleanup = { resources, reason ->
-            resources.distinctPhysicalResourcesForCleanup().forEach { resource ->
-                when (resource) {
-                    is PtpSessionResource -> resource.connection.disconnect()
-                    is PtpTransportResource -> resource.connection.disconnect()
-                    is WifiNetworkResource -> resource.connector.disconnect()
-                    is BleHandshakeResource -> resource.handshake.disconnect()
-                }
-            }
+            FujifilmProductionResourceCleanup.cleanup(resources, reason)
         },
     )
 
@@ -572,34 +640,38 @@ private data class PtpConnectionHandle(val connection: PtpConnection) : Fujifilm
 private data class OpenPtpSessionHandle(val connection: PtpConnection) : FujifilmBackendHandle
 private data class InspectedPtpSessionHandle(
     val connection: PtpConnection,
-    val inspection: com.camtransfer.protocol.CameraVendorFunctionInspection,
+    val inspection: CameraVendorFunctionInspection?,
 ) : FujifilmBackendHandle
 
 private data class BleHandshakeResource(
     val handshake: CameraVendorBleHandshake,
     val fence: FujifilmAttemptFence,
-) : FujifilmConnectionResource {
+) : FujifilmClosableConnectionResource {
     override val resourceID = "ble:${fence.connectionSessionID}:${fence.generation}"
+    override suspend fun close(reason: String) = handshake.disconnect()
 }
 private data class WifiNetworkResource(
     val connector: WifiConnector,
     val fence: FujifilmAttemptFence,
-) : FujifilmConnectionResource {
+) : FujifilmClosableConnectionResource {
     override val resourceID = "wifi:${fence.connectionSessionID}:${fence.generation}"
+    override suspend fun close(reason: String) = connector.disconnect()
 }
 private data class PtpTransportResource(
     val connection: PtpConnection,
     val fence: FujifilmAttemptFence,
-) : FujifilmConnectionResource {
+) : FujifilmClosableConnectionResource {
     override val resourceID = "ptp-transport:${fence.connectionSessionID}:${fence.generation}"
     override val physicalOwnerID = "ptp:${fence.connectionSessionID}:${fence.generation}"
+    override suspend fun close(reason: String) = connection.disconnect()
 }
 private data class PtpSessionResource(
     val connection: PtpConnection,
     val fence: FujifilmAttemptFence,
-) : FujifilmConnectionResource {
+) : FujifilmClosableConnectionResource {
     override val resourceID = "ptp-session:${fence.connectionSessionID}:${fence.generation}"
     override val physicalOwnerID = "ptp:${fence.connectionSessionID}:${fence.generation}"
+    override suspend fun close(reason: String) = connection.disconnect()
 }
 
 internal class DefaultFujifilmProtocolEngine(

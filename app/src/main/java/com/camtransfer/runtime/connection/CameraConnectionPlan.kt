@@ -28,13 +28,21 @@ value class PtpInitStrategyID(val value: String) {
 @JvmInline
 value class SessionNegotiationStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "negotiation strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = SessionNegotiationStrategyID("unsupported") }
+    companion object {
+        val NOT_REQUIRED_CURRENT_BASELINE = SessionNegotiationStrategyID("not-required-current-baseline")
+        val CAMERA_VENDOR_OFFICIAL_GALLERY = SessionNegotiationStrategyID("camera-vendor-official-gallery")
+        val UNSUPPORTED = SessionNegotiationStrategyID("unsupported")
+    }
 }
 
 @JvmInline
 value class GalleryBootstrapStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "gallery bootstrap strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = GalleryBootstrapStrategyID("unsupported") }
+    companion object {
+        val CURRENT_BASELINE = GalleryBootstrapStrategyID("current-baseline")
+        val NOT_REQUIRED_CURRENT_BASELINE = GalleryBootstrapStrategyID("not-required-current-baseline")
+        val UNSUPPORTED = GalleryBootstrapStrategyID("unsupported")
+    }
 }
 
 @JvmInline
@@ -81,8 +89,8 @@ data class CameraConnectionStrategies(
             pairing = PairingStrategyID("current-baseline"),
             activation = ActivationStrategyID("current-baseline"),
             ptpInit = PtpInitStrategyID("current-baseline"),
-            negotiation = SessionNegotiationStrategyID("not-required-current-baseline"),
-            galleryBootstrap = GalleryBootstrapStrategyID("current-baseline"),
+            negotiation = SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
+            galleryBootstrap = GalleryBootstrapStrategyID.CURRENT_BASELINE,
             initialCatalog = InitialCatalogStrategyID("current-baseline"),
             retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
         )

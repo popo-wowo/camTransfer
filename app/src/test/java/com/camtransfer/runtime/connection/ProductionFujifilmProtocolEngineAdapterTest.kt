@@ -21,6 +21,149 @@ import org.junit.Test
 
 class ProductionFujifilmProtocolEngineAdapterTest {
     @Test
+    fun baselineNegotiationIsTypedNotRequiredWithZeroWireOperations() = runTest {
+        var inspections = 0
+
+        val dispatch = FujifilmGalleryStrategyDispatcher.inspect(
+            SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
+        ) {
+            inspections += 1
+            testInspection()
+        }
+
+        assertEquals(0, inspections)
+        assertTrue(dispatch.outcome is CameraNegotiationOutcome.NotRequired)
+        assertEquals(null, dispatch.inspection)
+    }
+
+    @Test
+    fun executableNegotiationAndBootstrapDispatchEachSplitPrimitiveExactlyOnce() = runTest {
+        var inspections = 0
+        var bootstraps = 0
+
+        val negotiation = FujifilmGalleryStrategyDispatcher.inspect(
+            SessionNegotiationStrategyID.CAMERA_VENDOR_OFFICIAL_GALLERY,
+        ) {
+            inspections += 1
+            testInspection()
+        }
+        FujifilmGalleryStrategyDispatcher.bootstrap(
+            GalleryBootstrapStrategyID.CURRENT_BASELINE,
+            negotiation.inspection,
+            inspect = {
+                inspections += 1
+                testInspection()
+            },
+            bootstrap = {
+                bootstraps += 1
+            },
+        )
+
+        assertTrue(negotiation.outcome is CameraNegotiationOutcome.Required)
+        assertEquals(1, inspections)
+        assertEquals(1, bootstraps)
+    }
+
+    @Test
+    fun baselineBootstrapPreservesLegacyInspectThenBootstrapSequence() = runTest {
+        val calls = mutableListOf<String>()
+
+        FujifilmGalleryStrategyDispatcher.bootstrap(
+            GalleryBootstrapStrategyID.CURRENT_BASELINE,
+            inspection = null,
+            inspect = {
+                calls += "inspect"
+                testInspection()
+            },
+            bootstrap = { calls += "bootstrap" },
+        )
+
+        assertEquals(listOf("inspect", "bootstrap"), calls)
+    }
+
+    @Test
+    fun notRequiredBootstrapMakesZeroWireCallsAndUnknownStrategiesFailTyped() = runTest {
+        var wireCalls = 0
+        FujifilmGalleryStrategyDispatcher.bootstrap(
+            GalleryBootstrapStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
+            inspection = null,
+            inspect = {
+                wireCalls += 1
+                testInspection()
+            },
+            bootstrap = { wireCalls += 1 },
+        )
+        assertEquals(0, wireCalls)
+
+        listOf(
+            SessionNegotiationStrategyID.UNSUPPORTED,
+            SessionNegotiationStrategyID("unknown-negotiation"),
+        ).forEach { strategy ->
+            val failure = runCatching {
+                FujifilmGalleryStrategyDispatcher.inspect(strategy) {
+                    wireCalls += 1
+                    testInspection()
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is FujifilmProtocolStrategyException)
+        }
+        listOf(
+            GalleryBootstrapStrategyID.UNSUPPORTED,
+            GalleryBootstrapStrategyID("unknown-bootstrap"),
+        ).forEach { strategy ->
+            val failure = runCatching {
+                FujifilmGalleryStrategyDispatcher.bootstrap(
+                    strategy,
+                    inspection = null,
+                    inspect = {
+                        wireCalls += 1
+                        testInspection()
+                    },
+                    bootstrap = { wireCalls += 1 },
+                )
+            }.exceptionOrNull()
+            assertTrue(failure is FujifilmProtocolStrategyException)
+        }
+        assertEquals(0, wireCalls)
+    }
+
+    @Test
+    fun productionCleanupClosesPreparedMediaOwnerExactlyOnceForFailureAndNormalClose() = runTest {
+        listOf("prepare failed", "normal close").forEach { reason ->
+            val closes = mutableListOf<String>()
+            val resources = listOf(
+                ClosableResource("gallery-logical", "media-owner") { closes += "$reason:gallery" },
+                ClosableResource("ptp-session", "ptp-owner") { closes += "$reason:session" },
+                ClosableResource("ptp-transport", "ptp-owner") { closes += "$reason:transport" },
+            )
+
+            FujifilmProductionResourceCleanup.cleanup(resources, reason)
+
+            assertEquals(listOf("$reason:gallery", "$reason:session"), closes)
+        }
+    }
+
+    @Test
+    fun productionCleanupContinuesAfterOneOwnerFailsWithoutLeakingLaterOwners() = runTest {
+        val closes = mutableListOf<String>()
+        val failure = runCatching {
+            FujifilmProductionResourceCleanup.cleanup(
+                listOf(
+                    ClosableResource("gallery", "media-owner") {
+                        closes += "gallery"
+                        error("gallery close failed")
+                    },
+                    ClosableResource("wifi", "wifi-owner") { closes += "wifi" },
+                ),
+                "prepare failed",
+            )
+        }.exceptionOrNull()
+
+        assertEquals(listOf("gallery", "wifi"), closes)
+        assertEquals("gallery close failed", failure?.message)
+    }
+
+    @Test
     fun productionFactoryIsBackedByConcreteBleWifiAndPtpAdapters() {
         val parameterTypes = FujifilmProductionProtocolPrimitiveFactory::class.java.constructors
             .single()
@@ -418,8 +561,25 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         }
     }
 
-    private data class Resource(override val resourceID: String) : FujifilmConnectionResource
+    private data class Resource(override val resourceID: String) : FujifilmClosableConnectionResource {
+        override suspend fun close(reason: String) = Unit
+    }
     private data class Handle(val value: String) : FujifilmBackendHandle
+
+    private class ClosableResource(
+        override val resourceID: String,
+        override val physicalOwnerID: String,
+        private val onClose: suspend () -> Unit,
+    ) : FujifilmClosableConnectionResource {
+        override suspend fun close(reason: String) = onClose()
+    }
+
+    private fun testInspection() = com.camtransfer.protocol.CameraVendorFunctionInspection(
+        functionMode = 1u,
+        firstFunctionVersion = 2u,
+        cameraFunctionVersion = 2u,
+        selectedFunctionVersion = 2u,
+    )
 }
 
 private object NoCatalogOperations : CameraTransportOperations {
