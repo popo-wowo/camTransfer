@@ -257,6 +257,10 @@ internal object ConnectionStartActionPolicy {
 internal object ConnectionFailureActionPolicy {
     fun primaryAction(issue: CameraConnectionIssue?): CameraConnectionAction =
         when {
+            issue?.primaryAction == CameraConnectionAction.ConfirmCameraPairingMode ->
+                CameraConnectionAction.ConfirmCameraPairingMode
+            issue?.primaryAction == CameraConnectionAction.ExportDiagnosticLog ->
+                CameraConnectionAction.ExportDiagnosticLog
             issue?.primaryAction == CameraConnectionAction.ResetConnection -> CameraConnectionAction.ResetConnection
             issue?.phase == CameraConnectionPhase.PAIR_CAMERA -> CameraConnectionAction.RestartPairing
             else -> CameraConnectionAction.RetryStep
@@ -264,6 +268,8 @@ internal object ConnectionFailureActionPolicy {
 
     fun primaryLabel(issue: CameraConnectionIssue?): String =
         when (primaryAction(issue)) {
+            CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
+            CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
             CameraConnectionAction.RestartPairing -> "重新配对"
             CameraConnectionAction.ResetConnection -> "重置连接"
             else -> "重试"
@@ -1517,6 +1523,8 @@ private fun ConnectionActions(
                     contentColor = CamTransferColors.Card,
                     onClick = {
                         when (ConnectionFailureActionPolicy.primaryAction(issue)) {
+                            CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
+                            CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                             CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
                             CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
                             else -> viewModel.retryCurrentIssue()

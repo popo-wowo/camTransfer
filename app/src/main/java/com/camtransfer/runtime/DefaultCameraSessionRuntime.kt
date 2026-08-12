@@ -68,11 +68,19 @@ class DefaultCameraSessionRuntime(
         ) : Message
 
         data class RecoveryOfferFound(val batchID: UUID) : Message
-        data class RuntimeEvent(val event: CameraRuntimeEvent) : Message
-        data class Fence(val completed: CompletableDeferred<Unit>) : Message
+    }
+
+    private sealed interface EventMessage {
+        data class RuntimeEvent(
+            val event: CameraRuntimeEvent,
+            val reduced: CompletableDeferred<Unit>? = null,
+        ) : EventMessage
+
+        data class Fence(val completed: CompletableDeferred<Unit>) : EventMessage
     }
 
     private val mailbox = Channel<Message>(Channel.UNLIMITED)
+    private val eventMailbox = Channel<EventMessage>(Channel.UNLIMITED)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     override val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
     private val _gallerySession = MutableStateFlow<CameraGallerySession?>(null)
@@ -89,6 +97,9 @@ class DefaultCameraSessionRuntime(
             for (message in mailbox) handle(message)
         }
         scope.launch {
+            for (message in eventMailbox) handleEvent(message)
+        }
+        scope.launch {
             journal.findRecoverableBatch()?.let { mailbox.send(Message.RecoveryOfferFound(it.batchID)) }
         }
     }
@@ -98,7 +109,7 @@ class DefaultCameraSessionRuntime(
         mailbox.send(Message.Submission(envelope, result))
         val completed = result.await()
         val fence = CompletableDeferred<Unit>()
-        mailbox.send(Message.Fence(fence))
+        eventMailbox.send(EventMessage.Fence(fence))
         fence.await()
         return completed
     }
@@ -117,6 +128,7 @@ class DefaultCameraSessionRuntime(
 
     override fun close() {
         mailbox.close()
+        eventMailbox.close()
         scope.cancel()
     }
 
@@ -134,8 +146,16 @@ class DefaultCameraSessionRuntime(
                     publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(message.batchID)))
                 }
             }
-            is Message.RuntimeEvent -> publish(message.event)
-            is Message.Fence -> message.completed.complete(Unit)
+        }
+    }
+
+    private fun handleEvent(message: EventMessage) {
+        when (message) {
+            is EventMessage.RuntimeEvent -> {
+                _snapshot.value = CameraRuntimeReducer.reduce(_snapshot.value, message.event)
+                message.reduced?.complete(Unit)
+            }
+            is EventMessage.Fence -> message.completed.complete(Unit)
         }
     }
 
@@ -163,8 +183,8 @@ class DefaultCameraSessionRuntime(
             when (envelope.command) {
                 CameraRuntimeCommand.PairAndConnect,
                 is CameraRuntimeCommand.Connect,
-                -> mailbox.trySend(
-                    Message.RuntimeEvent(
+                -> eventMailbox.trySend(
+                    EventMessage.RuntimeEvent(
                         CameraRuntimeEvent.Failed(connectionAttemptIdentity(envelope.command), issueID),
                     ),
                 ).getOrThrow()
@@ -209,7 +229,7 @@ class DefaultCameraSessionRuntime(
         connectionAttemptCameraID = command.cameraID
         val session = connectMutation(command.cameraID)
         catalogRuntime.beginSession(session.identity)
-        mailbox.trySend(Message.RuntimeEvent(CameraRuntimeEvent.SessionReady(session.identity))).getOrThrow()
+        publish(CameraRuntimeEvent.SessionReady(session.identity))
         return session.identity.sessionID.toString()
     }
 
@@ -300,12 +320,10 @@ class DefaultCameraSessionRuntime(
         connectionAttemptCameraID = batch.cameraID
         val session = connectMutation(batch.cameraID)
         catalogRuntime.beginSession(session.identity)
-        mailbox.trySend(Message.RuntimeEvent(CameraRuntimeEvent.SessionReady(session.identity))).getOrThrow()
+        publish(CameraRuntimeEvent.SessionReady(session.identity))
         connectionAttemptCameraID = null
         connectionAttemptIdentity = null
-        mailbox.trySend(
-            Message.RuntimeEvent(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID))),
-        ).getOrThrow()
+        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID)))
         val candidate = catalogRuntime.query(
             session.catalogGateway,
             "recovery:$batchID",
@@ -315,12 +333,8 @@ class DefaultCameraSessionRuntime(
             DownloadRecoveryPolicy.stableMediaKey(media.identity)?.let { it to media }
         }.toMap()
         val completionPolicy = DownloadCompletionPolicy.valueOf(batch.completionPolicy)
-        mailbox.trySend(
-            Message.RuntimeEvent(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID))),
-        ).getOrThrow()
-        mailbox.trySend(
-            Message.RuntimeEvent(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID))),
-        ).getOrThrow()
+        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID)))
+        publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID)))
         launchDownload(batchID, completionPolicy, recovery = true) { onAccepted ->
             downloadRuntime.resume(session.downloadGateway, batch, mediaByStableKey, sink, onAccepted)
         }
@@ -403,7 +417,7 @@ class DefaultCameraSessionRuntime(
         }
     }
 
-    private fun publishDownloadRuntimeState(
+    private suspend fun publishDownloadRuntimeState(
         batchID: UUID,
         state: DownloadRuntimeState = downloadRuntime.state.value,
     ) {
@@ -445,8 +459,10 @@ class DefaultCameraSessionRuntime(
         return command.batchID.toString()
     }
 
-    private fun publish(event: CameraRuntimeEvent) {
-        _snapshot.value = CameraRuntimeReducer.reduce(_snapshot.value, event)
+    private suspend fun publish(event: CameraRuntimeEvent) {
+        val reduced = CompletableDeferred<Unit>()
+        eventMailbox.send(EventMessage.RuntimeEvent(event, reduced))
+        reduced.await()
     }
 
     private fun connectionAttemptIdentity(command: CameraRuntimeCommand): CameraSessionIdentity? {
@@ -465,8 +481,8 @@ class DefaultCameraSessionRuntime(
             mutation.connect(cameraID, CameraTransportKind.WIFI_PTP) { identity, execution ->
                 attemptIdentity.compareAndSet(null, identity)
                 val admitted = attemptOpen.get() && attemptIdentity.get() == identity
-                mailbox.trySend(
-                    Message.RuntimeEvent(CameraRuntimeEvent.ConnectionExecutionChanged(execution, admitted)),
+                eventMailbox.trySend(
+                    EventMessage.RuntimeEvent(CameraRuntimeEvent.ConnectionExecutionChanged(execution, admitted)),
                 ).getOrThrow()
             }
         } finally {

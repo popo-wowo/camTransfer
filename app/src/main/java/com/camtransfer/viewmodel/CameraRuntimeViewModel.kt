@@ -19,6 +19,7 @@ import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.runtime.service.CameraRuntimeClient
 import com.camtransfer.service.CameraConnectionIssue
+import com.camtransfer.service.CameraConnectionAction
 import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.service.CameraVendorPairedCameraStore
@@ -45,6 +46,25 @@ enum class ConnectionState {
     ERROR,
 }
 
+class CameraPairingPreflightGate {
+    var isAwaitingConfirmation: Boolean = false
+        private set
+    val issue: CameraConnectionIssue?
+        get() = if (isAwaitingConfirmation) CameraConnectionIssue.cameraPairingModeRequired() else null
+
+    fun requestConnection(hasRememberedPairing: Boolean): Boolean {
+        if (hasRememberedPairing) return true
+        isAwaitingConfirmation = true
+        return false
+    }
+
+    fun confirmPairingMode(): Boolean {
+        if (!isAwaitingConfirmation) return false
+        isAwaitingConfirmation = false
+        return true
+    }
+}
+
 data class CameraRuntimeConnectionPresentation(
     val state: ConnectionState,
     val statusText: String,
@@ -55,6 +75,14 @@ data class CameraRuntimeConnectionPresentation(
     val connectionIssue: CameraConnectionIssue?,
     val galleryReady: Boolean,
 ) {
+    fun withPairingPreflight(awaitingConfirmation: Boolean): CameraRuntimeConnectionPresentation =
+        if (!awaitingConfirmation) this else copy(
+            state = ConnectionState.ERROR,
+            statusText = "请先将相机切换到配对注册模式",
+            error = null,
+            connectionIssue = CameraConnectionIssue.cameraPairingModeRequired(),
+        )
+
     companion object {
         fun from(
             snapshot: CameraRuntimeSnapshot,
@@ -134,6 +162,20 @@ data class CameraRuntimeConnectionPresentation(
         }
 
         private fun CameraConnectionFailure.toConnectionIssue(): CameraConnectionIssue = when (kind) {
+            CameraConnectionFailureKind.UNSUPPORTED_COMPATIBILITY -> CameraConnectionIssue(
+                phase = barrier.toConnectionStep().phase,
+                step = barrier.toConnectionStep(),
+                failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
+                title = "当前相机尚未受支持",
+                detail = detail,
+                primaryAction = CameraConnectionAction.ExportDiagnosticLog,
+                secondaryAction = null,
+            )
+            CameraConnectionFailureKind.IDENTITY_MISMATCH -> CameraConnectionIssue.pairingRegistrationOutOfSync()
+            CameraConnectionFailureKind.PAIRING_REJECTED,
+            CameraConnectionFailureKind.BLE_DISCOVERY_FAILED,
+            -> CameraConnectionIssue.cameraPairingModeRequired()
+            CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING -> CameraConnectionIssue.pairingAckPending()
             CameraConnectionFailureKind.WIFI_BINDING_FAILED,
             CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT,
             -> CameraConnectionIssue.wifiJoinTimeout()
@@ -144,6 +186,28 @@ data class CameraRuntimeConnectionPresentation(
             CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
             CameraConnectionFailureKind.CATALOG_VALIDATION_FAILED,
             -> CameraConnectionIssue.galleryLoadFailed()
+            CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
+            CameraConnectionFailureKind.STALE_GENERATION,
+            CameraConnectionFailureKind.TRANSPORT_LOST,
+            -> CameraConnectionIssue(
+                phase = barrier.toConnectionStep().phase,
+                step = barrier.toConnectionStep(),
+                failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
+                title = "需要重置相机连接",
+                detail = detail,
+                primaryAction = CameraConnectionAction.ResetConnection,
+            )
+            CameraConnectionFailureKind.CANCELLED -> CameraConnectionIssue.unknown(barrier.toConnectionStep(), detail)
+            CameraConnectionFailureKind.TIMEOUT -> when (barrier) {
+                CameraConnectionBarrier.DISCOVERING,
+                CameraConnectionBarrier.IDENTITY_RESOLVED,
+                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                -> CameraConnectionIssue.cameraPairingModeRequired()
+                CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY,
+                CameraConnectionBarrier.WIFI_BOUND,
+                -> CameraConnectionIssue.wifiJoinTimeout()
+                else -> CameraConnectionIssue.ptpNotReady()
+            }
             else -> CameraConnectionIssue.unknown(barrier.toConnectionStep(), detail)
         }
 
@@ -170,6 +234,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     private val client = CameraRuntimeClient(app)
     private val pairingStore = CameraVendorPairedCameraStore(app)
     private val transferPrefs = app.getSharedPreferences("camtransfer.transfer", 0)
+    private val pairingPreflight = CameraPairingPreflightGate()
+    private val _awaitingPairingPreflight = MutableStateFlow(false)
 
     val snapshot = client.snapshot
     val gallerySession = client.gallerySession
@@ -178,8 +244,9 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     val pairedCameras: StateFlow<List<CameraVendorPairedCameraRecord>> = _pairedCameras.asStateFlow()
     private val _selectedCameraId = MutableStateFlow<String?>(null)
     val selectedCameraId: StateFlow<String?> = _selectedCameraId.asStateFlow()
-    val connectionPresentation = combine(snapshot, _pairedCameras) { current, cameras ->
+    val connectionPresentation = combine(snapshot, _pairedCameras, _awaitingPairingPreflight) { current, cameras, awaitingPreflight ->
         CameraRuntimeConnectionPresentation.from(current, cameras.isNotEmpty())
+            .withPairingPreflight(awaitingPreflight)
     }.stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
@@ -238,8 +305,22 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connect() {
+        if (!pairingPreflight.requestConnection(hasRememberedPairing = _pairedCameras.value.isNotEmpty())) {
+            _awaitingPairingPreflight.value = true
+            return
+        }
+        submitConnect(pairWhenMissing = false)
+    }
+
+    fun confirmPairingModeAndConnect() {
+        if (pairingPreflight.isAwaitingConfirmation) pairingPreflight.confirmPairingMode()
+        _awaitingPairingPreflight.value = false
+        submitConnect(pairWhenMissing = true)
+    }
+
+    private fun submitConnect(pairWhenMissing: Boolean) {
         viewModelScope.launch {
-            runCommandFlow(pairWhenMissing = _pairedCameras.value.isEmpty())
+            runCommandFlow(pairWhenMissing = pairWhenMissing)
         }
     }
 
@@ -247,7 +328,7 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { runCommandFlow(pairWhenMissing = false) }
     }
 
-    fun confirmCameraPairingSucceeded() = connect()
+    fun confirmCameraPairingSucceeded() = enterCameraAlbum()
     fun retryCurrentIssue() = enterCameraAlbum()
 
     fun disconnect() {

@@ -34,6 +34,7 @@ import java.io.OutputStream
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -250,8 +251,37 @@ class DefaultCameraSessionRuntimeTest {
             .substringBefore("private fun previousCatalogIdentity")
 
         assertTrue(observerBody.contains("mutation.connect"))
-        assertTrue(observerBody.contains("mailbox.trySend"))
+        assertTrue(observerBody.contains("eventMailbox.trySend"))
         assertFalse(observerBody.contains("publish("))
+    }
+
+    @Test
+    fun connectionExecutionIsObservableWhileConnectCommandIsStillSuspended() = runBlocking {
+        val connectGate = CompletableDeferred<Unit>()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    context.publishConnectionExecution(executionSnapshot(context.identity, revision = 1))
+                    connectGate.await()
+                    preparedOrchestrator(context, FakeOperations()).connect()
+                }
+            }),
+            sink = NoOpSink,
+        )
+
+        val pending = async {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-live"), "live-connect", "camera-live"))
+        }
+        withTimeout(1_000) {
+            while (runtime.snapshot.value.connection?.currentBarrier != CameraConnectionBarrier.IDENTITY_RESOLVED) delay(1)
+        }
+
+        assertFalse(pending.isCompleted)
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.Connecting)
+        connectGate.complete(Unit)
+        assertTrue(pending.await() is CameraRuntimeCommandResult.Completed)
+        runtime.close()
     }
 
     @Test

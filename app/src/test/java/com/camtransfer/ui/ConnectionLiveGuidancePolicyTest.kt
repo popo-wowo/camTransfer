@@ -111,11 +111,11 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
-    fun failureActionUsesRestartPairingForNormalPairingGate() {
+    fun pairingPreflightUsesExplicitConfirmationAction() {
         val issue = CameraConnectionIssue.cameraPairingModeRequired()
 
-        assertEquals(CameraConnectionAction.RestartPairing, ConnectionFailureActionPolicy.primaryAction(issue))
-        assertEquals("重新配对", ConnectionFailureActionPolicy.primaryLabel(issue))
+        assertEquals(CameraConnectionAction.ConfirmCameraPairingMode, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("我已准备好，开始搜索", ConnectionFailureActionPolicy.primaryLabel(issue))
     }
 
     @Test
@@ -124,6 +124,22 @@ class ConnectionLiveGuidancePolicyTest {
 
         assertEquals(CameraConnectionAction.ResetConnection, ConnectionFailureActionPolicy.primaryAction(issue))
         assertEquals("重置连接", ConnectionFailureActionPolicy.primaryLabel(issue))
+    }
+
+    @Test
+    fun failureActionPreservesDiagnosticOnlyUnsupportedAction() {
+        val issue = CameraConnectionIssue(
+            phase = com.camtransfer.service.CameraConnectionPhase.PAIR_CAMERA,
+            step = CameraConnectionStep.RegistrationConsistencyCheck,
+            failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
+            title = "unsupported",
+            detail = "unsupported camera",
+            primaryAction = CameraConnectionAction.ExportDiagnosticLog,
+            secondaryAction = null,
+        )
+
+        assertEquals(CameraConnectionAction.ExportDiagnosticLog, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("诊断日志", ConnectionFailureActionPolicy.primaryLabel(issue))
     }
 
     @Test
