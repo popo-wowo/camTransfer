@@ -95,6 +95,7 @@ object CameraConnectionPlanResolver {
                 initialCatalogStrategy = strategies.initialCatalog,
                 retryPolicy = strategies.retryPolicy,
                 matchedRuleId = selected.id,
+                bleEndpointStrategies = strategies.bleEndpointStrategies,
             ),
             matchedRuleIds = highestRules.map { it.id },
             rejectedRules = rejected,

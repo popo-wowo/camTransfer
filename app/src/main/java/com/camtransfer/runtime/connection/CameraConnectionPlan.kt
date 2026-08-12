@@ -13,6 +13,11 @@ value class PairingStrategyID(val value: String) {
     companion object { val UNSUPPORTED = PairingStrategyID("unsupported") }
 }
 
+enum class BleEndpointStrategyID {
+    REMEMBERED_DIRECT_ADDRESS,
+    OFFICIAL_RECONNECT_SCAN,
+}
+
 @JvmInline
 value class ActivationStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "activation strategy ID must not be blank" } }
@@ -117,6 +122,10 @@ data class CameraConnectionStrategies(
     val galleryBootstrap: GalleryBootstrapStrategyID,
     val initialCatalog: InitialCatalogStrategyID,
     val retryPolicy: CameraConnectionRetryPolicy,
+    val bleEndpointStrategies: List<BleEndpointStrategyID> = listOf(
+        BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+        BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+    ),
 ) {
     val isExecutable: Boolean
         get() = pairing != PairingStrategyID.UNSUPPORTED &&
@@ -125,6 +134,7 @@ data class CameraConnectionStrategies(
             negotiation != SessionNegotiationStrategyID.UNSUPPORTED &&
             galleryBootstrap != GalleryBootstrapStrategyID.UNSUPPORTED &&
             initialCatalog != InitialCatalogStrategyID.UNSUPPORTED &&
+            bleEndpointStrategies.isNotEmpty() &&
             retryPolicy != CameraConnectionRetryPolicy.UNSUPPORTED
 
     companion object {
@@ -146,6 +156,7 @@ data class CameraConnectionStrategies(
             galleryBootstrap = GalleryBootstrapStrategyID.UNSUPPORTED,
             initialCatalog = InitialCatalogStrategyID.UNSUPPORTED,
             retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+            bleEndpointStrategies = emptyList(),
         )
     }
 }
@@ -171,6 +182,10 @@ data class CameraConnectionPlan(
     val matchedRuleId: String? = null,
     val revisionCheckpoint: CameraPlanRevisionCheckpoint? = null,
     val revisionReason: String? = null,
+    val bleEndpointStrategies: List<BleEndpointStrategyID> = listOf(
+        BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+        BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+    ),
 ) {
     init {
         require(revision > 0) { "plan revision must be positive" }
@@ -186,6 +201,7 @@ data class CameraConnectionPlan(
                 negotiationStrategy == SessionNegotiationStrategyID.UNSUPPORTED &&
                 galleryBootstrapStrategy == GalleryBootstrapStrategyID.UNSUPPORTED &&
                 initialCatalogStrategy == InitialCatalogStrategyID.UNSUPPORTED &&
+                bleEndpointStrategies.isEmpty() &&
                 retryPolicy == CameraConnectionRetryPolicy.UNSUPPORTED
             ) { "unsupported plans must use only unsupported strategies" }
         }
@@ -211,6 +227,7 @@ data class CameraConnectionPlan(
             galleryBootstrapStrategy = GalleryBootstrapStrategyID.UNSUPPORTED,
             initialCatalogStrategy = InitialCatalogStrategyID.UNSUPPORTED,
             retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+            bleEndpointStrategies = emptyList(),
         )
     }
 }
@@ -223,4 +240,5 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrapStrategy,
     initialCatalogStrategy,
     retryPolicy,
+    bleEndpointStrategies,
 )

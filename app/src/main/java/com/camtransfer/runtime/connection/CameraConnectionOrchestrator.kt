@@ -43,6 +43,7 @@ class CameraConnectionOrchestrator(
     private val registry: CameraCompatibilityRegistry,
     private val engine: FujifilmProtocolEngine,
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
+    private val endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = ::productionBleEndpointTimeoutMillis,
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,
@@ -79,12 +80,10 @@ class CameraConnectionOrchestrator(
                     "initial compatibility facts are unsupported",
                 )
             }
-            val discovered = execute(CameraConnectionBarrier.DISCOVERING) { engine.discover(it) }
+            val endpoint = connectBleEndpoint()
+            val discovered = endpoint.discovered
             record(discovered.evidence)
-            val identity = execute(CameraConnectionBarrier.IDENTITY_RESOLVED) {
-                requireInputFence(discovered.fence, CameraConnectionBarrier.IDENTITY_RESOLVED)
-                engine.resolveIdentity(discovered, it)
-            }
+            val identity = endpoint.identity
             requireCurrent(CameraConnectionBarrier.IDENTITY_RESOLVED)
             if (identity.evidence.identityKind == CameraResolvedIdentityKind.CANONICAL &&
                 identity.evidence.cameraID != expectedCameraID
@@ -97,13 +96,7 @@ class CameraConnectionOrchestrator(
             }
             record(identity.evidence)
 
-            val paired = execute(
-                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-                resource = { it },
-            ) {
-                requireInputFence(identity.fence, CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
-                engine.reconnectOrPair(identity, it)
-            }
+            val paired = endpoint.paired
             if (paired.evidence.gattIdentity != expectedCameraID ||
                 paired.evidence.targetRecordIdentity != expectedCameraID
             ) {
@@ -181,6 +174,99 @@ class CameraConnectionOrchestrator(
             executionState.recordFailure(terminal.failure)
             cleanupAfterFailure(terminal.failure.detail)
             throw terminal
+        }
+    }
+
+    private data class BleEndpointConnection(
+        val discovered: DiscoveredEndpoint,
+        val identity: ResolvedCamera,
+        val paired: BleSession,
+    )
+
+    private suspend fun connectBleEndpoint(): BleEndpointConnection {
+        var lastFailure: Throwable? = null
+        for (strategy in executionState.plan.bleEndpointStrategies) {
+            requireCurrent(CameraConnectionBarrier.DISCOVERING)
+            val attempt = attempt(bleEndpointStrategy = strategy)
+            try {
+                val result = withTimeout(endpointTimeoutMillis(strategy)) {
+                    val discovered = engine.discover(attempt)
+                    requireFence(discovered.fence, CameraConnectionBarrier.DISCOVERING)
+                    requireCurrent(CameraConnectionBarrier.DISCOVERING)
+                    val identity = engine.resolveIdentity(discovered, attempt)
+                    requireFence(identity.fence, CameraConnectionBarrier.IDENTITY_RESOLVED)
+                    requireCurrent(CameraConnectionBarrier.IDENTITY_RESOLVED)
+                    if (identity.evidence.identityKind == CameraResolvedIdentityKind.CANONICAL &&
+                        identity.evidence.cameraID != expectedCameraID
+                    ) {
+                        throw failure(
+                            CameraConnectionFailureKind.IDENTITY_MISMATCH,
+                            CameraConnectionBarrier.IDENTITY_RESOLVED,
+                            "expected $expectedCameraID but resolved ${identity.evidence.cameraID}",
+                        )
+                    }
+                    val paired = engine.reconnectOrPair(identity, attempt)
+                    attempt.acquired(paired)
+                    requireFence(paired.fence, CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
+                    requireCurrent(CameraConnectionBarrier.PAIRED_OR_RECONNECTED)
+                    BleEndpointConnection(discovered, identity, paired)
+                }
+                attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
+                executionState.recordBleEndpointAttempt(CameraBleEndpointAttempt(strategy, true))
+                return result
+            } catch (timeout: TimeoutCancellationException) {
+                val endpointFailure = FujifilmBleEndpointAttemptException(
+                    strategy,
+                    "$strategy timed out",
+                    timeout,
+                    attempt.resources(),
+                )
+                cleanupEndpointAttemptOrThrow(endpointFailure, attempt.resources())
+                lastFailure = endpointFailure
+                executionState.recordBleEndpointAttempt(
+                    CameraBleEndpointAttempt(strategy, false, endpointFailure.message ?: "BLE endpoint timed out"),
+                )
+            } catch (cancelled: CancellationException) {
+                cleanupAttemptResourcesPreservingPrimary(attempt.resources(), CameraConnectionBarrier.DISCOVERING, cancelled)
+                throw cancelled
+            } catch (connection: CameraConnectionException) {
+                cleanupAttemptResourcesPreservingPrimary(attempt.resources(), connection.failure.barrier, connection)
+                throw connection
+            } catch (failure: Throwable) {
+                val endpointFailure = failure as? FujifilmBleEndpointAttemptException
+                if (endpointFailure == null || endpointFailure.strategy != strategy) throw failure
+                cleanupEndpointAttemptOrThrow(
+                    endpointFailure,
+                    attempt.resources() + endpointFailure.partialResources,
+                )
+                lastFailure = failure
+                executionState.recordBleEndpointAttempt(
+                    CameraBleEndpointAttempt(strategy, false, failure.message ?: "BLE endpoint attempt failed"),
+                )
+            }
+        }
+        val terminal = lastFailure ?: error("connection plan has no BLE endpoint attempt")
+        throw failure(
+            CameraConnectionFailureKind.PAIRING_REJECTED,
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+            terminal.message ?: "all BLE endpoint attempts failed",
+            terminal,
+        )
+    }
+
+    private suspend fun cleanupEndpointAttemptOrThrow(
+        endpointFailure: FujifilmBleEndpointAttemptException,
+        resources: List<FujifilmConnectionResource>,
+    ) {
+        try {
+            cleanupAttemptResources(resources, CameraConnectionBarrier.DISCOVERING, endpointFailure)
+        } catch (cleanupFailure: AttemptCleanupException) {
+            throw failure(
+                CameraConnectionFailureKind.PAIRING_REJECTED,
+                CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                endpointFailure.message ?: "BLE endpoint cleanup failed",
+                cleanupFailure,
+            )
         }
     }
 
@@ -677,7 +763,9 @@ class CameraConnectionOrchestrator(
         ptpInitStrategy: PtpInitStrategyID = executionState.plan.ptpInitStrategy,
         facts: CameraCompatibilityFacts = executionState.facts,
         plan: CameraConnectionPlan = executionState.plan,
-    ) = FujifilmConnectionAttempt(expectedIdentity, facts, plan, ptpInitStrategy)
+        bleEndpointStrategy: BleEndpointStrategyID = plan.bleEndpointStrategies.firstOrNull()
+            ?: error("connection plan has no BLE endpoint strategy"),
+    ) = FujifilmConnectionAttempt(expectedIdentity, facts, plan, ptpInitStrategy, bleEndpointStrategy)
 
     private fun requireCurrent(barrier: CameraConnectionBarrier) {
         if (!isCurrent()) {

@@ -1,5 +1,7 @@
 package com.camtransfer.runtime.connection
 
+import com.camtransfer.ble.CameraVendorBleProfile
+import com.camtransfer.media.wifi.productionCompatibilityRegistry
 import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraCatalogSnapshot
 import com.camtransfer.media.CameraCommandContext
@@ -27,6 +29,128 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CameraConnectionOrchestratorTest {
+    @Test
+    fun rememberedEndpointPlanAuditsDirectAddressThenOfficialScanFallbackWithoutHiddenEngineRetry() = runTest {
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = setOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS),
+        )
+        val orchestrator = orchestrator(engine)
+
+        val prepared = orchestrator.connect()
+
+        assertEquals(
+            listOf(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+            ),
+            engine.bleEndpointStrategies,
+        )
+        assertEquals(
+            listOf(
+                CameraBleEndpointAttempt(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS, false, "direct address unavailable"),
+                CameraBleEndpointAttempt(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN, true),
+            ),
+            orchestrator.executionState.bleEndpointAttempts,
+        )
+        assertEquals(2, engine.calls.count { it == "discover" })
+        assertEquals(2, engine.calls.count { it == "resolveIdentity" })
+        assertEquals(2, engine.calls.count { it == "reconnectOrPair" })
+        assertEquals(listOf("direct-ble"), engine.cleanupBatches.first())
+        prepared.close("done")
+    }
+
+    @Test
+    fun rememberedEndpointFallbackStopsImmediatelyForStaleGeneration() = runTest {
+        var current = true
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = setOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS),
+            afterCall = { call -> if (call == "reconnectOrPair") current = false },
+        )
+        val orchestrator = orchestrator(engine, isCurrent = { current })
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.STALE_GENERATION, failure.failure.kind)
+        assertEquals(listOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS), engine.bleEndpointStrategies)
+        assertEquals(1, engine.calls.count { it == "discover" })
+    }
+
+    @Test
+    fun rememberedDirectEndpointTimeoutFallsBackButOfficialScanTimeoutIsTerminal() = runTest {
+        val engine = ScriptedEngine(delayAt = "discover")
+        val orchestrator = orchestrator(
+            engine,
+            endpointTimeoutMillis = { 5L },
+        )
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(10L, currentTime)
+        assertEquals(
+            listOf(
+                BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+                BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+            ),
+            engine.bleEndpointStrategies,
+        )
+        assertEquals(listOf(false, false), orchestrator.executionState.bleEndpointAttempts.map { it.succeeded })
+    }
+
+    @Test
+    fun rememberedDirectEndpointCleanupFailureStopsBeforeOfficialScan() = runTest {
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = setOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS),
+            cleanupFailsAtCall = 1,
+        )
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(listOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS), engine.bleEndpointStrategies)
+        assertEquals(1, engine.cleanupCalls)
+    }
+
+    @Test
+    fun productionRegistryRejectsKnownGattProfileMissingAnyActivationCharacteristicBeforeActivation() = runTest {
+        val required = setOf(
+            CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+            CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+            CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+            CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+            CameraVendorBleProfile.AP_STATE_CHAR,
+        )
+
+        for (pairingService in listOf(
+            CameraVendorBleProfile.LEGACY_PAIR_SERVICE,
+            CameraVendorBleProfile.MODERN_PAIR_SERVICE,
+        )) {
+            for (missing in required) {
+                val engine = ScriptedEngine(
+                    gattServices = setOf(pairingService),
+                    gattCharacteristics = required - missing,
+                )
+                val orchestrator = CameraConnectionOrchestrator(
+                    expectedCameraID = "camera-a",
+                    connectionSessionID = UUID.randomUUID(),
+                    generation = 1,
+                    isCurrent = { true },
+                    initialFacts = CameraCompatibilityFacts(bootstrap = true),
+                    registry = productionCompatibilityRegistry(),
+                    engine = engine,
+                    timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
+                )
+
+                val failure = expectConnectionFailure { orchestrator.connect() }
+
+                assertEquals(CameraConnectionFailureKind.UNSUPPORTED_COMPATIBILITY, failure.failure.kind)
+                assertEquals(0, engine.calls.count { it == "activateWirelessGallery" })
+                assertEquals(0, engine.calls.count { it == "authorizeTransfer" })
+            }
+        }
+    }
+
     @Test
     fun successExecutesExactAttemptsAndTwelveBarriersWithoutCatalog() = runTest {
         val engine = ScriptedEngine()
@@ -688,6 +812,7 @@ class CameraConnectionOrchestratorTest {
         timeoutPolicy: CameraConnectionTimeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
         useBaselineRetryPolicy: Boolean = false,
         retryPolicy: CameraConnectionRetryPolicy? = null,
+        endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = { timeoutPolicy.attemptTimeoutMillis },
     ): CameraConnectionOrchestrator {
         val registry = registry(retryAttempts, retryBackoffMillis, useBaselineRetryPolicy, retryPolicy)
         return CameraConnectionOrchestrator(
@@ -699,6 +824,7 @@ class CameraConnectionOrchestratorTest {
             registry = registry,
             engine = engine,
             timeoutPolicy = timeoutPolicy,
+            endpointTimeoutMillis = endpointTimeoutMillis,
         )
     }
 
@@ -766,20 +892,27 @@ class CameraConnectionOrchestratorTest {
         private val failPtpInitStrategies: Set<String> = emptySet(),
         private val ptpInitTerminalFailure: CameraConnectionFailureKind? = null,
         private val untypedPtpInitFailure: Boolean = false,
+        private val gattServices: Set<UUID> = setOf(SERVICE),
+        private val gattCharacteristics: Set<UUID> = setOf(CHARACTERISTIC),
+        private val failBleEndpointStrategies: Set<BleEndpointStrategyID> = emptySet(),
         private val afterCall: (String) -> Unit = {},
     ) : FujifilmProtocolEngine {
         val calls = mutableListOf<String>()
         val cleanedResources = mutableListOf<String>()
         val cleanupBatches = mutableListOf<List<String>>()
         val ptpInitStrategies = mutableListOf<String>()
+        val bleEndpointStrategies = mutableListOf<BleEndpointStrategyID>()
         var cleanupCalls = 0
         var catalogCalls = 0
         private val attempts = mutableMapOf<String, Int>()
 
-        override suspend fun discover(attempt: FujifilmConnectionAttempt) = DiscoveredEndpoint(attempt.fence(), step(
-            "discover",
-            CameraConnectionEvidence.DiscoveryCompleted(attempt.plan.revision, "red-family", 1),
-        ).evidence)
+        override suspend fun discover(attempt: FujifilmConnectionAttempt): DiscoveredEndpoint {
+            bleEndpointStrategies += attempt.bleEndpointStrategy
+            return DiscoveredEndpoint(attempt.fence(), step(
+                "discover",
+                CameraConnectionEvidence.DiscoveryCompleted(attempt.plan.revision, "red-family", 1),
+            ).evidence)
+        }
 
         override suspend fun resolveIdentity(discovered: DiscoveredEndpoint, attempt: FujifilmConnectionAttempt) = ResolvedCamera(attempt.fence(), step(
             "resolveIdentity",
@@ -794,6 +927,17 @@ class CameraConnectionOrchestratorTest {
         ).evidence)
 
         override suspend fun reconnectOrPair(camera: ResolvedCamera, attempt: FujifilmConnectionAttempt): BleSession {
+            if (attempt.bleEndpointStrategy in failBleEndpointStrategies) {
+                val resource = TestResource("direct-ble")
+                attempt.acquired(resource)
+                calls += "reconnectOrPair"
+                afterCall("reconnectOrPair")
+                throw FujifilmBleEndpointAttemptException(
+                    attempt.bleEndpointStrategy,
+                    "direct address unavailable",
+                    partialResources = listOf(resource),
+                )
+            }
             if (partialResourceAt == "reconnectOrPair") {
                 attempt.acquired(TestResource("attempt-reconnectOrPair"))
             }
@@ -805,8 +949,8 @@ class CameraConnectionOrchestratorTest {
                     gattIdentity,
                     targetRecordIdentity,
                     CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
-                    setOf(SERVICE),
-                    setOf(CHARACTERISTIC),
+                    gattServices,
+                    gattCharacteristics,
                 ),
                 TestResource("ble"),
             )

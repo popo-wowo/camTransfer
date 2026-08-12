@@ -1,10 +1,12 @@
 package com.camtransfer.runtime.connection
 
 import android.bluetooth.le.ScanResult
+import android.bluetooth.BluetoothDevice
 import android.net.Network
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleHandshakeMode
 import com.camtransfer.ble.CameraVendorBleScanner
+import com.camtransfer.ble.CameraVendorBleReconnectPolicy
 import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.media.CameraTransportOperations
@@ -68,6 +70,8 @@ class FujifilmConnectionAttempt(
     val facts: CameraCompatibilityFacts,
     val plan: CameraConnectionPlan,
     val ptpInitStrategy: PtpInitStrategyID = plan.ptpInitStrategy,
+    val bleEndpointStrategy: BleEndpointStrategyID = plan.bleEndpointStrategies.firstOrNull()
+        ?: error("connection plan has no BLE endpoint strategy"),
 ) {
     fun fence() = FujifilmAttemptFence(expectedIdentity.sessionID, expectedIdentity.generation, plan.revision)
 
@@ -177,7 +181,7 @@ data class NegotiatedGalleryFunction(
     internal val engineHandle: FujifilmBackendHandle = EmptyFujifilmBackendHandle,
 ) : FujifilmAttemptBound
 
-class FujifilmEngineAttemptException(
+open class FujifilmEngineAttemptException(
     message: String,
     cause: Throwable? = null,
     partialResources: List<FujifilmConnectionResource> = emptyList(),
@@ -189,6 +193,13 @@ class FujifilmPtpInitWireException(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
+
+class FujifilmBleEndpointAttemptException(
+    val strategy: BleEndpointStrategyID,
+    message: String,
+    cause: Throwable? = null,
+    partialResources: List<FujifilmConnectionResource> = emptyList(),
+) : FujifilmEngineAttemptException(message, cause, partialResources)
 
 internal object FujifilmPtpInitWireBoundary {
     suspend fun <T> run(strategy: PtpInitStrategyID, operation: suspend () -> T): T = try {
@@ -353,6 +364,50 @@ internal object FujifilmBleStrategyDispatcher {
             ActivationStrategyID("current-baseline") -> activate()
             else -> throw FujifilmProtocolStrategyException("activation", strategy.value)
         }
+    }
+}
+
+internal object FujifilmProductionEndpointDispatcher {
+    suspend fun <T : FujifilmBackendHandle> discover(
+        strategy: BleEndpointStrategyID,
+        record: CameraVendorPairedCameraRecord,
+        directAddress: suspend (String) -> T,
+        officialScan: suspend () -> T,
+    ): T = when (strategy) {
+        BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS -> directAddress(
+            requireNotNull(record.bluetoothAddress?.takeIf { it.isNotBlank() }) {
+                "remembered direct-address attempt requires a stored Bluetooth address"
+            },
+        )
+        BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN -> officialScan()
+    }
+}
+
+internal fun productionBleEndpointTimeoutMillis(strategy: BleEndpointStrategyID): Long = when (strategy) {
+    BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS -> CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS
+    BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN -> CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS
+}
+
+internal object FujifilmProductionActivation {
+    suspend fun execute(
+        preferCompressedDownloads: Boolean,
+        write: suspend (Boolean) -> Unit,
+        awaitReady: suspend () -> Unit,
+    ) {
+        write(preferCompressedDownloads)
+        awaitReady()
+    }
+}
+
+internal object FujifilmProductionWifiHandoff {
+    suspend fun execute(
+        disconnectBle: () -> Unit,
+        delay: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+        connectWifi: suspend (Long) -> Unit,
+    ) {
+        disconnectBle()
+        delay(CameraVendorBleTransferActivationPolicy.BLUETOOTH_RELEASE_DELAY_MS)
+        connectWifi(CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS)
     }
 }
 
@@ -525,6 +580,8 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
     private val mediaSession: (CameraSessionIdentity, PtpConnection, FujifilmPrimitiveAcquired) -> FujifilmPreparedGallerySessionResult,
     private val ptpClientName: () -> String,
     private val targetPairingRecord: (String) -> CameraVendorPairedCameraRecord?,
+    private val directBluetoothDevice: (String) -> BluetoothDevice,
+    private val preferCompressedDownloads: () -> Boolean,
 ) {
     fun backend(): PrimitiveFujifilmProtocolEngineBackend =
         PrimitiveFujifilmProtocolEngineBackend(ports())
@@ -534,39 +591,69 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             val record = requireNotNull(targetPairingRecord(attempt.expectedIdentity.cameraID)) {
                 "no paired camera record for expected identity"
             }
-            require(!record.bluetoothAddress.isNullOrBlank()) {
-                "address-less pairing record cannot establish a unique BLE target"
-            }
-            val result = scanner.scanAll().first { scan ->
-                FujifilmTargetPairingRecordMatcher.matches(record, FujifilmBleAdvertisement(
-                    deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
-                    bluetoothAddress = scan.device.address,
-                ))
-            }
-            FujifilmDiscoveredEndpointResult(1, DiscoveredScanHandle(result))
+            val handle = FujifilmProductionEndpointDispatcher.discover(
+                strategy = attempt.bleEndpointStrategy,
+                record = record,
+                directAddress = { address -> DirectDeviceHandle(directBluetoothDevice(address), record) },
+                officialScan = {
+                    val result = scanner.scanAll().first { scan ->
+                        FujifilmTargetPairingRecordMatcher.matches(record, FujifilmBleAdvertisement(
+                            deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
+                            bluetoothAddress = scan.device.address,
+                        ))
+                    }
+                    DiscoveredScanHandle(result, record)
+                },
+            )
+            FujifilmDiscoveredEndpointResult(1, handle)
         },
         resolveIdentity = { handle, attempt, _ ->
-            val scan = (handle as DiscoveredScanHandle).result
-            val address = scan.device.address
+            val address = when (handle) {
+                is DirectDeviceHandle -> handle.device.address
+                is DiscoveredScanHandle -> handle.result.device.address
+                else -> error("unsupported BLE endpoint handle")
+            }
             FujifilmResolvedCameraResult(
                 cameraID = attempt.expectedIdentity.cameraID,
                 endpointDigest = endpointDigest(address),
                 compatibilityFamily = CameraCompatibilityFamilyEvidence.ExplicitUnknown(
                     "compatibility family awaits GATT evidence",
                 ),
-                handle = ResolvedScanHandle(scan, attempt.expectedIdentity.cameraID),
+                handle = ResolvedEndpointHandle(handle, attempt.expectedIdentity.cameraID),
                 identityKind = CameraResolvedIdentityKind.PROVISIONAL_FROM_PAIRING_RECORD,
             )
         },
         reconnectOrPair = { handle, attempt, acquired ->
-            val resolved = handle as ResolvedScanHandle
+            val resolved = handle as ResolvedEndpointHandle
             val resource = BleHandshakeResource(handshake, attempt.fence())
             acquired(resource)
-            FujifilmBleStrategyDispatcher.pairing(attempt.plan.pairingStrategy) {
-                handshake.performHandshake(
-                    resolved.scan,
-                    mode = CameraVendorBleHandshakeMode.RememberedGallery,
-                )
+            try {
+                FujifilmBleStrategyDispatcher.pairing(attempt.plan.pairingStrategy) {
+                    when (val endpoint = resolved.endpoint) {
+                        is DirectDeviceHandle -> handshake.performHandshake(
+                            endpoint.device,
+                            autoConnect = true,
+                            mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                        )
+                        is DiscoveredScanHandle -> handshake.performHandshake(
+                            endpoint.result,
+                            mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                        )
+                        else -> error("unsupported BLE endpoint handle")
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (attempt.bleEndpointStrategy == BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS) {
+                    throw FujifilmBleEndpointAttemptException(
+                        attempt.bleEndpointStrategy,
+                        failure.message ?: "direct BLE endpoint failed",
+                        failure,
+                        listOf(resource),
+                    )
+                }
+                throw failure
             }
             val gatt = handshake.currentGattFacts()
             val cameraID = CameraVendorCameraIdentityPolicy.cameraId(
@@ -602,8 +689,11 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
         activateWirelessGallery = { handle, attempt, _ ->
             val authorized = handle as AuthorizedWifiHandle
             FujifilmBleStrategyDispatcher.activation(attempt.plan.activationStrategy) {
-                authorized.handshake.writeTransferActivationRequest()
-                authorized.handshake.waitForTransferWifiReady()
+                FujifilmProductionActivation.execute(
+                    preferCompressedDownloads = preferCompressedDownloads(),
+                    write = authorized.handshake::writeTransferActivationRequest,
+                    awaitReady = authorized.handshake::waitForTransferWifiReady,
+                )
             }
             FujifilmCameraAccessPointResult(
                 activationAcknowledged = true,
@@ -613,12 +703,12 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
         },
         joinCameraWifi = { handle, attempt, acquired ->
             val accessPoint = handle as AccessPointHandle
-            accessPoint.handshake.disconnectForWifiHandoff()
             val resource = WifiNetworkResource(wifiConnector, attempt.fence())
             acquired(resource)
-            val network = wifiConnector.connect(
-                accessPoint.configuration,
-                timeoutMs = CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS,
+            lateinit var network: Network
+            FujifilmProductionWifiHandoff.execute(
+                disconnectBle = accessPoint.handshake::disconnectForWifiHandoff,
+                connectWifi = { timeout -> network = wifiConnector.connect(accessPoint.configuration, timeout) },
             )
             val evidence = wifiConnector.evidenceFor(accessPoint.configuration, network)
             require(evidence.exactTarget) { "WiFi Network evidence does not match the target camera" }
@@ -727,8 +817,15 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
         CameraVendorBleTransferActivationPolicy.credentialReferenceDigest(value)
 }
 
-private data class DiscoveredScanHandle(val result: ScanResult) : FujifilmBackendHandle
-private data class ResolvedScanHandle(val scan: ScanResult, val cameraID: String) : FujifilmBackendHandle
+private data class DiscoveredScanHandle(
+    val result: ScanResult,
+    val record: CameraVendorPairedCameraRecord? = null,
+) : FujifilmBackendHandle
+private data class DirectDeviceHandle(
+    val device: BluetoothDevice,
+    val record: CameraVendorPairedCameraRecord,
+) : FujifilmBackendHandle
+private data class ResolvedEndpointHandle(val endpoint: FujifilmBackendHandle, val cameraID: String) : FujifilmBackendHandle
 private data class BleHandshakeHandle(val handshake: CameraVendorBleHandshake) : FujifilmBackendHandle
 private data class AuthorizedWifiHandle(
     val handshake: CameraVendorBleHandshake,

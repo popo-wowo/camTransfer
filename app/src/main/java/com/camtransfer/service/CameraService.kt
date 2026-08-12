@@ -165,6 +165,11 @@ class CameraService(private val context: Context) {
             gallerySource = gallerySource,
             pairingRecord = pairingStore::load,
             ptpClientName = ::cameraVendorPtpClientName,
+            directBluetoothDevice = { address ->
+                (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager)
+                    .adapter.getRemoteDevice(address)
+            },
+            preferCompressedDownloads = ::preferCompressedDownloads,
         )
 
     private fun cameraVendorPtpClientName(): String {

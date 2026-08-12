@@ -13,6 +13,16 @@ data class CameraPtpInitAttempt(
     }
 }
 
+data class CameraBleEndpointAttempt(
+    val strategy: BleEndpointStrategyID,
+    val succeeded: Boolean,
+    val failureDetail: String? = null,
+) {
+    init {
+        require(succeeded || !failureDetail.isNullOrBlank()) { "failed BLE endpoint attempt needs a detail" }
+    }
+}
+
 data class CameraPlanRevisionRecord(
     val previousRevision: Int,
     val newRevision: Int,
@@ -33,6 +43,7 @@ class CameraConnectionExecutionState private constructor(
     private val evidenceByBarrier = linkedMapOf<CameraConnectionBarrier, CameraConnectionEvidence>()
     private val revisions = mutableListOf<CameraPlanRevisionRecord>()
     private val initAttempts = mutableListOf<CameraPtpInitAttempt>()
+    private val endpointAttempts = mutableListOf<CameraBleEndpointAttempt>()
 
     var plan: CameraConnectionPlan = plan
         private set
@@ -50,6 +61,19 @@ class CameraConnectionExecutionState private constructor(
         get() = revisions.toList()
     val ptpInitAttempts: List<CameraPtpInitAttempt>
         get() = initAttempts.toList()
+    val bleEndpointAttempts: List<CameraBleEndpointAttempt>
+        get() = endpointAttempts.toList()
+
+    fun recordBleEndpointAttempt(attempt: CameraBleEndpointAttempt) {
+        check(firstFailure == null) { "failed connection state is terminal" }
+        require(currentBarrier == CameraConnectionBarrier.DISCOVERING) {
+            "BLE endpoint attempts are only valid before discovery completes"
+        }
+        require(attempt.strategy in plan.bleEndpointStrategies) {
+            "BLE endpoint attempt is not allowed by the current plan"
+        }
+        endpointAttempts += attempt
+    }
 
     fun recordPtpInitAttempt(attempt: CameraPtpInitAttempt) {
         check(firstFailure == null) { "failed connection state is terminal" }
@@ -216,6 +240,7 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrap = galleryBootstrapStrategy,
     initialCatalog = initialCatalogStrategy,
     retryPolicy = retryPolicy,
+    bleEndpointStrategies = bleEndpointStrategies,
 )
 
 private fun allowedPtpInitStrategies(strategy: PtpInitStrategyID): Set<PtpInitStrategyID> =

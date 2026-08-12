@@ -14,6 +14,7 @@ import com.camtransfer.runtime.connection.CameraCompatibilityFacts
 import com.camtransfer.runtime.connection.CameraCompatibilityRegistry
 import com.camtransfer.runtime.connection.CameraCompatibilityRule
 import com.camtransfer.runtime.connection.CameraConnectionOrchestrator
+import com.camtransfer.runtime.connection.CameraConnectionRetryPolicy
 import com.camtransfer.runtime.connection.CameraConnectionStrategies
 import com.camtransfer.runtime.connection.CameraConnectionTimeoutPolicy
 import com.camtransfer.runtime.connection.CameraPairingPersistenceEvidence
@@ -27,6 +28,15 @@ import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.wifi.WifiConnector
 
+internal const val PRODUCTION_WIFI_CLEANUP_MARGIN_MS = 5_000L
+
+internal fun productionConnectionTimeoutPolicy() = CameraConnectionTimeoutPolicy(
+    15_000L,
+)
+
+internal fun productionWifiAttemptTimeoutMillis(): Long =
+    com.camtransfer.wifi.CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS + PRODUCTION_WIFI_CLEANUP_MARGIN_MS
+
 internal data class VendorWifiProductionConnectionPrimitives(
     val scanner: CameraVendorBleScanner,
     val handshake: CameraVendorBleHandshake,
@@ -35,6 +45,8 @@ internal data class VendorWifiProductionConnectionPrimitives(
     val gallerySource: PtpCameraGallerySource,
     val pairingRecord: (String) -> CameraVendorPairedCameraRecord?,
     val ptpClientName: () -> String,
+    val directBluetoothDevice: (String) -> android.bluetooth.BluetoothDevice,
+    val preferCompressedDownloads: () -> Boolean,
 )
 
 internal class VendorWifiCameraSessionFactory(
@@ -78,6 +90,8 @@ internal class VendorWifiCameraSessionFactory(
                     },
                     ptpClientName = primitives.ptpClientName,
                     targetPairingRecord = primitives.pairingRecord,
+                    directBluetoothDevice = primitives.directBluetoothDevice,
+                    preferCompressedDownloads = primitives.preferCompressedDownloads,
                 ).backend(),
             )
             val orchestrator = CameraConnectionOrchestrator(
@@ -86,53 +100,80 @@ internal class VendorWifiCameraSessionFactory(
                 generation = context.identity.generation,
                 isCurrent = { context.acceptsCallback(context.expectedCameraID) },
                 initialFacts = CameraCompatibilityFacts(bootstrap = true),
-                registry = productionRegistry(),
+                registry = productionCompatibilityRegistry(productionWifiAttemptTimeoutMillis()),
                 engine = engine,
-                timeoutPolicy = CameraConnectionTimeoutPolicy(15_000),
+                timeoutPolicy = productionConnectionTimeoutPolicy(),
             )
             CameraConnectionOrchestratorContract(orchestrator::connect)
         }
 
-        private fun productionRegistry() = CameraCompatibilityRegistry(
-            schemaVersion = 1,
-            version = 1,
-            rules = listOf(
-                CameraCompatibilityRule(
-                    id = "android-current-family-baseline",
-                    evidenceTier = CameraCompatibilityEvidenceTier.BOOTSTRAP,
-                    bootstrapOnly = true,
-                    supportStatus = CameraSupportStatus.EXPERIMENTAL,
-                    provenance = CameraRuleProvenance(
-                        source = "android-current-wire-baseline",
-                        evidence = "wire-preserving production adapters",
-                    ),
-                    strategies = CameraConnectionStrategies.baseline(),
-                ),
-                CameraCompatibilityRule(
-                    id = "android-legacy-gatt-baseline",
-                    evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
-                    requiredDiscoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
-                    supportStatus = CameraSupportStatus.EXPERIMENTAL,
-                    provenance = CameraRuleProvenance(
-                        source = "android-current-wire-baseline",
-                        evidence = "legacy pairing service capability",
-                    ),
-                    strategies = CameraConnectionStrategies.baseline(),
-                ),
-                CameraCompatibilityRule(
-                    id = "android-modern-gatt-baseline",
-                    evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
-                    requiredDiscoveredServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
-                    supportStatus = CameraSupportStatus.EXPERIMENTAL,
-                    provenance = CameraRuleProvenance(
-                        source = "android-current-wire-baseline",
-                        evidence = "modern pairing service capability",
-                    ),
-                    strategies = CameraConnectionStrategies.baseline(),
-                ),
-            ),
-        )
     }
+}
+
+internal fun productionCompatibilityRegistry(
+    wifiAttemptTimeoutMillis: Long = productionWifiAttemptTimeoutMillis(),
+): CameraCompatibilityRegistry {
+    val legacyActivationCharacteristics = setOf(
+        CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+        CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+        CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+        CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+        CameraVendorBleProfile.AP_STATE_CHAR,
+    )
+    val modernActivationCharacteristics = setOf(
+        CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+        CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+        CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+        CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+        CameraVendorBleProfile.AP_STATE_CHAR,
+    )
+    val productionStrategies = CameraConnectionStrategies.baseline().copy(
+        retryPolicy = CameraConnectionRetryPolicy.DEFAULT.copy(
+            attemptTimeoutMillisByBarrier = CameraConnectionRetryPolicy.DEFAULT.attemptTimeoutMillisByBarrier +
+                (com.camtransfer.runtime.connection.CameraConnectionBarrier.WIFI_BOUND to wifiAttemptTimeoutMillis),
+        ),
+    )
+    return CameraCompatibilityRegistry(
+        schemaVersion = 1,
+        version = 1,
+        rules = listOf(
+            CameraCompatibilityRule(
+                id = "android-current-family-baseline",
+                evidenceTier = CameraCompatibilityEvidenceTier.BOOTSTRAP,
+                bootstrapOnly = true,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance(
+                    source = "android-current-wire-baseline",
+                    evidence = "wire-preserving production adapters",
+                ),
+                strategies = productionStrategies,
+            ),
+            CameraCompatibilityRule(
+                id = "android-legacy-gatt-baseline",
+                evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+                requiredDiscoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
+                requiredDiscoveredCharacteristics = legacyActivationCharacteristics,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance(
+                    source = "android-current-wire-baseline",
+                    evidence = "legacy pairing and transfer activation capabilities",
+                ),
+                strategies = productionStrategies,
+            ),
+            CameraCompatibilityRule(
+                id = "android-modern-gatt-baseline",
+                evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
+                requiredDiscoveredServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
+                requiredDiscoveredCharacteristics = modernActivationCharacteristics,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance(
+                    source = "android-current-wire-baseline",
+                    evidence = "modern pairing and transfer activation capabilities",
+                ),
+                strategies = productionStrategies,
+            ),
+        ),
+    )
 }
 
 private data class LogicalGallerySessionResource(

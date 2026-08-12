@@ -394,4 +394,5 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrapStrategy,
     initialCatalogStrategy,
     retryPolicy,
+    bleEndpointStrategies,
 )

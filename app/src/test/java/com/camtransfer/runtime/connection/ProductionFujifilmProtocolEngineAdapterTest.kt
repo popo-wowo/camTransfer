@@ -11,6 +11,9 @@ import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.media.wifi.PRODUCTION_WIFI_CLEANUP_MARGIN_MS
+import com.camtransfer.media.wifi.productionConnectionTimeoutPolicy
+import com.camtransfer.media.wifi.productionWifiAttemptTimeoutMillis
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import java.util.UUID
 import java.net.SocketTimeoutException
@@ -22,6 +25,84 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProductionFujifilmProtocolEngineAdapterTest {
+    @Test
+    fun productionEndpointDispatcherUsesDirectAddressBeforeScanAndInvokesOnePrimitivePerAttempt() = runTest {
+        val calls = mutableListOf<String>()
+        val record = pairedRecord("camera-a", "Camera A", "AA:BB:CC:DD:EE:01")
+
+        val direct = FujifilmProductionEndpointDispatcher.discover(
+            BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
+            record,
+            directAddress = { address -> calls += "direct:$address"; Handle("direct") },
+            officialScan = { calls += "scan"; Handle("scan") },
+        )
+        val scan = FujifilmProductionEndpointDispatcher.discover(
+            BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
+            record,
+            directAddress = { address -> calls += "direct:$address"; Handle("direct") },
+            officialScan = { calls += "scan"; Handle("scan") },
+        )
+
+        assertEquals(Handle("direct"), direct)
+        assertEquals(Handle("scan"), scan)
+        assertEquals(listOf("direct:AA:BB:CC:DD:EE:01", "scan"), calls)
+    }
+
+    @Test
+    fun productionEndpointAttemptsUseDocumentedDirectAndScanTimeouts() {
+        assertEquals(
+            com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS,
+            productionBleEndpointTimeoutMillis(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS),
+        )
+        assertEquals(
+            com.camtransfer.ble.CameraVendorBleReconnectPolicy.REMEMBERED_RECONNECT_SCAN_TIMEOUT_MS,
+            productionBleEndpointTimeoutMillis(BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN),
+        )
+    }
+
+    @Test
+    fun productionWifiHandoffPreservesBleReleaseDelayAndThirtySecondJoinTimeout() = runTest {
+        val calls = mutableListOf<String>()
+
+        FujifilmProductionWifiHandoff.execute(
+            disconnectBle = { calls += "disconnect" },
+            delay = { millis -> calls += "delay:$millis" },
+            connectWifi = { timeout -> calls += "connect:$timeout" },
+        )
+
+        assertEquals(
+            listOf(
+                "disconnect",
+                "delay:${com.camtransfer.ble.CameraVendorBleTransferActivationPolicy.BLUETOOTH_RELEASE_DELAY_MS}",
+                "connect:${com.camtransfer.wifi.CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS}",
+            ),
+            calls,
+        )
+        assertTrue(
+            productionWifiAttemptTimeoutMillis() >=
+                com.camtransfer.wifi.CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS + PRODUCTION_WIFI_CLEANUP_MARGIN_MS,
+        )
+        assertEquals(15_000L, productionConnectionTimeoutPolicy().attemptTimeoutMillis)
+    }
+
+    @Test
+    fun productionActivationForwardsBothCompressedAndOriginalPreferencesToWire() = runTest {
+        val payloads = mutableListOf<ByteArray>()
+
+        for (preferCompressed in listOf(true, false)) {
+            FujifilmProductionActivation.execute(
+                preferCompressedDownloads = preferCompressed,
+                write = { preference ->
+                    payloads += com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
+                        .galleryActivationResizePayload(preference)
+                },
+                awaitReady = {},
+            )
+        }
+
+        assertEquals(listOf("01", "00"), payloads.map { it.joinToString("") { byte -> "%02x".format(byte) } })
+    }
+
     @Test
     fun targetRecordMatcherSkipsWrongFirstCameraAndAcceptsCorrectSecond() {
         val target = pairedRecord(
@@ -404,10 +485,10 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         ).readText()
 
         assertTrue(
-            productionSource.indexOf("acquired(resource)\n            FujifilmBleStrategyDispatcher.pairing") >= 0,
+            productionSource.indexOf("acquired(resource)\n            try {\n                FujifilmBleStrategyDispatcher.pairing") >= 0,
         )
         assertTrue(
-            productionSource.indexOf("acquired(resource)\n            val network = wifiConnector.connect") >= 0,
+            productionSource.indexOf("acquired(resource)\n            lateinit var network: Network") >= 0,
         )
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            val opened = ptpConnection.openTransportOnce") >= 0,

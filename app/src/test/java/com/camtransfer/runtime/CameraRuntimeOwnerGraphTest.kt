@@ -67,6 +67,15 @@ class CameraRuntimeOwnerGraphTest {
         assertTrue(factory.contains("bootstrapOnly = true"))
         assertTrue(factory.contains("CameraVendorBleProfile.LEGACY_PAIR_SERVICE"))
         assertTrue(factory.contains("CameraVendorBleProfile.MODERN_PAIR_SERVICE"))
+        listOf(
+            "IMAGE_TRANSFER_SETTING_CHAR",
+            "IMAGE_TRANSFER_SETTING_EX_CHAR",
+            "IMAGE_RESIZE_SETTING_CHAR",
+            "LAUNCH_REQUEST_CHAR",
+            "AP_STATE_CHAR",
+        ).forEach { characteristic ->
+            assertTrue("production registry misses $characteristic", factory.contains(characteristic))
+        }
         assertFalse(factory.contains("compatibilityFamily = CameraCompatibilityFamily.LEGACY"))
     }
 
