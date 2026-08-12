@@ -114,6 +114,90 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun pairAndConnectFailurePublishesSessionFailureForAttemptIdentity() = runBlocking {
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    val failure = CameraConnectionFailure(
+                        CameraConnectionFailureKind.PAIRING_REJECTED,
+                        CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                        "pair rejected",
+                    )
+                    context.publishConnectionExecution(
+                        executionSnapshot(context.identity, revision = 1).copy(firstFailure = failure),
+                    )
+                    throw IllegalStateException("connect failed")
+                }
+            }),
+            sink = NoOpSink,
+            pairNewCamera = { "camera-paired" },
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-failed", "pair"))
+
+        val failed = runtime.snapshot.value.session as CameraSessionState.Failed
+        assertEquals("camera-paired", failed.identity?.cameraID)
+        assertEquals(
+            runtime.snapshot.value.connection?.connectionSessionID,
+            failed.identity?.sessionID,
+        )
+        runtime.close()
+    }
+
+    @Test
+    fun replacingActiveSessionAcceptsNewGenerationAndIgnoresOldTerminalEvent() = runBlocking {
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, FakeOperations())
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "replace-first", "camera-a"))
+        val old = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.Connect("camera-b"), "replace-second", "camera-b"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Completed)
+        val current = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        assertEquals("camera-b", current.cameraID)
+        assertTrue(current.generation > old.generation)
+        assertEquals(
+            runtime.snapshot.value,
+            CameraRuntimeReducer.reduce(runtime.snapshot.value, CameraRuntimeEvent.Disconnected(old)),
+        )
+        runtime.close()
+    }
+
+    @Test
+    fun catalogFailureIsRecoverableAndDoesNotFailTransportSession() = runBlocking {
+        val operations = FakeOperations().apply {
+            catalogFailure = IllegalStateException("catalog unavailable")
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "catalog-failure-connect", "camera-a"))
+        val ready = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        val connection = runtime.snapshot.value.connection
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "catalog-failure", "all"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(CameraSessionState.TransportReady(ready), runtime.snapshot.value.session)
+        assertEquals(connection, runtime.snapshot.value.connection)
+        assertEquals(
+            CameraCatalogState.FailedRecoverable(ready, previous = null),
+            runtime.snapshot.value.catalog,
+        )
+        assertFalse(runtime.snapshot.value.galleryReady)
+        runtime.close()
+    }
+
+    @Test
     fun retryAfterFailedGenerationAcceptsTheRealMutationExecutionIdentity() = runBlocking {
         var attempt = 0
         val runtime = DefaultCameraSessionRuntime(
@@ -163,7 +247,10 @@ class DefaultCameraSessionRuntimeTest {
 
         assertTrue(result is CameraRuntimeCommandResult.Failed)
         assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
-        assertNull((runtime.snapshot.value.session as CameraSessionState.Failed).identity)
+        assertEquals(
+            runtime.snapshot.value.connection?.connectionSessionID,
+            (runtime.snapshot.value.session as CameraSessionState.Failed).identity?.sessionID,
+        )
         assertEquals(failure, runtime.snapshot.value.connection?.firstFailure)
         assertFalse(runtime.snapshot.value.galleryReady)
         runtime.close()
@@ -390,6 +477,7 @@ class DefaultCameraSessionRuntimeTest {
         context: CameraSessionOpenContext,
         operations: CameraTransportOperations,
     ) = CameraConnectionOrchestratorContract {
+        context.publishConnectionExecution(executionSnapshot(context.identity, revision = 1))
         PreparedCameraSession(
             identity = context.identity,
             capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
@@ -419,6 +507,7 @@ class DefaultCameraSessionRuntimeTest {
         var originalWrites = 0
         var compressedWrites = 0
         var downloadGate: CompletableDeferred<Unit>? = null
+        var catalogFailure: Throwable? = null
         lateinit var session: CameraSessionIdentity
         lateinit var media: CameraMediaReference
 
@@ -426,6 +515,7 @@ class DefaultCameraSessionRuntimeTest {
             context: CameraCommandContext,
             query: CameraCatalogQuery,
         ): CameraCatalogSnapshot {
+            catalogFailure?.let { throw it }
             session = context.session
             media = CameraMediaReference(
                 identity = CameraMediaIdentity(

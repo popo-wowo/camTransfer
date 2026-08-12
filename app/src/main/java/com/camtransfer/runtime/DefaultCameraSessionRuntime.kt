@@ -75,6 +75,7 @@ class DefaultCameraSessionRuntime(
     override val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
     private var activeDownloadJob: Job? = null
     private var activeDownloadBatchID: UUID? = null
+    private var connectionAttemptCameraID: String? = null
 
     init {
         mutation.installChildrenOwner(this)
@@ -147,7 +148,22 @@ class DefaultCameraSessionRuntime(
             CameraRuntimeCommandResult.Completed(envelope.commandID, reference)
         } catch (error: Throwable) {
             val issueID = UUID.randomUUID()
-            publish(CameraRuntimeEvent.Failed(mutation.currentSession()?.identity, issueID))
+            when (envelope.command) {
+                CameraRuntimeCommand.PairAndConnect,
+                is CameraRuntimeCommand.Connect,
+                -> connectionAttemptIdentity(envelope.command)?.let {
+                    publish(CameraRuntimeEvent.Failed(it, issueID))
+                }
+                is CameraRuntimeCommand.LoadGallery -> mutation.currentSession()?.identity?.let { session ->
+                    publish(
+                        CameraRuntimeEvent.CatalogFailedRecoverable(
+                            session = session,
+                            previous = previousCatalogIdentity(),
+                        ),
+                    )
+                }
+                else -> Unit
+            }
             journal.completeCommand(envelope.commandID, "failed:$issueID", clock())
             CameraRuntimeCommandResult.Failed(envelope.commandID, issueID, error)
         }
@@ -169,11 +185,14 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun connect(command: CameraRuntimeCommand.Connect): String {
+        prepareForNewConnection("replace-session")
+        connectionAttemptCameraID = command.cameraID
         val session = mutation.connect(command.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
             publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
         }
         catalogRuntime.beginSession(session.identity)
         publish(CameraRuntimeEvent.SessionReady(session.identity))
+        connectionAttemptCameraID = null
         return session.identity.sessionID.toString()
     }
 
@@ -259,10 +278,7 @@ class DefaultCameraSessionRuntime(
         val batch = requireNotNull(journal.findRecoverableBatch()) { "recovery offer no longer exists" }
         require(batch.batchID == batchID) { "recovery batch does not match the current offer" }
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Reconnecting(batchID)))
-        mutation.currentSession()?.let { current ->
-            publish(CameraRuntimeEvent.Disconnecting(current.identity))
-            mutation.disconnect("recovery-new-session")
-        }
+        prepareForNewConnection("recovery-new-session")
         val session = mutation.connect(batch.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
             publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
         }
@@ -380,13 +396,22 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun disconnect(command: CameraRuntimeCommand.Disconnect): String {
-        val current = mutation.currentSession()?.identity
+        val current = requireNotNull(mutation.currentSession()?.identity) { "camera session is not connected" }
         publish(CameraRuntimeEvent.Disconnecting(current))
         _gallerySession.value = null
-        current?.let { catalogRuntime.clearSession(it) }
+        catalogRuntime.clearSession(current)
         mutation.disconnect(command.reason)
-        publish(CameraRuntimeEvent.Disconnected)
+        publish(CameraRuntimeEvent.Disconnected(current))
         return "disconnected"
+    }
+
+    private suspend fun prepareForNewConnection(reason: String) {
+        val current = mutation.currentSession()?.identity ?: return
+        publish(CameraRuntimeEvent.Disconnecting(current))
+        _gallerySession.value = null
+        catalogRuntime.clearSession(current)
+        mutation.disconnect(reason)
+        publish(CameraRuntimeEvent.Disconnected(current))
     }
 
     private suspend fun discardRecovery(command: CameraRuntimeCommand.DiscardRecovery): String {
@@ -397,5 +422,27 @@ class DefaultCameraSessionRuntime(
 
     private fun publish(event: CameraRuntimeEvent) {
         _snapshot.value = CameraRuntimeReducer.reduce(_snapshot.value, event)
+    }
+
+    private fun connectionAttemptIdentity(command: CameraRuntimeCommand): CameraSessionIdentity? {
+        val execution = _snapshot.value.connection ?: return null
+        val cameraID = when (command) {
+            is CameraRuntimeCommand.Connect -> command.cameraID
+            CameraRuntimeCommand.PairAndConnect -> connectionAttemptCameraID ?: return null
+            else -> return null
+        }
+        return CameraSessionIdentity(
+            sessionID = execution.connectionSessionID,
+            cameraID = cameraID,
+            transport = CameraTransportKind.WIFI_PTP,
+            generation = execution.generation,
+        )
+    }
+
+    private fun previousCatalogIdentity(): CameraCatalogIdentity? = when (val catalog = _snapshot.value.catalog) {
+        is CameraCatalogState.Validated -> catalog.identity
+        is CameraCatalogState.PublishedGallerySnapshot -> catalog.identity
+        is CameraCatalogState.FailedRecoverable -> catalog.previous
+        else -> null
     }
 }

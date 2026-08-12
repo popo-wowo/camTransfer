@@ -13,6 +13,58 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 class CameraRuntimeSnapshotTest {
 
     @Test
+    fun oldSessionReadyAndTerminalEventsCannotOverwriteCurrentGeneration() {
+        val old = sessionIdentity(generation = 6)
+        val current = sessionIdentity(generation = 7)
+        val currentSnapshot = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.TransportReady(current),
+        )
+
+        assertEquals(
+            currentSnapshot,
+            CameraRuntimeReducer.reduce(currentSnapshot, CameraRuntimeEvent.SessionReady(old)),
+        )
+        assertEquals(
+            currentSnapshot,
+            CameraRuntimeReducer.reduce(currentSnapshot, CameraRuntimeEvent.Disconnecting(old)),
+        )
+        assertEquals(
+            currentSnapshot,
+            CameraRuntimeReducer.reduce(currentSnapshot, CameraRuntimeEvent.Disconnected(old)),
+        )
+        assertEquals(
+            currentSnapshot,
+            CameraRuntimeReducer.reduce(
+                currentSnapshot,
+                CameraRuntimeEvent.Failed(old, UUID.randomUUID()),
+            ),
+        )
+    }
+
+    @Test
+    fun oldSessionReadyCannotReplaceNewConnectingGeneration() {
+        val old = sessionIdentity(generation = 8)
+        val newGeneration = 9L
+        val current = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.Connecting(newGeneration),
+            connection = CameraConnectionExecutionSnapshot(
+                connectionSessionID = UUID.randomUUID(),
+                generation = newGeneration,
+                planID = "plan-new",
+                planRevision = 1,
+                revisionHistory = emptyList(),
+                matchedRuleID = "rule-new",
+                completedBarriers = emptySet(),
+                evidence = emptyMap(),
+                currentBarrier = CameraConnectionBarrier.DISCOVERING,
+                firstFailure = null,
+            ),
+        )
+
+        assertEquals(current, CameraRuntimeReducer.reduce(current, CameraRuntimeEvent.SessionReady(old)))
+    }
+
+    @Test
     fun connectionExecutionIsObservableWithoutGalleryReady() {
         val session = sessionIdentity(generation = 9)
         val failure = CameraConnectionFailure(
