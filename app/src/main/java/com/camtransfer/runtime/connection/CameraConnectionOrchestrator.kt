@@ -50,7 +50,9 @@ class CameraConnectionOrchestrator(
         generation = generation,
     )
     private val resources = mutableListOf<FujifilmConnectionResource>()
-    private var cleanupStarted = false
+    private val cleanupOwner = TerminalCleanupOwner { reason ->
+        if (resources.isNotEmpty()) engine.cleanup(resources.asReversed(), reason)
+    }
     private val connectStarted = AtomicBoolean(false)
 
     val executionState: CameraConnectionExecutionState
@@ -480,10 +482,7 @@ class CameraConnectionOrchestrator(
     }
 
     private suspend fun cleanupOnce(reason: String) {
-        if (cleanupStarted) return
-        if (resources.isEmpty()) return
-        cleanupStarted = true
-        engine.cleanup(resources.asReversed(), reason)
+        cleanupOwner.close(reason)
     }
 
     private fun failureKind(barrier: CameraConnectionBarrier): CameraConnectionFailureKind = when (barrier) {

@@ -13,6 +13,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.currentTime
@@ -54,6 +55,21 @@ class CameraConnectionOrchestratorTest {
         prepared.close("again")
         assertEquals(1, engine.cleanupCalls)
         assertEquals(listOf("gallery", "ptp-session", "ptp-transport", "wifi", "ble"), engine.cleanedResources)
+    }
+
+    @Test
+    fun preparedSessionFromOrchestratorCachesCleanupFailureAcrossRepeatedAndConcurrentClose() = runTest {
+        val engine = ScriptedEngine(cleanupFails = true)
+        val prepared = orchestrator(engine).connect()
+
+        val first = runCatching { prepared.close("first") }.exceptionOrNull()
+        val repeated = runCatching { prepared.close("second") }.exceptionOrNull()
+        val concurrent = List(4) { async { runCatching { prepared.close("parallel-$it") }.exceptionOrNull() } }.awaitAll()
+
+        assertTrue(first != null)
+        assertTrue(repeated === first)
+        assertTrue(concurrent.all { it === first })
+        assertEquals(1, engine.cleanupCalls)
     }
 
     @Test

@@ -1,6 +1,8 @@
 package com.camtransfer.runtime.connection
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -90,6 +92,41 @@ class FujifilmProtocolEngineContractTest {
         session.close("install-failed-again")
 
         assertEquals(1, cleanups)
+    }
+
+    @Test
+    fun preparedCleanupFailureIsStableAcrossRepeatedClose() = runTest {
+        val cleanupFailure = IllegalStateException("physical cleanup failed")
+        var attempts = 0
+        val session = PreparedCameraSession.forTesting {
+            attempts += 1
+            throw cleanupFailure
+        }
+
+        val first = runCatching { session.close("first") }.exceptionOrNull()
+        val second = runCatching { session.close("second") }.exceptionOrNull()
+
+        assertTrue(first === cleanupFailure)
+        assertTrue(second === cleanupFailure)
+        assertEquals(1, attempts)
+    }
+
+    @Test
+    fun concurrentPreparedCloseExecutesPhysicalCleanupOnceOnSuccessAndFailure() = runTest {
+        var successfulAttempts = 0
+        val successful = PreparedCameraSession.forTesting { successfulAttempts += 1 }
+        List(8) { async { successful.close("success-$it") } }.awaitAll()
+        assertEquals(1, successfulAttempts)
+
+        val cleanupFailure = IllegalStateException("concurrent cleanup failed")
+        var failedAttempts = 0
+        val failed = PreparedCameraSession.forTesting {
+            failedAttempts += 1
+            throw cleanupFailure
+        }
+        val failures = List(8) { async { runCatching { failed.close("failure-$it") }.exceptionOrNull() } }.awaitAll()
+        assertEquals(1, failedAttempts)
+        assertTrue(failures.all { it === cleanupFailure })
     }
 
     @Test

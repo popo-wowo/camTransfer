@@ -16,23 +16,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 class PreparedCameraSessionOwnership internal constructor(
-    private val cleanupOwner: SessionCleanupOwner,
+    private val cleanupOwner: TerminalCleanupOwner,
 ) {
     suspend fun close(reason: String) = cleanupOwner.close(reason)
 }
 
-internal class SessionCleanupOwner(
+internal class TerminalCleanupOwner(
     private val cleanup: suspend (String) -> Unit,
 ) {
     private val mutex = Mutex()
-    private var closed = false
+    private var terminalResult: Result<Unit>? = null
 
     suspend fun close(reason: String) {
-        mutex.withLock {
-            if (closed) return
-            cleanup(reason)
-            closed = true
+        val result = mutex.withLock {
+            terminalResult ?: runCatching { cleanup(reason) }.also { terminalResult = it }
         }
+        result.getOrThrow()
     }
 }
 
@@ -43,12 +42,12 @@ class PreparedCameraSession internal constructor(
     cleanup: suspend (String) -> Unit,
 ) {
     private val stateLock = Any()
-    private val cleanupOwner = SessionCleanupOwner(cleanup)
+    private val cleanupOwner = TerminalCleanupOwner(cleanup)
     private var transferred = false
-    private var preparedClosed = false
+    private var closeStarted = false
 
     fun transferOwnership(): PreparedCameraSessionOwnership = synchronized(stateLock) {
-        check(!preparedClosed) { "prepared session is already closed" }
+        check(!closeStarted) { "prepared session close already started" }
         check(!transferred) { "prepared session ownership was already transferred" }
         transferred = true
         PreparedCameraSessionOwnership(cleanupOwner)
@@ -56,10 +55,10 @@ class PreparedCameraSession internal constructor(
 
     suspend fun close(reason: String) {
         val shouldClose = synchronized(stateLock) {
-            if (transferred || preparedClosed) {
+            if (transferred) {
                 false
             } else {
-                preparedClosed = true
+                closeStarted = true
                 true
             }
         }
