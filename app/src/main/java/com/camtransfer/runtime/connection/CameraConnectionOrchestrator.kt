@@ -144,13 +144,6 @@ class CameraConnectionOrchestrator(
                 executionState.revisePlan(cameraOpen.functionPlan, cameraOpen.functionFacts)
             }
             val gallery = cameraOpen.gallery
-            if (gallery.identity != expectedIdentity) {
-                throw failure(
-                    CameraConnectionFailureKind.IDENTITY_MISMATCH,
-                    CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
-                    "prepared session identity does not match connection attempt",
-                )
-            }
             executionState.complete(CameraConnectionBarrier.GALLERY_SESSION_PREPARED, gallery.evidence)
             executionState.complete(
                 CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
@@ -382,6 +375,13 @@ class CameraConnectionOrchestrator(
                 ) {
                     requireInputFence(function.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
                     engine.prepareGallerySession(function, it)
+                }
+                if (gallery.identity != expectedIdentity) {
+                    throw failure(
+                        CameraConnectionFailureKind.IDENTITY_MISMATCH,
+                        CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
+                        "prepared session identity does not match connection attempt",
+                    )
                 }
                 return CameraOpenRound(
                     transport,

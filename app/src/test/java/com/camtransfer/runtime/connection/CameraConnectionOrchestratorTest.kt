@@ -595,7 +595,22 @@ class CameraConnectionOrchestratorTest {
         val failure = expectConnectionFailure { orchestrator.connect() }
 
         assertEquals(CameraConnectionFailureKind.IDENTITY_MISMATCH, failure.failure.kind)
-        assertFalse(orchestrator.executionState.completedBarriers.contains(CameraConnectionBarrier.GALLERY_SESSION_PREPARED))
+        val cameraOpenBarriers = setOf(
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+        )
+        assertTrue(orchestrator.executionState.completedBarriers.intersect(cameraOpenBarriers).isEmpty())
+        assertEquals(2, orchestrator.executionState.plan.revision)
+        assertEquals(
+            listOf(CameraPlanRevisionCheckpoint.GATT_DISCOVERY),
+            orchestrator.executionState.revisionHistory.map { it.checkpoint },
+        )
+        assertEquals(null, orchestrator.executionState.facts.successfulInit)
+        assertEquals(null, orchestrator.executionState.facts.operationTransport)
+        assertEquals(null, orchestrator.executionState.facts.functionEvidence)
         assertEquals(listOf("gallery", "ptp-session", "ptp-transport", "wifi", "ble"), engine.cleanedResources)
     }
 
