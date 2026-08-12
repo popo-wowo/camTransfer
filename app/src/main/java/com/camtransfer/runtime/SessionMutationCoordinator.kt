@@ -22,6 +22,7 @@ class SessionMutationCoordinator(
     private val sessionFactory: CameraSessionFactory,
     children: ActiveSessionChildren = ActiveSessionChildren.None,
     private val sessionIDFactory: () -> UUID = UUID::randomUUID,
+    private val activeSessionInstaller: (PreparedCameraSession) -> ActiveCameraSession = ActiveCameraSession::create,
 ) {
     private val mutationMutex = Mutex()
     private val generation = AtomicLong(0)
@@ -68,7 +69,7 @@ class SessionMutationCoordinator(
             check(prepared.identity == identity) {
                 "prepared camera session identity does not match connection mutation"
             }
-            val installed = ActiveCameraSession.create(prepared)
+            val installed = activeSessionInstaller(prepared)
             check(activeSession == null) { "active camera session must be installed atomically" }
             activeSession = installed
             prepared = null

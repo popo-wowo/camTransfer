@@ -51,12 +51,12 @@ class ActiveCameraSession private constructor(
         }
 
         internal fun create(prepared: PreparedCameraSession): ActiveCameraSession {
-            val ownership = prepared.transferOwnership()
+            val scheduler = CameraMediaScheduler(prepared.identity, prepared.capabilities, prepared.operations)
             return ActiveCameraSession(
                 identity = prepared.identity,
                 capabilities = prepared.capabilities,
-                scheduler = CameraMediaScheduler(prepared.identity, prepared.capabilities, prepared.operations),
-                physicalCleanupOwner = ownership,
+                scheduler = scheduler,
+                physicalCleanupOwner = prepared.transferOwnership(),
             )
         }
     }

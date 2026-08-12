@@ -225,6 +225,30 @@ class SessionMutationCoordinatorTest {
         assertNull(coordinator.currentSession())
     }
 
+    @Test
+    fun activeSessionConstructionFailureClosesUntransferredPreparedSessionAndFencesGeneration() = runBlocking {
+        var physicalCleanupCount = 0
+        lateinit var context: CameraSessionOpenContext
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { created ->
+                context = created
+                CameraConnectionOrchestratorContract {
+                    prepared(created.identity) { physicalCleanupCount += 1 }
+                }
+            },
+            activeSessionInstaller = { error("active session construction failed") },
+        )
+
+        val failure = runCatching {
+            coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+        }.exceptionOrNull()
+
+        assertEquals("active session construction failed", failure?.message)
+        assertEquals(1, physicalCleanupCount)
+        assertFalse(context.acceptsCallback("camera-a"))
+        assertNull(coordinator.currentSession())
+    }
+
     private fun prepared(
         identity: CameraSessionIdentity,
         operations: CameraTransportOperations = RecordingTransportOperations(),
