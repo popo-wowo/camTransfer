@@ -3,9 +3,11 @@ package com.camtransfer.runtime
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
+import com.camtransfer.runtime.connection.CameraConnectionEvidence
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
@@ -65,6 +67,35 @@ class CameraRuntimeSnapshotTest {
     }
 
     @Test
+    fun idleSnapshotRejectsExecutionFromClosedSession() {
+        val closed = sessionIdentity(generation = 10)
+        val current = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.Idle,
+            connection = null,
+        )
+        val execution = CameraConnectionExecutionSnapshot(
+            connectionSessionID = closed.sessionID,
+            generation = closed.generation,
+            planID = "closed-plan",
+            planRevision = 1,
+            revisionHistory = emptyList(),
+            matchedRuleID = "closed-rule",
+            completedBarriers = emptySet(),
+            evidence = emptyMap(),
+            currentBarrier = CameraConnectionBarrier.DISCOVERING,
+            firstFailure = null,
+        )
+
+        assertEquals(
+            current,
+            CameraRuntimeReducer.reduce(
+                current,
+                CameraRuntimeEvent.ConnectionExecutionChanged(execution, admitted = false),
+            ),
+        )
+    }
+
+    @Test
     fun connectionExecutionIsObservableWithoutGalleryReady() {
         val session = sessionIdentity(generation = 9)
         val failure = CameraConnectionFailure(
@@ -90,6 +121,60 @@ class CameraRuntimeSnapshotTest {
         assertFalse(snapshot.galleryReady)
         assertEquals(2, snapshot.connection?.planRevision)
         assertEquals(failure, snapshot.connection?.firstFailure)
+    }
+
+    @Test
+    fun connectionExecutionDefensivelyCopiesCallerCollections() {
+        val completed = mutableSetOf(
+            CameraConnectionBarrier.DISCOVERING,
+            CameraConnectionBarrier.IDENTITY_RESOLVED,
+        )
+        val evidence = mutableMapOf<CameraConnectionBarrier, CameraConnectionEvidence>(
+            CameraConnectionBarrier.DISCOVERING to CameraConnectionEvidence.DiscoveryCompleted(
+                planRevision = 1,
+                ruleId = "rule",
+                endpointCount = 1,
+            ),
+            CameraConnectionBarrier.IDENTITY_RESOLVED to CameraConnectionEvidence.IdentityResolved(
+                planRevision = 1,
+                ruleId = "rule",
+                cameraID = "camera-a",
+                bleEndpoint = com.camtransfer.runtime.connection.CameraBleEndpointEvidence("endpoint"),
+                compatibilityFamily = com.camtransfer.runtime.connection.CameraCompatibilityFamilyEvidence.ExplicitUnknown("test"),
+            ),
+        )
+        val revisions = mutableListOf<com.camtransfer.runtime.connection.CameraPlanRevisionRecord>()
+        val execution = CameraConnectionExecutionSnapshot(
+            connectionSessionID = UUID.randomUUID(),
+            generation = 1,
+            planID = "immutable-plan",
+            planRevision = 1,
+            revisionHistory = revisions,
+            matchedRuleID = "rule",
+            completedBarriers = completed,
+            evidence = evidence,
+            currentBarrier = CameraConnectionBarrier.IDENTITY_RESOLVED,
+            firstFailure = null,
+        )
+
+        completed += CameraConnectionBarrier.PAIRED_OR_RECONNECTED
+        evidence.clear()
+        revisions.clear()
+
+        assertEquals(
+            setOf(CameraConnectionBarrier.DISCOVERING, CameraConnectionBarrier.IDENTITY_RESOLVED),
+            execution.completedBarriers,
+        )
+        assertTrue(execution.evidence.containsKey(CameraConnectionBarrier.DISCOVERING))
+        assertTrue(execution.revisionHistory.isEmpty())
+        assertThrows(UnsupportedOperationException::class.java) {
+            @Suppress("UNCHECKED_CAST")
+            (execution.completedBarriers as MutableSet<CameraConnectionBarrier>) += CameraConnectionBarrier.PAIRED_OR_RECONNECTED
+        }
+        assertThrows(UnsupportedOperationException::class.java) {
+            @Suppress("UNCHECKED_CAST")
+            (execution.evidence as MutableMap<CameraConnectionBarrier, CameraConnectionEvidence>).clear()
+        }
     }
 
     @Test

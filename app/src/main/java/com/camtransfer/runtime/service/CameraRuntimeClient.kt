@@ -15,7 +15,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,14 +36,37 @@ class CameraRuntimeClient(
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private var bound = false
     private var pendingBind: CompletableDeferred<Unit>? = null
+    private var snapshotCollector: Job? = null
+    private var galleryCollector: Job? = null
+    private var collectorGeneration = 0L
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val runtimeBinder = service as CameraRuntimeService.RuntimeBinder
             binder = runtimeBinder
             bound = true
-            scope.launch { runtimeBinder.runtime.snapshot.collect { _snapshot.value = it } }
-            scope.launch { runtimeBinder.runtime.gallerySession.collect { _gallerySession.value = it } }
+            val generation = ++collectorGeneration
+            val previousSnapshotCollector = snapshotCollector
+            val previousGalleryCollector = galleryCollector
+            previousSnapshotCollector?.cancel()
+            previousGalleryCollector?.cancel()
+            snapshotCollector = null
+            galleryCollector = null
+            scope.launch {
+                previousSnapshotCollector?.cancelAndJoin()
+                previousGalleryCollector?.cancelAndJoin()
+                if (generation != collectorGeneration || binder !== runtimeBinder) return@launch
+                snapshotCollector = launch {
+                    runtimeBinder.runtime.snapshot.collect {
+                        if (generation == collectorGeneration) _snapshot.value = it
+                    }
+                }
+                galleryCollector = launch {
+                    runtimeBinder.runtime.gallerySession.collect {
+                        if (generation == collectorGeneration) _gallerySession.value = it
+                    }
+                }
+            }
             pendingBind?.complete(Unit)
             pendingBind = null
         }
@@ -49,6 +74,17 @@ class CameraRuntimeClient(
         override fun onServiceDisconnected(name: ComponentName?) {
             binder = null
             bound = false
+            collectorGeneration += 1
+            val previousSnapshotCollector = snapshotCollector
+            val previousGalleryCollector = galleryCollector
+            previousSnapshotCollector?.cancel()
+            previousGalleryCollector?.cancel()
+            snapshotCollector = null
+            galleryCollector = null
+            scope.launch {
+                previousSnapshotCollector?.cancelAndJoin()
+                previousGalleryCollector?.cancelAndJoin()
+            }
             _snapshot.value = CameraRuntimeSnapshot.initial()
             _gallerySession.value = null
         }
@@ -90,6 +126,11 @@ class CameraRuntimeClient(
         if (bound) appContext.unbindService(connection)
         bound = false
         binder = null
+        collectorGeneration += 1
+        snapshotCollector?.cancel()
+        galleryCollector?.cancel()
+        snapshotCollector = null
+        galleryCollector = null
         scope.cancel()
         controller.stopIfIdle()
     }

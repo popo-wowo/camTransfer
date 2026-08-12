@@ -55,6 +55,77 @@ class CameraRuntimeViewModelTest {
         assertFalse(Regex("LaunchedEffect\\([^)]*\\)\\s*\\{[^}]*\\.connect\\(", RegexOption.DOT_MATCHES_ALL).containsMatchIn(main))
     }
 
+    @Test
+    fun typedFirstFailureMapsToUserFacingIssueInsteadOfNull() {
+        val failure = CameraConnectionFailure(
+            CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+            "gallery bootstrap failed",
+        )
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Connecting(2),
+                connection = execution(2, CameraConnectionBarrier.GALLERY_SESSION_PREPARED, failure),
+            ),
+            hasRememberedPairing = false,
+        )
+
+        assertEquals(com.camtransfer.service.CameraConnectionFailure.GalleryLoadFailed, presentation.connectionIssue?.failure)
+    }
+
+    @Test
+    fun failedPairingStartupWithoutExecutionStillHasGenericUserAction() {
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Failed(identity = null, issueID = UUID.randomUUID()),
+            ),
+            hasRememberedPairing = false,
+        )
+
+        assertEquals(ConnectionState.ERROR, presentation.state)
+        assertEquals(com.camtransfer.service.CameraConnectionFailure.Unknown, presentation.connectionIssue?.failure)
+        assertEquals(com.camtransfer.service.CameraConnectionAction.RetryStep, presentation.connectionIssue?.primaryAction)
+    }
+
+    @Test
+    fun wifiAndPtpFailuresMapToSpecificPrimaryActions() {
+        val wifi = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Connecting(2),
+                connection = execution(
+                    2,
+                    CameraConnectionBarrier.WIFI_BOUND,
+                    CameraConnectionFailure(
+                        CameraConnectionFailureKind.WIFI_BINDING_FAILED,
+                        CameraConnectionBarrier.WIFI_BOUND,
+                        "wifi failed",
+                    ),
+                ),
+            ),
+            hasRememberedPairing = true,
+        )
+        val ptp = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Connecting(3),
+                connection = execution(
+                    3,
+                    CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+                    CameraConnectionFailure(
+                        CameraConnectionFailureKind.PTP_INIT_REJECTED,
+                        CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+                        "ptp failed",
+                    ),
+                ),
+            ),
+            hasRememberedPairing = true,
+        )
+
+        assertEquals(com.camtransfer.service.CameraConnectionFailure.WifiJoinTimeout, wifi.connectionIssue?.failure)
+        assertEquals(com.camtransfer.service.CameraConnectionAction.ConfirmWifiJoined, wifi.connectionIssue?.primaryAction)
+        assertEquals(com.camtransfer.service.CameraConnectionFailure.PtpNotReady, ptp.connectionIssue?.failure)
+        assertEquals(com.camtransfer.service.CameraConnectionAction.ResetConnection, ptp.connectionIssue?.primaryAction)
+    }
+
     private fun execution(
         generation: Long,
         barrier: CameraConnectionBarrier,

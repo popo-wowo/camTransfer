@@ -1,6 +1,7 @@
 package com.camtransfer.runtime.connection
 
 import java.util.UUID
+import java.util.Collections
 import com.camtransfer.protocol.CameraVendorPtpInitPolicy
 
 data class CameraPtpInitAttempt(
@@ -33,24 +34,101 @@ data class CameraPlanRevisionRecord(
     val newStrategies: CameraConnectionStrategies,
 )
 
-data class CameraConnectionExecutionSnapshot(
+class CameraConnectionExecutionSnapshot(
     val connectionSessionID: UUID,
     val generation: Long,
     val planID: String,
     val planRevision: Int,
-    val revisionHistory: List<CameraPlanRevisionRecord>,
+    revisionHistory: List<CameraPlanRevisionRecord>,
     val matchedRuleID: String?,
-    val completedBarriers: Set<CameraConnectionBarrier>,
-    val evidence: Map<CameraConnectionBarrier, CameraConnectionEvidence>,
+    completedBarriers: Set<CameraConnectionBarrier>,
+    evidence: Map<CameraConnectionBarrier, CameraConnectionEvidence>,
     val currentBarrier: CameraConnectionBarrier?,
     val firstFailure: CameraConnectionFailure?,
 ) {
+    val revisionHistory: List<CameraPlanRevisionRecord> =
+        Collections.unmodifiableList(revisionHistory.map { it.immutableCopy() })
+    val completedBarriers: Set<CameraConnectionBarrier> =
+        Collections.unmodifiableSet(completedBarriers.toSet())
+    val evidence: Map<CameraConnectionBarrier, CameraConnectionEvidence> =
+        Collections.unmodifiableMap(evidence.toMap())
+
     init {
         require(generation > 0) { "generation must be positive" }
         require(planID.isNotBlank()) { "plan ID must not be blank" }
         require(planRevision > 0) { "plan revision must be positive" }
     }
+
+    fun copy(
+        connectionSessionID: UUID = this.connectionSessionID,
+        generation: Long = this.generation,
+        planID: String = this.planID,
+        planRevision: Int = this.planRevision,
+        revisionHistory: List<CameraPlanRevisionRecord> = this.revisionHistory,
+        matchedRuleID: String? = this.matchedRuleID,
+        completedBarriers: Set<CameraConnectionBarrier> = this.completedBarriers,
+        evidence: Map<CameraConnectionBarrier, CameraConnectionEvidence> = this.evidence,
+        currentBarrier: CameraConnectionBarrier? = this.currentBarrier,
+        firstFailure: CameraConnectionFailure? = this.firstFailure,
+    ) = CameraConnectionExecutionSnapshot(
+        connectionSessionID,
+        generation,
+        planID,
+        planRevision,
+        revisionHistory,
+        matchedRuleID,
+        completedBarriers,
+        evidence,
+        currentBarrier,
+        firstFailure,
+    )
+
+    override fun equals(other: Any?): Boolean = other is CameraConnectionExecutionSnapshot &&
+        connectionSessionID == other.connectionSessionID &&
+        generation == other.generation &&
+        planID == other.planID &&
+        planRevision == other.planRevision &&
+        revisionHistory == other.revisionHistory &&
+        matchedRuleID == other.matchedRuleID &&
+        completedBarriers == other.completedBarriers &&
+        evidence == other.evidence &&
+        currentBarrier == other.currentBarrier &&
+        firstFailure == other.firstFailure
+
+    override fun hashCode(): Int {
+        var result = connectionSessionID.hashCode()
+        result = 31 * result + generation.hashCode()
+        result = 31 * result + planID.hashCode()
+        result = 31 * result + planRevision
+        result = 31 * result + revisionHistory.hashCode()
+        result = 31 * result + (matchedRuleID?.hashCode() ?: 0)
+        result = 31 * result + completedBarriers.hashCode()
+        result = 31 * result + evidence.hashCode()
+        result = 31 * result + (currentBarrier?.hashCode() ?: 0)
+        result = 31 * result + (firstFailure?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "CameraConnectionExecutionSnapshot(connectionSessionID=$connectionSessionID, generation=$generation, " +
+            "planID=$planID, planRevision=$planRevision, revisionHistory=$revisionHistory, " +
+            "matchedRuleID=$matchedRuleID, completedBarriers=$completedBarriers, evidence=$evidence, " +
+            "currentBarrier=$currentBarrier, firstFailure=$firstFailure)"
 }
+
+private fun CameraPlanRevisionRecord.immutableCopy() = copy(
+    previousStrategies = previousStrategies.immutableCopy(),
+    newStrategies = newStrategies.immutableCopy(),
+)
+
+private fun CameraConnectionStrategies.immutableCopy() = copy(
+    retryPolicy = retryPolicy.copy(
+        attemptTimeoutMillisByBarrier = Collections.unmodifiableMap(
+            retryPolicy.attemptTimeoutMillisByBarrier.toMap(),
+        ),
+    ),
+    bleEndpointStrategies = Collections.unmodifiableList(bleEndpointStrategies.toList()),
+)
 
 class CameraConnectionExecutionState private constructor(
     val connectionSessionID: UUID,

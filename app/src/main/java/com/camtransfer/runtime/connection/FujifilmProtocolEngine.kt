@@ -1,5 +1,6 @@
 package com.camtransfer.runtime.connection
 
+import android.annotation.SuppressLint
 import android.bluetooth.le.ScanResult
 import android.bluetooth.BluetoothDevice
 import android.net.Network
@@ -262,6 +263,18 @@ internal data class FujifilmBleAdvertisement(
     val deviceName: String?,
     val bluetoothAddress: String,
 )
+
+internal object FujifilmBleAdvertisementNameResolver {
+    fun resolve(deviceName: () -> String?, scanRecordName: String?): String? =
+        runCatching { deviceName() }.getOrNull() ?: scanRecordName
+}
+
+@SuppressLint("MissingPermission")
+private fun scanDeviceName(scan: ScanResult): String? =
+    FujifilmBleAdvertisementNameResolver.resolve(
+        deviceName = { scan.device.name },
+        scanRecordName = scan.scanRecord?.deviceName,
+    )
 
 internal object FujifilmTargetPairingRecordMatcher {
     fun matches(
@@ -674,7 +687,7 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                         scanner.scanAll().map { scan ->
                             FujifilmOfficialScanObservation(
                                 FujifilmBleAdvertisement(
-                                    deviceName = scan.device.name ?: scan.scanRecord?.deviceName,
+                                    deviceName = scanDeviceName(scan),
                                     bluetoothAddress = scan.device.address,
                                 ),
                                 scan,

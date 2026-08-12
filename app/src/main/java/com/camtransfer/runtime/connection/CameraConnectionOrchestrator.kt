@@ -840,7 +840,7 @@ class CameraConnectionOrchestrator(
 
     private fun failureKind(barrier: CameraConnectionBarrier): CameraConnectionFailureKind = when (barrier) {
         CameraConnectionBarrier.DISCOVERING,
-        -> CameraConnectionFailureKind.PTP_TRANSPORT_FAILED
+        -> CameraConnectionFailureKind.BLE_DISCOVERY_FAILED
         CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionFailureKind.IDENTITY_MISMATCH
         CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionFailureKind.PAIRING_REJECTED
         CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING

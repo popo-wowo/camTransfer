@@ -4,7 +4,10 @@ import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import java.util.UUID
 
 sealed interface CameraRuntimeEvent {
-    data class ConnectionExecutionChanged(val execution: CameraConnectionExecutionSnapshot) : CameraRuntimeEvent
+    data class ConnectionExecutionChanged(
+        val execution: CameraConnectionExecutionSnapshot,
+        val admitted: Boolean = false,
+    ) : CameraRuntimeEvent
     data class SessionReady(val identity: CameraSessionIdentity) : CameraRuntimeEvent
     data class CatalogLoading(val identity: CameraSessionIdentity, val generation: Long) : CameraRuntimeEvent
     data class CatalogValidated(val session: CameraSessionIdentity, val identity: CameraCatalogIdentity) : CameraRuntimeEvent
@@ -26,7 +29,7 @@ object CameraRuntimeReducer {
         event: CameraRuntimeEvent,
     ): CameraRuntimeSnapshot = when (event) {
         is CameraRuntimeEvent.ConnectionExecutionChanged ->
-            if (current.accepts(event.execution)) current.copy(
+            if (event.admitted && current.accepts(event.execution)) current.copy(
                 session = if (current.session is CameraSessionState.Idle ||
                     current.session is CameraSessionState.Failed ||
                     current.session is CameraSessionState.Connecting
@@ -72,7 +75,9 @@ object CameraRuntimeReducer {
         }
         is CameraRuntimeEvent.RecoveryChanged -> current.copy(recovery = event.state)
         is CameraRuntimeEvent.Failed ->
-            if (event.identity != null && current.accepts(event.identity)) current.copy(
+            if ((event.identity == null && current.session == CameraSessionState.Idle) ||
+                (event.identity != null && current.accepts(event.identity))
+            ) current.copy(
                 session = CameraSessionState.Failed(event.identity, event.issueID),
                 foregroundExecution = ForegroundExecutionState.NONE,
                 issueID = event.issueID,

@@ -17,6 +17,8 @@ import com.camtransfer.persistence.DownloadBatchJournalRecord
 import com.camtransfer.persistence.RuntimeCommandAdmission
 import com.camtransfer.persistence.RuntimeJournal
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +68,8 @@ class DefaultCameraSessionRuntime(
         ) : Message
 
         data class RecoveryOfferFound(val batchID: UUID) : Message
+        data class RuntimeEvent(val event: CameraRuntimeEvent) : Message
+        data class Fence(val completed: CompletableDeferred<Unit>) : Message
     }
 
     private val mailbox = Channel<Message>(Channel.UNLIMITED)
@@ -76,6 +80,8 @@ class DefaultCameraSessionRuntime(
     private var activeDownloadJob: Job? = null
     private var activeDownloadBatchID: UUID? = null
     private var connectionAttemptCameraID: String? = null
+    private var connectionAttemptIdentity: CameraSessionIdentity? = null
+    private var catalogAttemptPrevious: CameraCatalogIdentity? = null
 
     init {
         mutation.installChildrenOwner(this)
@@ -90,7 +96,11 @@ class DefaultCameraSessionRuntime(
     override suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult {
         val result = CompletableDeferred<CameraRuntimeCommandResult>()
         mailbox.send(Message.Submission(envelope, result))
-        return result.await()
+        val completed = result.await()
+        val fence = CompletableDeferred<Unit>()
+        mailbox.send(Message.Fence(fence))
+        fence.await()
+        return completed
     }
 
     override suspend fun cancelAndJoin(identity: CameraSessionIdentity) {
@@ -124,6 +134,8 @@ class DefaultCameraSessionRuntime(
                     publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(message.batchID)))
                 }
             }
+            is Message.RuntimeEvent -> publish(message.event)
+            is Message.Fence -> message.completed.complete(Unit)
         }
     }
 
@@ -151,14 +163,16 @@ class DefaultCameraSessionRuntime(
             when (envelope.command) {
                 CameraRuntimeCommand.PairAndConnect,
                 is CameraRuntimeCommand.Connect,
-                -> connectionAttemptIdentity(envelope.command)?.let {
-                    publish(CameraRuntimeEvent.Failed(it, issueID))
-                }
+                -> mailbox.trySend(
+                    Message.RuntimeEvent(
+                        CameraRuntimeEvent.Failed(connectionAttemptIdentity(envelope.command), issueID),
+                    ),
+                ).getOrThrow()
                 is CameraRuntimeCommand.LoadGallery -> mutation.currentSession()?.identity?.let { session ->
                     publish(
                         CameraRuntimeEvent.CatalogFailedRecoverable(
                             session = session,
-                            previous = previousCatalogIdentity(),
+                            previous = catalogAttemptPrevious,
                         ),
                     )
                 }
@@ -166,6 +180,12 @@ class DefaultCameraSessionRuntime(
             }
             journal.completeCommand(envelope.commandID, "failed:$issueID", clock())
             CameraRuntimeCommandResult.Failed(envelope.commandID, issueID, error)
+        } finally {
+            if (envelope.command is CameraRuntimeCommand.LoadGallery) catalogAttemptPrevious = null
+            if (envelope.command is CameraRuntimeCommand.Connect || envelope.command == CameraRuntimeCommand.PairAndConnect) {
+                connectionAttemptCameraID = null
+                connectionAttemptIdentity = null
+            }
         }
     }
 
@@ -187,17 +207,15 @@ class DefaultCameraSessionRuntime(
     private suspend fun connect(command: CameraRuntimeCommand.Connect): String {
         prepareForNewConnection("replace-session")
         connectionAttemptCameraID = command.cameraID
-        val session = mutation.connect(command.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
-            publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
-        }
+        val session = connectMutation(command.cameraID)
         catalogRuntime.beginSession(session.identity)
-        publish(CameraRuntimeEvent.SessionReady(session.identity))
-        connectionAttemptCameraID = null
+        mailbox.trySend(Message.RuntimeEvent(CameraRuntimeEvent.SessionReady(session.identity))).getOrThrow()
         return session.identity.sessionID.toString()
     }
 
     private suspend fun loadGallery(command: CameraRuntimeCommand.LoadGallery): String {
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
+        catalogAttemptPrevious = previousCatalogIdentity()
         val nextCatalogGeneration =
             (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
         publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextCatalogGeneration))
@@ -279,12 +297,15 @@ class DefaultCameraSessionRuntime(
         require(batch.batchID == batchID) { "recovery batch does not match the current offer" }
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Reconnecting(batchID)))
         prepareForNewConnection("recovery-new-session")
-        val session = mutation.connect(batch.cameraID, CameraTransportKind.WIFI_PTP) { _, execution ->
-            publish(CameraRuntimeEvent.ConnectionExecutionChanged(execution))
-        }
+        connectionAttemptCameraID = batch.cameraID
+        val session = connectMutation(batch.cameraID)
         catalogRuntime.beginSession(session.identity)
-        publish(CameraRuntimeEvent.SessionReady(session.identity))
-        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID)))
+        mailbox.trySend(Message.RuntimeEvent(CameraRuntimeEvent.SessionReady(session.identity))).getOrThrow()
+        connectionAttemptCameraID = null
+        connectionAttemptIdentity = null
+        mailbox.trySend(
+            Message.RuntimeEvent(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID))),
+        ).getOrThrow()
         val candidate = catalogRuntime.query(
             session.catalogGateway,
             "recovery:$batchID",
@@ -294,8 +315,12 @@ class DefaultCameraSessionRuntime(
             DownloadRecoveryPolicy.stableMediaKey(media.identity)?.let { it to media }
         }.toMap()
         val completionPolicy = DownloadCompletionPolicy.valueOf(batch.completionPolicy)
-        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID)))
-        publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID)))
+        mailbox.trySend(
+            Message.RuntimeEvent(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID))),
+        ).getOrThrow()
+        mailbox.trySend(
+            Message.RuntimeEvent(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID))),
+        ).getOrThrow()
         launchDownload(batchID, completionPolicy, recovery = true) { onAccepted ->
             downloadRuntime.resume(session.downloadGateway, batch, mediaByStableKey, sink, onAccepted)
         }
@@ -425,18 +450,29 @@ class DefaultCameraSessionRuntime(
     }
 
     private fun connectionAttemptIdentity(command: CameraRuntimeCommand): CameraSessionIdentity? {
-        val execution = _snapshot.value.connection ?: return null
         val cameraID = when (command) {
             is CameraRuntimeCommand.Connect -> command.cameraID
             CameraRuntimeCommand.PairAndConnect -> connectionAttemptCameraID ?: return null
             else -> return null
         }
-        return CameraSessionIdentity(
-            sessionID = execution.connectionSessionID,
-            cameraID = cameraID,
-            transport = CameraTransportKind.WIFI_PTP,
-            generation = execution.generation,
-        )
+        return connectionAttemptIdentity?.takeIf { it.cameraID == cameraID }
+    }
+
+    private suspend fun connectMutation(cameraID: String): com.camtransfer.media.ActiveCameraSession {
+        val attemptOpen = AtomicBoolean(true)
+        val attemptIdentity = AtomicReference<CameraSessionIdentity?>(null)
+        return try {
+            mutation.connect(cameraID, CameraTransportKind.WIFI_PTP) { identity, execution ->
+                attemptIdentity.compareAndSet(null, identity)
+                val admitted = attemptOpen.get() && attemptIdentity.get() == identity
+                mailbox.trySend(
+                    Message.RuntimeEvent(CameraRuntimeEvent.ConnectionExecutionChanged(execution, admitted)),
+                ).getOrThrow()
+            }
+        } finally {
+            attemptOpen.set(false)
+            connectionAttemptIdentity = attemptIdentity.get()
+        }
     }
 
     private fun previousCatalogIdentity(): CameraCatalogIdentity? = when (val catalog = _snapshot.value.catalog) {

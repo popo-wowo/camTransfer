@@ -16,6 +16,7 @@ import com.camtransfer.runtime.CameraSessionState
 import com.camtransfer.runtime.CameraRuntimeSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionFailure
+import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.runtime.service.CameraRuntimeClient
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraConnectionStep
@@ -51,6 +52,7 @@ data class CameraRuntimeConnectionPresentation(
     val currentBarrier: CameraConnectionBarrier?,
     val planRevision: Int?,
     val firstFailure: CameraConnectionFailure?,
+    val connectionIssue: CameraConnectionIssue?,
     val galleryReady: Boolean,
 ) {
     companion object {
@@ -60,6 +62,12 @@ data class CameraRuntimeConnectionPresentation(
         ): CameraRuntimeConnectionPresentation {
             val execution = snapshot.connection
             val failure = execution?.firstFailure
+            val issue = failure?.toConnectionIssue() ?: if (snapshot.session is CameraSessionState.Failed) {
+                CameraConnectionIssue.unknown(
+                    CameraConnectionStep.CameraPairingMode,
+                    "相机连接没有开始，请重试配对或连接。",
+                )
+            } else null
             val state = when {
                 failure != null || snapshot.session is CameraSessionState.Failed -> ConnectionState.ERROR
                 snapshot.session is CameraSessionState.TransportReady -> ConnectionState.CONNECTED
@@ -84,6 +92,7 @@ data class CameraRuntimeConnectionPresentation(
                 currentBarrier = execution?.currentBarrier,
                 planRevision = execution?.planRevision,
                 firstFailure = failure,
+                connectionIssue = issue,
                 galleryReady = snapshot.galleryReady,
             )
         }
@@ -123,6 +132,37 @@ data class CameraRuntimeConnectionPresentation(
             -> "正在建立相机会话"
             null -> "正在准备相机会话"
         }
+
+        private fun CameraConnectionFailure.toConnectionIssue(): CameraConnectionIssue = when (kind) {
+            CameraConnectionFailureKind.WIFI_BINDING_FAILED,
+            CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT,
+            -> CameraConnectionIssue.wifiJoinTimeout()
+            CameraConnectionFailureKind.PTP_TRANSPORT_FAILED,
+            CameraConnectionFailureKind.PTP_INIT_REJECTED,
+            CameraConnectionFailureKind.SESSION_NEGOTIATION_FAILED,
+            -> CameraConnectionIssue.ptpNotReady()
+            CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
+            CameraConnectionFailureKind.CATALOG_VALIDATION_FAILED,
+            -> CameraConnectionIssue.galleryLoadFailed()
+            else -> CameraConnectionIssue.unknown(barrier.toConnectionStep(), detail)
+        }
+
+        private fun CameraConnectionBarrier.toConnectionStep(): CameraConnectionStep = when (this) {
+            CameraConnectionBarrier.DISCOVERING -> CameraConnectionStep.BleScan
+            CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionStep.RegistrationConsistencyCheck
+            CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionStep.ReconnectPairedBle
+            CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionStep.TransferAuthorization
+            CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> CameraConnectionStep.ActivateCameraWifi
+            CameraConnectionBarrier.WIFI_BOUND -> CameraConnectionStep.JoinCameraWifi
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            -> CameraConnectionStep.ConnectPtp
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+            CameraConnectionBarrier.PREPARED_CAMERA_SESSION,
+            -> CameraConnectionStep.ConfirmGalleryMode
+        }
     }
 }
 
@@ -151,8 +191,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.statusText)
     val error = connectionPresentation.map { it.error }
         .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.error)
-    val connectionIssue = connectionPresentation.map<CameraRuntimeConnectionPresentation, CameraConnectionIssue?> { null }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val connectionIssue = connectionPresentation.map { it.connectionIssue }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, connectionPresentation.value.connectionIssue)
     val activeStep = connectionPresentation.map { presentation ->
         when (presentation.currentBarrier) {
             CameraConnectionBarrier.DISCOVERING -> CameraConnectionStep.BleScan

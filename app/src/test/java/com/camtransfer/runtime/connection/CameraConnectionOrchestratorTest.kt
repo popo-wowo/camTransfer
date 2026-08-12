@@ -258,12 +258,12 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
-    fun discoveryFailureUsesTransportTaxonomy() = runTest {
+    fun discoveryFailureUsesBleDiscoveryTaxonomy() = runTest {
         val orchestrator = orchestrator(ScriptedEngine(failAt = "discover"))
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.BLE_DISCOVERY_FAILED, failure.failure.kind)
         assertEquals(CameraConnectionBarrier.DISCOVERING, failure.failure.barrier)
     }
 

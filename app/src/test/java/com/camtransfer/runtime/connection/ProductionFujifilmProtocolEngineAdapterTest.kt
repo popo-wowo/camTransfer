@@ -268,6 +268,17 @@ class ProductionFujifilmProtocolEngineAdapterTest {
     }
 
     @Test
+    fun revokedBluetoothPermissionFallsBackToScanRecordName() {
+        assertEquals(
+            "Scan Record Camera",
+            FujifilmBleAdvertisementNameResolver.resolve(
+                deviceName = { throw SecurityException("permission revoked") },
+                scanRecordName = "Scan Record Camera",
+            ),
+        )
+    }
+
+    @Test
     fun targetRecordWithoutAddressRejectsAmbiguousSameNameAdvertisements() {
         val target = pairedRecord(
             cameraID = "SERIAL_CANONICAL",

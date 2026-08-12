@@ -297,6 +297,7 @@ sealed interface CameraNegotiationOutcome {
 }
 
 enum class CameraConnectionFailureKind {
+    BLE_DISCOVERY_FAILED,
     UNSUPPORTED_COMPATIBILITY,
     IDENTITY_MISMATCH,
     PAIRING_REJECTED,

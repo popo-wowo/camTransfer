@@ -31,6 +31,7 @@ import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import java.io.OutputStream
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
@@ -84,7 +85,7 @@ class DefaultCameraSessionRuntimeTest {
 
         val afterConnection = CameraRuntimeReducer.reduce(
             current,
-            CameraRuntimeEvent.ConnectionExecutionChanged(staleExecution),
+            CameraRuntimeEvent.ConnectionExecutionChanged(staleExecution, admitted = true),
         )
         val afterCatalog = CameraRuntimeReducer.reduce(
             afterConnection,
@@ -146,6 +147,24 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun pairNewCameraFailurePublishesVisibleFailureWithoutInventingSessionIdentity() = runBlocking {
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = { error("pairing startup failed") },
+        )
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-start-failed", "pair"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        val failed = runtime.snapshot.value.session as CameraSessionState.Failed
+        assertNull(failed.identity)
+        assertEquals(failed.issueID, runtime.snapshot.value.issueID)
+        runtime.close()
+    }
+
+    @Test
     fun replacingActiveSessionAcceptsNewGenerationAndIgnoresOldTerminalEvent() = runBlocking {
         val runtime = DefaultCameraSessionRuntime(
             journal,
@@ -195,6 +214,44 @@ class DefaultCameraSessionRuntimeTest {
         )
         assertFalse(runtime.snapshot.value.galleryReady)
         runtime.close()
+    }
+
+    @Test
+    fun catalogRefreshFailureRetainsPreviousPublishedIdentityAndGallerySession() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "refresh-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("first"), "refresh-first", "first"))
+        val previousGallery = requireNotNull(runtime.gallerySession.value)
+        val previousIdentity = previousGallery.snapshot.identity
+        operations.catalogFailure = IllegalStateException("refresh unavailable")
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "refresh-second", "second"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        val ready = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        assertEquals(
+            CameraCatalogState.FailedRecoverable(ready, previousIdentity),
+            runtime.snapshot.value.catalog,
+        )
+        assertTrue(previousGallery === runtime.gallerySession.value)
+        runtime.close()
+    }
+
+    @Test
+    fun connectionExecutionObserverOnlyEnqueuesMailboxEvents() {
+        val source = File("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt").readText()
+        val observerBody = source
+            .substringAfter("private suspend fun connectMutation")
+            .substringBefore("private fun previousCatalogIdentity")
+
+        assertTrue(observerBody.contains("mutation.connect"))
+        assertTrue(observerBody.contains("mailbox.trySend"))
+        assertFalse(observerBody.contains("publish("))
     }
 
     @Test
