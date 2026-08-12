@@ -261,6 +261,88 @@ internal interface FujifilmProtocolEngineBackend {
     suspend fun cleanup(resources: List<FujifilmConnectionResource>, reason: String)
 }
 
+internal typealias FujifilmPrimitiveAcquired = (FujifilmConnectionResource) -> Unit
+
+internal data class FujifilmProtocolPrimitivePorts(
+    val discover: suspend (FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmDiscoveredEndpointResult,
+    val resolveIdentity: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmResolvedCameraResult,
+    val reconnectOrPair: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmBleSessionResult,
+    val authorizeTransfer: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmTransferAuthorizationResult,
+    val activateWirelessGallery: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmCameraAccessPointResult,
+    val joinCameraWifi: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmWifiBindingResult,
+    val openPtpTransport: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmPtpTransportResult,
+    val initializePtp: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmInitializedPtpResult,
+    val openCameraSession: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmOpenCameraSessionResult,
+    val inspectGalleryFunction: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmNegotiatedGalleryFunctionResult,
+    val prepareGallerySession: suspend (FujifilmBackendHandle, FujifilmConnectionAttempt, FujifilmPrimitiveAcquired) -> FujifilmPreparedGallerySessionResult,
+    val cleanup: suspend (List<FujifilmConnectionResource>, String) -> Unit,
+)
+
+/**
+ * Concrete production backend that wires the typed Engine contract to injected Android/wire
+ * primitives. Task 5 installs the live scanner, GATT, Network and PTP owners into these ports.
+ * Every method invokes exactly one primitive; loops, timeout and retry are deliberately absent.
+ */
+internal class PrimitiveFujifilmProtocolEngineBackend(
+    private val ports: FujifilmProtocolPrimitivePorts,
+) : FujifilmProtocolEngineBackend {
+    override suspend fun discover(attempt: FujifilmConnectionAttempt): FujifilmDiscoveredEndpointResult =
+        ports.discover(attempt, attempt::acquired)
+
+    override suspend fun resolveIdentity(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmResolvedCameraResult = ports.resolveIdentity(handle, attempt, attempt::acquired)
+
+    override suspend fun reconnectOrPair(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmBleSessionResult = ports.reconnectOrPair(handle, attempt, attempt::acquired)
+
+    override suspend fun authorizeTransfer(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmTransferAuthorizationResult = ports.authorizeTransfer(handle, attempt, attempt::acquired)
+
+    override suspend fun activateWirelessGallery(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmCameraAccessPointResult = ports.activateWirelessGallery(handle, attempt, attempt::acquired)
+
+    override suspend fun joinCameraWifi(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmWifiBindingResult = ports.joinCameraWifi(handle, attempt, attempt::acquired)
+
+    override suspend fun openPtpTransport(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmPtpTransportResult = ports.openPtpTransport(handle, attempt, attempt::acquired)
+
+    override suspend fun initializePtp(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmInitializedPtpResult = ports.initializePtp(handle, attempt, attempt::acquired)
+
+    override suspend fun openCameraSession(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmOpenCameraSessionResult = ports.openCameraSession(handle, attempt, attempt::acquired)
+
+    override suspend fun inspectGalleryFunction(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmNegotiatedGalleryFunctionResult = ports.inspectGalleryFunction(handle, attempt, attempt::acquired)
+
+    override suspend fun prepareGallerySession(
+        handle: FujifilmBackendHandle,
+        attempt: FujifilmConnectionAttempt,
+    ): FujifilmPreparedGallerySessionResult = ports.prepareGallerySession(handle, attempt, attempt::acquired)
+
+    override suspend fun cleanup(resources: List<FujifilmConnectionResource>, reason: String) =
+        ports.cleanup(resources, reason)
+}
+
 internal class DefaultFujifilmProtocolEngine(
     private val backend: FujifilmProtocolEngineBackend,
 ) : FujifilmProtocolEngine {

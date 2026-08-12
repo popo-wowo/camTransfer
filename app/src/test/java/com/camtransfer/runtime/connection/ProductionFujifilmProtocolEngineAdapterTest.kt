@@ -21,6 +21,74 @@ import org.junit.Test
 
 class ProductionFujifilmProtocolEngineAdapterTest {
     @Test
+    fun concreteBackendDelegatesEveryStageToExactlyOneWirePrimitiveWithoutCatalog() = runTest {
+        val calls = mutableListOf<String>()
+        val cleanupBatches = mutableListOf<List<String>>()
+        val attempt = testAttempt()
+        val engine = DefaultFujifilmProtocolEngine(
+            PrimitiveFujifilmProtocolEngineBackend(
+                primitivePorts(calls, cleanupBatches),
+            ),
+        )
+
+        val discovered = engine.discover(attempt)
+        val resolved = engine.resolveIdentity(discovered, attempt)
+        val ble = engine.reconnectOrPair(resolved, attempt)
+        val authorization = engine.authorizeTransfer(ble, attempt)
+        val accessPoint = engine.activateWirelessGallery(authorization, attempt)
+        val wifi = engine.joinCameraWifi(accessPoint, attempt)
+        val transport = engine.openPtpTransport(wifi, attempt)
+        val initialized = engine.initializePtp(transport, attempt)
+        val session = engine.openCameraSession(initialized, attempt)
+        val function = engine.inspectGalleryFunction(session, attempt)
+        engine.prepareGallerySession(function, attempt)
+        engine.cleanup(attempt.resources().asReversed(), "complete")
+
+        assertEquals(
+            listOf(
+                "discover", "resolveIdentity", "reconnectOrPair", "authorizeTransfer",
+                "activateWirelessGallery", "joinCameraWifi", "openPtpTransport",
+                "initializePtp", "openCameraSession", "inspectGalleryFunction",
+                "prepareGallerySession", "cleanup",
+            ),
+            calls,
+        )
+        assertEquals(1, calls.groupingBy { it }.eachCount().values.maxOrNull())
+        assertEquals(
+            listOf("gallery", "ptp-session", "ptp-transport", "wifi", "ble"),
+            cleanupBatches.single(),
+        )
+        assertFalse(
+            PrimitiveFujifilmProtocolEngineBackend::class.java.declaredMethods.any {
+                it.name.contains("catalog", ignoreCase = true) || it.name.contains("loadGallery", ignoreCase = true)
+            },
+        )
+    }
+
+    @Test
+    fun concreteBackendRegistersCallbackResourceBeforePropagatingSingleAttemptFailure() = runTest {
+        val calls = mutableListOf<String>()
+        val partial = Resource("callback-ble")
+        val ports = primitivePorts(calls).copy(
+            reconnectOrPair = { _, _, acquired ->
+                calls += "reconnectOrPair"
+                acquired(partial)
+                error("gatt callback failed")
+            },
+        )
+        val backend = PrimitiveFujifilmProtocolEngineBackend(ports)
+        val attempt = testAttempt()
+
+        val failure = runCatching {
+            backend.reconnectOrPair(Handle("resolved"), attempt)
+        }.exceptionOrNull()
+
+        assertEquals("gatt callback failed", failure?.message)
+        assertEquals(listOf("reconnectOrPair"), calls)
+        assertEquals(listOf("callback-ble"), attempt.resources().map { it.resourceID })
+    }
+
+    @Test
     fun productionAdapterMapsRealBackendResultsToTypedEvidenceWithoutCatalog() = runTest {
         val backend = RecordingBackend()
         val engine = DefaultFujifilmProtocolEngine(backend)
@@ -118,6 +186,90 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             plan = plan,
         )
     }
+
+    private fun primitivePorts(
+        calls: MutableList<String>,
+        cleanupBatches: MutableList<List<String>> = mutableListOf(),
+    ) = FujifilmProtocolPrimitivePorts(
+        discover = { _, _ ->
+            calls += "discover"
+            FujifilmDiscoveredEndpointResult(1, Handle("discovery"))
+        },
+        resolveIdentity = { _, _, _ ->
+            calls += "resolveIdentity"
+            FujifilmResolvedCameraResult(
+                "camera-a", "endpoint-digest",
+                CameraCompatibilityFamilyEvidence.Known(CameraCompatibilityFamily.RED, "gatt"),
+                Handle("resolved"),
+            )
+        },
+        reconnectOrPair = { _, _, _ ->
+            calls += "reconnectOrPair"
+            FujifilmBleSessionResult(
+                "camera-a", "camera-a",
+                CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
+                setOf(UUID.fromString("123d8f06-62a1-4935-9322-833c531ee225")),
+                setOf(UUID.fromString("85b9163e-62d1-49ff-a6f5-054b4630d4a1")),
+                Handle("ble"), Resource("ble"),
+            )
+        },
+        authorizeTransfer = { _, _, _ ->
+            calls += "authorizeTransfer"
+            FujifilmTransferAuthorizationResult("ble-gatt", "sha256:${"a".repeat(64)}", Handle("authorization"))
+        },
+        activateWirelessGallery = { _, _, _ ->
+            calls += "activateWirelessGallery"
+            FujifilmCameraAccessPointResult(
+                true, CameraAccessPointTransferState.READY_TO_JOIN_WIFI, Handle("access-point"),
+            )
+        },
+        joinCameraWifi = { _, _, _ ->
+            calls += "joinCameraWifi"
+            FujifilmWifiBindingResult(
+                "CAMERA-SSID", "bssid-digest", "network-digest", "192.168.0.138",
+                true, true, Handle("wifi"), Resource("wifi"),
+            )
+        },
+        openPtpTransport = { _, _, _ ->
+            calls += "openPtpTransport"
+            FujifilmPtpTransportResult(
+                "192.168.0.1", 55740, "network-digest", true,
+                Handle("ptp-transport"), Resource("ptp-transport"),
+            )
+        },
+        initializePtp = { _, currentAttempt, _ ->
+            calls += "initializePtp"
+            FujifilmInitializedPtpResult(
+                currentAttempt.plan.ptpInitStrategy,
+                CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                Handle("initialized"),
+            )
+        },
+        openCameraSession = { _, _, _ ->
+            calls += "openCameraSession"
+            FujifilmOpenCameraSessionResult("ptp-session", Handle("session"), Resource("ptp-session"))
+        },
+        inspectGalleryFunction = { _, _, _ ->
+            calls += "inspectGalleryFunction"
+            FujifilmNegotiatedGalleryFunctionResult(
+                CameraNegotiationOutcome.Required(CameraFunctionEvidence(1u, 2u, 2u)),
+                Handle("function"),
+            )
+        },
+        prepareGallerySession = { _, currentAttempt, _ ->
+            calls += "prepareGallerySession"
+            FujifilmPreparedGallerySessionResult(
+                currentAttempt.expectedIdentity,
+                CameraMediaCapabilities.wifiPtpDefaults(),
+                NoCatalogOperations,
+                Resource("gallery"),
+            )
+        },
+        cleanup = { resources, _ ->
+            calls += "cleanup"
+            cleanupBatches += resources.map { it.resourceID }
+        },
+    )
 
     private class RecordingBackend(
         private val failAt: String? = null,
