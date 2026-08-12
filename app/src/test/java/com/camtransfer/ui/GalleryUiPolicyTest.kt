@@ -179,6 +179,31 @@ class GalleryUiPolicyTest {
     }
 
     @Test
+    fun galleryFormatProjectionUsesSharedFilterWithoutLosingExtendedStillHints() {
+        val files = listOf(
+            file(1, PtpObjectFormat.UNDEFINED, "20260813T081500")
+                .copy(formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE)),
+        )
+
+        assertEquals(
+            listOf(1),
+            GalleryUiPolicy.filteredFiles(
+                files,
+                GalleryFilterState(formats = setOf(GalleryFormatFilter.Heif)),
+                LocalDate.of(2026, 8, 13),
+            ).map { it.info.handle },
+        )
+        assertEquals(
+            listOf(1),
+            GalleryUiPolicy.filteredFiles(
+                files,
+                GalleryFilterState(formats = setOf(GalleryFormatFilter.Raw)),
+                LocalDate.of(2026, 8, 13),
+            ).map { it.info.handle },
+        )
+    }
+
+    @Test
     fun folderFilterIncludesFilesFromSelectedCameraFolders() {
         val today = LocalDate.of(2026, 5, 29)
         val files = listOf(

@@ -10,6 +10,20 @@ import org.junit.Test
 
 class CameraConnectionFlowTest {
     @Test
+    fun pairingCleanupFailureNeverReplacesThePrimaryFailure() = runBlocking {
+        val primary = IllegalStateException("primary pairing failure")
+        var cleanupAttempted = false
+
+        val preserved = CameraPairingCleanupPolicy.preservePrimaryFailure(primary) {
+            cleanupAttempted = true
+            error("cleanup failure")
+        }
+
+        assertTrue(cleanupAttempted)
+        assertTrue(primary === preserved)
+    }
+
+    @Test
     fun officialGalleryConnectionStepsFollowConfirmedProtocolOrder() {
         assertEquals(
             listOf(
@@ -169,6 +183,36 @@ class CameraConnectionFlowTest {
         assertEquals("abcdefgh1234567890", issue.wifiPassphrase)
         assertTrue(issue.detail.contains("FUJIFILM-X-T5-003B"))
         assertTrue(issue.detail.contains("abcdefgh1234567890"))
+        assertEquals(CameraConnectionAction.RetryConnection, issue.primaryAction)
+        assertTrue(issue.detail.contains("重新检测"))
+    }
+
+    @Test
+    fun pairingStartupClassifierKeepsScanAckSystemBondAndUnknownDistinct() = runBlocking {
+        val scanTimeout = runCatching {
+            kotlinx.coroutines.withTimeout(1) { kotlinx.coroutines.delay(100) }
+        }.exceptionOrNull()!!
+        val scan = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.BleScan,
+            scanTimeout,
+        )
+        val ack = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.PairingConfirmation,
+            IllegalStateException("相机端还没有完成识别号 ACK，不能确认配对"),
+        )
+        val systemBond = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.PairingConfirmation,
+            IllegalStateException("手机系统蓝牙配对还没有完成，请先确认系统配对弹窗和相机屏幕提示"),
+        )
+        val unknown = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.BleHandshake,
+            IllegalStateException("unexpected pairing failure"),
+        )
+
+        assertEquals(CameraConnectionFailure.BleScanTimeout, scan.failure)
+        assertEquals(CameraConnectionFailure.PairingAckPending, ack.failure)
+        assertEquals(CameraConnectionFailure.SystemBondPending, systemBond.failure)
+        assertEquals(CameraConnectionFailure.Unknown, unknown.failure)
     }
 
     @Test

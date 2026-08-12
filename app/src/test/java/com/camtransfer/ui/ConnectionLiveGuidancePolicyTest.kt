@@ -125,8 +125,8 @@ class ConnectionLiveGuidancePolicyTest {
 
         assertEquals(CameraConnectionAction.ConfirmCameraReady, ConnectionFailureActionPolicy.primaryAction(pairingReady))
         assertEquals("我已在相机上确认，继续", ConnectionFailureActionPolicy.primaryLabel(pairingReady))
-        assertEquals(CameraConnectionAction.ConfirmWifiJoined, ConnectionFailureActionPolicy.primaryAction(wifiReady))
-        assertEquals("手机已连上相机 Wi-Fi", ConnectionFailureActionPolicy.primaryLabel(wifiReady))
+        assertEquals(CameraConnectionAction.RetryConnection, ConnectionFailureActionPolicy.primaryAction(wifiReady))
+        assertEquals("重新检测并连接", ConnectionFailureActionPolicy.primaryLabel(wifiReady))
     }
 
     @Test

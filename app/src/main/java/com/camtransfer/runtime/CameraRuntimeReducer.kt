@@ -1,6 +1,7 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
+import com.camtransfer.service.CameraConnectionIssue
 import java.util.UUID
 
 sealed interface CameraRuntimeEvent {
@@ -20,7 +21,12 @@ sealed interface CameraRuntimeEvent {
     data class Disconnecting(val identity: CameraSessionIdentity) : CameraRuntimeEvent
     data class Disconnected(val identity: CameraSessionIdentity) : CameraRuntimeEvent
     data class RecoveryChanged(val state: CameraRecoveryState) : CameraRuntimeEvent
-    data class Failed(val identity: CameraSessionIdentity?, val issueID: UUID) : CameraRuntimeEvent
+    data class Failed(
+        val identity: CameraSessionIdentity?,
+        val issueID: UUID,
+        val startupIssue: CameraConnectionIssue? = null,
+        val newCommandAttempt: Boolean = false,
+    ) : CameraRuntimeEvent
 }
 
 object CameraRuntimeReducer {
@@ -40,6 +46,7 @@ object CameraRuntimeReducer {
                 } else current.catalog,
                 foregroundExecution = ForegroundExecutionState.CONNECTING,
                 issueID = null,
+                startupIssue = null,
             ) else current
         is CameraRuntimeEvent.SessionReady ->
             if (current.accepts(event.identity)) current.copy(
@@ -47,6 +54,7 @@ object CameraRuntimeReducer {
                 catalog = CameraCatalogState.Absent,
                 foregroundExecution = ForegroundExecutionState.CONNECTED_DEVICE,
                 issueID = null,
+                startupIssue = null,
             ) else current
         is CameraRuntimeEvent.CatalogLoading ->
             if (current.hasCurrentSession(event.identity)) current.copy(catalog = CameraCatalogState.Loading(event.identity, event.generation)) else current
@@ -75,12 +83,14 @@ object CameraRuntimeReducer {
         }
         is CameraRuntimeEvent.RecoveryChanged -> current.copy(recovery = event.state)
         is CameraRuntimeEvent.Failed ->
-            if ((event.identity == null && current.session == CameraSessionState.Idle) ||
+            if ((event.identity == null && (current.session == CameraSessionState.Idle ||
+                    current.session is CameraSessionState.Failed && event.newCommandAttempt)) ||
                 (event.identity != null && current.accepts(event.identity))
             ) current.copy(
                 session = CameraSessionState.Failed(event.identity, event.issueID),
                 foregroundExecution = ForegroundExecutionState.NONE,
                 issueID = event.issueID,
+                startupIssue = event.startupIssue,
             ) else current
     }
 }

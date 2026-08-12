@@ -16,6 +16,8 @@ import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.service.pairing.CameraPairingService
+import com.camtransfer.service.CameraConnectionIssue
+import com.camtransfer.service.CameraPairingIssueException
 import com.camtransfer.wifi.WifiConnector
 import kotlinx.coroutines.delay
 
@@ -147,6 +149,10 @@ class CameraService(private val context: Context) {
 
     internal suspend fun pairNewCameraForRuntime(): String {
         pairWithCamera()
+        throw CameraPairingIssueException(CameraConnectionIssue.pairingAckPending())
+    }
+
+    internal suspend fun confirmPairingForRuntime(): String {
         confirmPairing()
         val cameraID = requireNotNull(rememberedPairing()?.cameraId) {
             "paired camera identity was not persisted"

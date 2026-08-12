@@ -1,6 +1,7 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
+import com.camtransfer.service.CameraConnectionIssue
 import java.util.UUID
 
 sealed interface CameraSessionState {
@@ -47,7 +48,7 @@ sealed interface CameraDownloadState {
     data class Failed(val batchID: UUID, val recoverable: Boolean) : CameraDownloadState
 
     val ownsExclusiveMediaLane: Boolean
-        get() = this is Active || this is Stopping || this is Recovering
+        get() = this is Queued || this is Active || this is Stopping || this is Recovering
 }
 
 sealed interface LocalProofingState {
@@ -80,6 +81,7 @@ data class CameraRuntimeSnapshot(
     val recovery: CameraRecoveryState,
     val foregroundExecution: ForegroundExecutionState,
     val issueID: UUID?,
+    val startupIssue: CameraConnectionIssue?,
 ) {
     val galleryReady: Boolean
         get() {
@@ -99,6 +101,7 @@ data class CameraRuntimeSnapshot(
             recovery = CameraRecoveryState.None,
             foregroundExecution = ForegroundExecutionState.NONE,
             issueID = null,
+            startupIssue = null,
         )
     }
 }

@@ -266,7 +266,7 @@ internal object ConnectionFailureActionPolicy {
         when (primaryAction(issue)) {
             CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
             CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
-            CameraConnectionAction.ConfirmWifiJoined -> "手机已连上相机 Wi-Fi"
+            CameraConnectionAction.RetryConnection -> "重新检测并连接"
             CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
             CameraConnectionAction.RestartPairing -> "重新配对"
             CameraConnectionAction.ResetConnection -> "重置连接"
@@ -964,12 +964,12 @@ private fun PairedCameraSelector(
 private fun connectionActionLabel(action: CameraConnectionAction): String =
     when (action) {
         CameraConnectionAction.RetryStep -> "重试当前步骤"
+        CameraConnectionAction.RetryConnection -> "重新检测并连接"
         CameraConnectionAction.RestartPairing -> "重新配对"
         CameraConnectionAction.ResetConnection -> "重置连接"
         CameraConnectionAction.EnterGallery -> "进入相册"
         CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
         CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
-        CameraConnectionAction.ConfirmWifiJoined -> "手机已连上相机 Wi-Fi"
         CameraConnectionAction.OpenSystemBluetoothSettings -> "打开系统蓝牙"
         CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
     }
@@ -1501,6 +1501,7 @@ private fun ConnectionActions(
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1523,11 +1524,15 @@ private fun ConnectionActions(
                         when (ConnectionFailureActionPolicy.primaryAction(issue)) {
                             CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
                             CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
-                            CameraConnectionAction.ConfirmWifiJoined -> viewModel.confirmWifiJoined()
+                            CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
                             CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                             CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
                             CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
-                            else -> viewModel.retryCurrentIssue()
+                            CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
+                            CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
+                            CameraConnectionAction.OpenSystemBluetoothSettings -> {
+                                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                            }
                         }
                     },
                 )
@@ -1567,7 +1572,15 @@ private fun ConnectionActions(
                                 when (action) {
                                     CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
                                     CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
-                                    else -> viewModel.enterCameraAlbum()
+                                    CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
+                                    CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
+                                    CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
+                                    CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
+                                    CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
+                                    CameraConnectionAction.OpenSystemBluetoothSettings -> {
+                                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                    }
+                                    CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                                 }
                             },
                         )

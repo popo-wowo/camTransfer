@@ -1,14 +1,18 @@
 package com.camtransfer.runtime
 
+import com.camtransfer.catalog.CameraMediaFilterRule
+import com.camtransfer.download.DownloadCompletionPolicy
 import com.camtransfer.download.DownloadTransferMode
 import java.util.UUID
 
 enum class CameraRuntimeCommandType {
     PAIR_AND_CONNECT,
+    CONFIRM_PAIRING_AND_CONNECT,
     CONNECT,
     DISCONNECT,
     LOAD_GALLERY,
     START_MANUAL_DOWNLOAD,
+    START_QUICK_DOWNLOAD,
     PAUSE_DOWNLOAD,
     CANCEL_DOWNLOAD,
     CONFIRM_RECOVERY,
@@ -20,6 +24,10 @@ sealed interface CameraRuntimeCommand {
 
     data object PairAndConnect : CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.PAIR_AND_CONNECT
+    }
+
+    data object ConfirmPairingAndConnect : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.CONFIRM_PAIRING_AND_CONNECT
     }
 
     data class Connect(val cameraID: String) : CameraRuntimeCommand {
@@ -41,6 +49,16 @@ sealed interface CameraRuntimeCommand {
     ) : CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType =
             CameraRuntimeCommandType.START_MANUAL_DOWNLOAD
+    }
+
+    data class StartQuickDownload(
+        val batchID: UUID,
+        val cameraID: String,
+        val rule: CameraMediaFilterRule,
+        val mode: DownloadTransferMode,
+        val completionPolicy: DownloadCompletionPolicy,
+    ) : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.START_QUICK_DOWNLOAD
     }
 
     data class PauseDownload(val batchID: UUID) : CameraRuntimeCommand {

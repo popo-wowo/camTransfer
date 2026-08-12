@@ -1,5 +1,11 @@
 package com.camtransfer.ui
 
+import com.camtransfer.catalog.CameraDownloadScope
+import com.camtransfer.catalog.CameraMediaDateFilter
+import com.camtransfer.catalog.CameraMediaFilterCandidate
+import com.camtransfer.catalog.CameraMediaFilterEngine
+import com.camtransfer.catalog.CameraMediaFilterRule
+import com.camtransfer.catalog.CameraMediaFormat
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.model.TransferState
@@ -71,45 +77,26 @@ object GalleryUiPolicy {
         files: List<CameraFile>,
         state: GalleryFilterState,
         today: LocalDate,
-    ): List<CameraFile> =
-        files.filter { file ->
-            matchesDate(file, state.date, today) &&
-                matchesFormat(file, state.formats) &&
-                matchesFolder(file, state.folders)
-        }
+    ): List<CameraFile> = CameraMediaFilterEngine.filter(
+        candidates = files.map { file ->
+            CameraMediaFilterCandidate(
+                value = file,
+                formats = domainFormats(file),
+                captureDate = file.info.captureDate,
+                stableMediaKey = null,
+            )
+        },
+        rule = CameraMediaFilterRule(
+            formats = state.formats.mapTo(mutableSetOf(), ::domainFormat),
+            date = domainDate(state.date),
+            downloadScope = CameraDownloadScope.ALL,
+        ),
+        downloadedStableKeys = emptySet(),
+        today = today,
+    ).filter { matchesFolder(it, state.folders) }
 
-    fun captureDate(file: CameraFile): LocalDate? {
-        val raw = file.info.captureDate
-        if (raw.length < 8) return null
-        return runCatching {
-            LocalDate.parse(raw.take(8), DateTimeFormatter.BASIC_ISO_DATE)
-        }.getOrNull()
-    }
-
-    private fun matchesDate(file: CameraFile, date: GalleryDateFilter, today: LocalDate): Boolean {
-        val captureDay = captureDate(file) ?: return date == GalleryDateFilter.All
-        return when (date) {
-            GalleryDateFilter.All -> true
-            GalleryDateFilter.Today -> captureDay == today
-            is GalleryDateFilter.SpecificDay -> captureDay == date.day
-            is GalleryDateFilter.Range -> {
-                val start = minOf(date.start, date.end)
-                val end = maxOf(date.start, date.end)
-                captureDay in start..end
-            }
-        }
-    }
-
-    private fun matchesFormat(file: CameraFile, formats: Set<GalleryFormatFilter>): Boolean {
-        if (formats.isEmpty()) return true
-        return formats.any { format ->
-            if (file.info.format != PtpObjectFormat.UNDEFINED) {
-                matchesResolvedFormat(file, format)
-            } else {
-                matchesFormatHint(file, format)
-            }
-        }
-    }
+    fun captureDate(file: CameraFile): LocalDate? =
+        CameraMediaFilterEngine.captureDay(file.info.captureDate)
 
     private fun matchesResolvedFormat(file: CameraFile, format: GalleryFormatFilter): Boolean =
         when (format) {
@@ -130,11 +117,38 @@ object GalleryUiPolicy {
         }
 
     fun formatMatches(file: CameraFile, format: GalleryFormatFilter): Boolean =
+        domainFormat(format) in domainFormats(file)
+
+    private fun domainDate(date: GalleryDateFilter): CameraMediaDateFilter = when (date) {
+        GalleryDateFilter.All -> CameraMediaDateFilter.All
+        GalleryDateFilter.Today -> CameraMediaDateFilter.Today
+        is GalleryDateFilter.SpecificDay -> CameraMediaDateFilter.SpecificDay(date.day)
+        is GalleryDateFilter.Range -> CameraMediaDateFilter.Range(date.start, date.end)
+    }
+
+    private fun domainFormat(format: GalleryFormatFilter): CameraMediaFormat = when (format) {
+        GalleryFormatFilter.Jpg -> CameraMediaFormat.JPG
+        GalleryFormatFilter.Heif -> CameraMediaFormat.HEIF
+        GalleryFormatFilter.Raw -> CameraMediaFormat.RAW
+        GalleryFormatFilter.Video -> CameraMediaFormat.VIDEO
+    }
+
+    private fun domainFormats(file: CameraFile): Set<CameraMediaFormat> {
         if (file.info.format != PtpObjectFormat.UNDEFINED) {
-            matchesResolvedFormat(file, format)
-        } else {
-            matchesFormatHint(file, format)
+            return buildSet {
+                if (matchesResolvedFormat(file, GalleryFormatFilter.Jpg)) add(CameraMediaFormat.JPG)
+                if (matchesResolvedFormat(file, GalleryFormatFilter.Heif)) add(CameraMediaFormat.HEIF)
+                if (matchesResolvedFormat(file, GalleryFormatFilter.Raw)) add(CameraMediaFormat.RAW)
+                if (matchesResolvedFormat(file, GalleryFormatFilter.Video)) add(CameraMediaFormat.VIDEO)
+            }
         }
+        return buildSet {
+            if (matchesFormatHint(file, GalleryFormatFilter.Jpg)) add(CameraMediaFormat.JPG)
+            if (matchesFormatHint(file, GalleryFormatFilter.Heif)) add(CameraMediaFormat.HEIF)
+            if (matchesFormatHint(file, GalleryFormatFilter.Raw)) add(CameraMediaFormat.RAW)
+            if (matchesFormatHint(file, GalleryFormatFilter.Video)) add(CameraMediaFormat.VIDEO)
+        }
+    }
 
     private fun matchesFolder(file: CameraFile, folders: Set<GalleryFolderFilter>): Boolean {
         if (folders.isEmpty()) return true

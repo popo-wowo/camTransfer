@@ -77,20 +77,18 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
-    fun failedPairingStartupWithoutExecutionReturnsToPairingPreflightAction() {
+    fun failedPairingStartupUsesTypedSnapshotIssueInsteadOfGuessingFromNullIdentity() {
+        val issue = com.camtransfer.service.CameraConnectionIssue.pairingRegistrationOutOfSync("X-T5")
         val presentation = CameraRuntimeConnectionPresentation.from(
             CameraRuntimeSnapshot.initial().copy(
                 session = CameraSessionState.Failed(identity = null, issueID = UUID.randomUUID()),
+                startupIssue = issue,
             ),
             hasRememberedPairing = false,
         )
 
         assertEquals(ConnectionState.ERROR, presentation.state)
-        assertEquals(com.camtransfer.service.CameraConnectionFailure.CameraNotInPairingMode, presentation.connectionIssue?.failure)
-        assertEquals(
-            com.camtransfer.service.CameraConnectionAction.ConfirmCameraPairingMode,
-            presentation.connectionIssue?.primaryAction,
-        )
+        assertEquals(issue, presentation.connectionIssue)
     }
 
     @Test
@@ -127,7 +125,7 @@ class CameraRuntimeViewModelTest {
         )
 
         assertEquals(com.camtransfer.service.CameraConnectionFailure.WifiJoinTimeout, wifi.connectionIssue?.failure)
-        assertEquals(com.camtransfer.service.CameraConnectionAction.ConfirmWifiJoined, wifi.connectionIssue?.primaryAction)
+        assertEquals(com.camtransfer.service.CameraConnectionAction.RetryConnection, wifi.connectionIssue?.primaryAction)
         assertEquals(com.camtransfer.service.CameraConnectionFailure.PtpNotReady, ptp.connectionIssue?.failure)
         assertEquals(com.camtransfer.service.CameraConnectionAction.ResetConnection, ptp.connectionIssue?.primaryAction)
     }
@@ -221,7 +219,7 @@ class CameraRuntimeViewModelTest {
         assertTrue(viewModel.contains("submitConnect(pairWhenMissing = true)"))
         assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()"))
         assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()"))
-        assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmWifiJoined -> viewModel.confirmWifiJoined()"))
+        assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmWifiJoined"))
         assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()"))
         assertTrue(viewModel.contains(".withPairingPreflight(awaitingPreflight)"))
     }

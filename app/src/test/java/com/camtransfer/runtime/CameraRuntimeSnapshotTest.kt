@@ -11,8 +11,29 @@ import com.camtransfer.runtime.connection.CameraConnectionEvidence
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
+import com.camtransfer.service.CameraConnectionIssue
 
 class CameraRuntimeSnapshotTest {
+
+    @Test
+    fun firstTypedPairingFailureIsNotOverwrittenByLaterCleanupFailure() {
+        val first = CameraConnectionIssue.pairingAckPending()
+        val initialFailure = CameraRuntimeReducer.reduce(
+            CameraRuntimeSnapshot.initial(),
+            CameraRuntimeEvent.Failed(null, UUID.randomUUID(), first),
+        )
+
+        val afterCleanupFailure = CameraRuntimeReducer.reduce(
+            initialFailure,
+            CameraRuntimeEvent.Failed(null, UUID.randomUUID(), CameraConnectionIssue.unknown(
+                com.camtransfer.service.CameraConnectionStep.PairingConfirmation,
+                "cleanup failed",
+            )),
+        )
+
+        assertEquals(first, afterCleanupFailure.startupIssue)
+        assertEquals(initialFailure, afterCleanupFailure)
+    }
 
     @Test
     fun oldSessionReadyAndTerminalEventsCannotOverwriteCurrentGeneration() {
@@ -226,6 +247,13 @@ class CameraRuntimeSnapshotTest {
         val session = sessionIdentity(generation = 5)
         val catalog = CameraCatalogState.PublishedGallerySnapshot(catalogIdentity(session))
 
+        assertFalse(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.TransportReady(session),
+                catalog = catalog,
+                download = CameraDownloadState.Queued(batchID = UUID.randomUUID()),
+            ).galleryReady,
+        )
         assertFalse(
             CameraRuntimeSnapshot.initial().copy(
                 session = CameraSessionState.TransportReady(session),

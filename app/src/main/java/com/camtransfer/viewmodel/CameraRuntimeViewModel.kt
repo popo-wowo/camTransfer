@@ -90,9 +90,7 @@ data class CameraRuntimeConnectionPresentation(
         ): CameraRuntimeConnectionPresentation {
             val execution = snapshot.connection
             val failure = execution?.firstFailure
-            val issue = failure?.toConnectionIssue() ?: if (snapshot.session is CameraSessionState.Failed) {
-                CameraConnectionIssue.cameraPairingModeRequired()
-            } else null
+            val issue = failure?.toConnectionIssue() ?: snapshot.startupIssue
             val state = when {
                 failure != null || snapshot.session is CameraSessionState.Failed -> ConnectionState.ERROR
                 snapshot.session is CameraSessionState.TransportReady -> ConnectionState.CONNECTED
@@ -325,8 +323,13 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { runCommandFlow(pairWhenMissing = false) }
     }
 
-    fun confirmCameraPairingSucceeded() = enterCameraAlbum()
-    fun confirmWifiJoined() = enterCameraAlbum()
+    fun confirmCameraPairingSucceeded() {
+        viewModelScope.launch {
+            runConnectAndLoadGallery(CameraRuntimeCommand.ConfirmPairingAndConnect)
+        }
+    }
+
+    fun retryConnection() = enterCameraAlbum()
     fun retryCurrentIssue() = enterCameraAlbum()
 
     fun disconnect() {
@@ -458,6 +461,10 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             val cameraID = _selectedCameraId.value ?: pairingStore.load()?.cameraId
             if (cameraID == null) CameraRuntimeCommand.PairAndConnect else CameraRuntimeCommand.Connect(cameraID)
         }
+        runConnectAndLoadGallery(connectCommand)
+    }
+
+    private suspend fun runConnectAndLoadGallery(connectCommand: CameraRuntimeCommand) {
         val connectResult = client.send(
             connectCommand,
             idempotencyKey = "connect:${UUID.randomUUID()}",

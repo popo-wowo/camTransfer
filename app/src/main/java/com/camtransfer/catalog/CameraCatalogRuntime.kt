@@ -96,6 +96,12 @@ class CameraCatalogRuntime(
             }
         }
 
+    suspend fun revokePublishedGallery(identity: CameraCatalogIdentity): Boolean = mutex.withLock {
+        if (_publishedGallery.value?.identity != identity) return@withLock false
+        _publishedGallery.value = null
+        true
+    }
+
     fun isCurrentPublished(identity: CameraCatalogIdentity): Boolean =
         _publishedGallery.value?.identity == identity
 

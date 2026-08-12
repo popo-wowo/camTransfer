@@ -93,6 +93,22 @@ class CameraCatalogRuntimeTest {
         assertEquals(first.identity.catalogGeneration + 1, second.identity.catalogGeneration)
     }
 
+    @Test
+    fun revokingPublishedGalleryImmediatelyMakesHeldIdentityStale() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val published = runtime.installGallerySnapshot(runtime.query(gateway, "all"))
+
+        runtime.revokePublishedGallery(published.identity)
+
+        assertFalse(runtime.isCurrentPublished(published.identity))
+        assertNull(runtime.publishedGallery.value)
+    }
+
     private class FakeCatalogGateway(
         override val identity: CameraSessionIdentity,
         private val query: suspend (CameraCatalogQuery) -> CameraCatalogSnapshot,
