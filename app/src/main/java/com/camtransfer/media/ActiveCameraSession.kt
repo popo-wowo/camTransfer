@@ -8,6 +8,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal fun interface ActiveSessionInstallProbe {
+    fun afterOwnershipTransfer()
+
+    companion object {
+        val None = ActiveSessionInstallProbe { }
+    }
+}
+
 class ActiveCameraSession private constructor(
     val identity: CameraSessionIdentity,
     val capabilities: CameraMediaCapabilities,
@@ -19,25 +27,28 @@ class ActiveCameraSession private constructor(
     val downloadGateway: DownloadMediaGateway = scheduler.downloadGateway
 
     private val closeMutex = Mutex()
-    private var closeOutcome: PhysicalCleanupOutcome? = null
+    private var closeResult: Result<PhysicalCleanupOutcome>? = null
 
     suspend fun close(reason: String): PhysicalCleanupOutcome = closeMutex.withLock {
-        closeOutcome ?: withContext(NonCancellable) {
-            var operationsOutcome: PhysicalCleanupOutcome? = null
-            var operationsFailure: Throwable? = null
-            try {
-                operationsOutcome = scheduler.close(reason)
-            } catch (failure: Throwable) {
-                operationsFailure = failure
+        val terminal = closeResult ?: runCatching {
+            withContext(NonCancellable) {
+                var operationsOutcome: PhysicalCleanupOutcome? = null
+                var operationsFailure: Throwable? = null
+                try {
+                    operationsOutcome = scheduler.close(reason)
+                } catch (failure: Throwable) {
+                    operationsFailure = failure
+                }
+                try {
+                    physicalCleanupOwner?.close(reason)
+                } catch (cleanupFailure: Throwable) {
+                    operationsFailure?.addSuppressed(cleanupFailure) ?: throw cleanupFailure
+                }
+                operationsFailure?.let { throw it }
+                requireNotNull(operationsOutcome)
             }
-            try {
-                physicalCleanupOwner?.close(reason)
-            } catch (cleanupFailure: Throwable) {
-                operationsFailure?.addSuppressed(cleanupFailure) ?: throw cleanupFailure
-            }
-            operationsFailure?.let { throw it }
-            requireNotNull(operationsOutcome).also { closeOutcome = it }
-        }
+        }.also { closeResult = it }
+        terminal.getOrThrow()
     }
 
     companion object {
@@ -50,14 +61,28 @@ class ActiveCameraSession private constructor(
             return ActiveCameraSession(identity, capabilities, scheduler, physicalCleanupOwner = null)
         }
 
-        internal fun create(prepared: PreparedCameraSession): ActiveCameraSession {
+        internal suspend fun create(
+            prepared: PreparedCameraSession,
+            installProbe: ActiveSessionInstallProbe = ActiveSessionInstallProbe.None,
+        ): ActiveCameraSession {
             val scheduler = CameraMediaScheduler(prepared.identity, prepared.capabilities, prepared.operations)
-            return ActiveCameraSession(
-                identity = prepared.identity,
-                capabilities = prepared.capabilities,
-                scheduler = scheduler,
-                physicalCleanupOwner = prepared.transferOwnership(),
-            )
+            val ownership = prepared.transferOwnership()
+            return try {
+                installProbe.afterOwnershipTransfer()
+                ActiveCameraSession(
+                    identity = prepared.identity,
+                    capabilities = prepared.capabilities,
+                    scheduler = scheduler,
+                    physicalCleanupOwner = ownership,
+                )
+            } catch (failure: Throwable) {
+                try {
+                    withContext(NonCancellable) { ownership.close("active-session-install-failed") }
+                } catch (cleanupFailure: Throwable) {
+                    failure.addSuppressed(cleanupFailure)
+                }
+                throw failure
+            }
         }
     }
 }

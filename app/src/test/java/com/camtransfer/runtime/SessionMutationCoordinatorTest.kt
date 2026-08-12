@@ -9,10 +9,12 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.media.ActiveSessionInstallProbe
 import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -226,27 +228,58 @@ class SessionMutationCoordinatorTest {
     }
 
     @Test
-    fun activeSessionConstructionFailureClosesUntransferredPreparedSessionAndFencesGeneration() = runBlocking {
+    fun failureAfterOwnershipTransferRollsBackExactlyOnceAndFencesGeneration() = runBlocking {
         var physicalCleanupCount = 0
         lateinit var context: CameraSessionOpenContext
-        val coordinator = SessionMutationCoordinator(
+        val coordinator = SessionMutationCoordinator.forTesting(
             sessionFactory = CameraSessionFactory { created ->
                 context = created
                 CameraConnectionOrchestratorContract {
                     prepared(created.identity) { physicalCleanupCount += 1 }
                 }
             },
-            activeSessionInstaller = { error("active session construction failed") },
+            activeSessionInstallProbe = ActiveSessionInstallProbe {
+                error("post-transfer installation failed")
+            },
         )
 
         val failure = runCatching {
             coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
         }.exceptionOrNull()
 
-        assertEquals("active session construction failed", failure?.message)
+        assertEquals("post-transfer installation failed", failure?.message)
         assertEquals(1, physicalCleanupCount)
         assertFalse(context.acceptsCallback("camera-a"))
         assertNull(coordinator.currentSession())
+    }
+
+    @Test
+    fun repeatedAndConcurrentCloseAfterOperationsFailureRunsTerminalCleanupOnlyOnce() = runBlocking {
+        var physicalCleanupCount = 0
+        val operations = RecordingTransportOperations(
+            closeFailure = IllegalStateException("operations close failed"),
+        )
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { context ->
+                CameraConnectionOrchestratorContract {
+                    prepared(context.identity, operations) { physicalCleanupCount += 1 }
+                }
+            },
+        )
+        val session = coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+
+        val failures = listOf(
+            async { runCatching { session.close("first") }.exceptionOrNull() },
+            async { runCatching { session.close("second") }.exceptionOrNull() },
+        ).awaitAll()
+        val repeated = runCatching { session.close("third") }.exceptionOrNull()
+
+        assertEquals(listOf("operations close failed", "operations close failed"), failures.map { it?.message })
+        assertEquals("operations close failed", repeated?.message)
+        assertSame(failures[0], failures[1])
+        assertSame(failures[0], repeated)
+        assertEquals(1, operations.closeCount)
+        assertEquals(1, physicalCleanupCount)
     }
 
     private fun prepared(

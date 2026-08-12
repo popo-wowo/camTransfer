@@ -1,6 +1,7 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.media.ActiveCameraSession
+import com.camtransfer.media.ActiveSessionInstallProbe
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.runtime.connection.PreparedCameraSession
 import java.util.UUID
@@ -18,11 +19,11 @@ fun interface ActiveSessionChildren {
     }
 }
 
-class SessionMutationCoordinator(
+class SessionMutationCoordinator private constructor(
     private val sessionFactory: CameraSessionFactory,
-    children: ActiveSessionChildren = ActiveSessionChildren.None,
+    children: ActiveSessionChildren,
     private val sessionIDFactory: () -> UUID = UUID::randomUUID,
-    private val activeSessionInstaller: (PreparedCameraSession) -> ActiveCameraSession = ActiveCameraSession::create,
+    private val activeSessionInstallProbe: ActiveSessionInstallProbe,
 ) {
     private val mutationMutex = Mutex()
     private val generation = AtomicLong(0)
@@ -32,6 +33,12 @@ class SessionMutationCoordinator(
     @Volatile
     private var activeSession: ActiveCameraSession? = null
     private var lastTermination: PhysicalCleanupOutcome = PhysicalCleanupOutcome.CLOSED
+
+    constructor(
+        sessionFactory: CameraSessionFactory,
+        children: ActiveSessionChildren = ActiveSessionChildren.None,
+        sessionIDFactory: () -> UUID = UUID::randomUUID,
+    ) : this(sessionFactory, children, sessionIDFactory, ActiveSessionInstallProbe.None)
 
     fun currentSession(): ActiveCameraSession? = activeSession
 
@@ -69,7 +76,7 @@ class SessionMutationCoordinator(
             check(prepared.identity == identity) {
                 "prepared camera session identity does not match connection mutation"
             }
-            val installed = activeSessionInstaller(prepared)
+            val installed = ActiveCameraSession.create(prepared, activeSessionInstallProbe)
             check(activeSession == null) { "active camera session must be installed atomically" }
             activeSession = installed
             prepared = null
@@ -118,5 +125,19 @@ class SessionMutationCoordinator(
         } finally {
             if (activeSession === session) activeSession = null
         }
+    }
+
+    companion object {
+        internal fun forTesting(
+            sessionFactory: CameraSessionFactory,
+            children: ActiveSessionChildren = ActiveSessionChildren.None,
+            sessionIDFactory: () -> UUID = UUID::randomUUID,
+            activeSessionInstallProbe: ActiveSessionInstallProbe,
+        ): SessionMutationCoordinator = SessionMutationCoordinator(
+            sessionFactory,
+            children,
+            sessionIDFactory,
+            activeSessionInstallProbe,
+        )
     }
 }
