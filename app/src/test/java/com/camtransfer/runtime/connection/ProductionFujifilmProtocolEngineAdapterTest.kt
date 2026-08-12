@@ -21,6 +21,18 @@ import org.junit.Test
 
 class ProductionFujifilmProtocolEngineAdapterTest {
     @Test
+    fun productionFactoryIsBackedByConcreteBleWifiAndPtpAdapters() {
+        val parameterTypes = FujifilmProductionProtocolPrimitiveFactory::class.java.constructors
+            .single()
+            .parameterTypes
+            .map { it.simpleName }
+
+        assertTrue(parameterTypes.contains("CameraVendorBleScanner"))
+        assertTrue(parameterTypes.contains("CameraVendorBleHandshake"))
+        assertTrue(parameterTypes.contains("WifiConnector"))
+        assertTrue(parameterTypes.contains("PtpConnection"))
+    }
+    @Test
     fun concreteBackendDelegatesEveryStageToExactlyOneWirePrimitiveWithoutCatalog() = runTest {
         val calls = mutableListOf<String>()
         val cleanupBatches = mutableListOf<List<String>>()
@@ -86,6 +98,26 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertEquals("gatt callback failed", failure?.message)
         assertEquals(listOf("reconnectOrPair"), calls)
         assertEquals(listOf("callback-ble"), attempt.resources().map { it.resourceID })
+    }
+
+    @Test
+    fun productionWireResourcesAreRegisteredBeforeTheirPrimitiveCanFail() {
+        val productionSource = java.io.File(
+            "src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt",
+        ).readText()
+
+        assertTrue(
+            productionSource.indexOf("acquired(resource)\n            handshake.performHandshake") >= 0,
+        )
+        assertTrue(
+            productionSource.indexOf("acquired(resource)\n            val network = wifiConnector.connect") >= 0,
+        )
+        assertTrue(
+            productionSource.indexOf("acquired(resource)\n            val opened = ptpConnection.openTransportOnce") >= 0,
+        )
+        assertTrue(
+            productionSource.indexOf("acquired(resource)\n            val response = connection.openSessionOnce") >= 0,
+        )
     }
 
     @Test

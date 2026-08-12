@@ -39,6 +39,13 @@ data class PtpInitAcknowledgement(
     val connectionNumber: Int,
 )
 
+data class CameraVendorFunctionInspection(
+    val functionMode: UInt?,
+    val firstFunctionVersion: UInt?,
+    val cameraFunctionVersion: UInt?,
+    val selectedFunctionVersion: UInt,
+)
+
 class PtpConnection {
     private var cmdSocket: Socket? = null
     private var transactionId = 0
@@ -156,7 +163,8 @@ class PtpConnection {
     }
 
     suspend fun confirmCameraVendorGalleryMode() {
-        performOfficialImageViewModeSetup()
+        val inspection = inspectCameraVendorGalleryFunctionOnce()
+        bootstrapCameraVendorGallerySessionOnce(inspection)
         sessionOpen = true
     }
 
@@ -262,12 +270,12 @@ class PtpConnection {
         specifiedObjectHandlesByFormatMask = emptyMap()
     }
 
-    private suspend fun performOfficialImageViewModeSetup() {
+    suspend fun inspectCameraVendorGalleryFunctionOnce(): CameraVendorFunctionInspection {
         readDevicePropertyForDiagnostic(
             label = "Gallery setup D212 before DF01 set",
             code = CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT,
         )
-        readDevicePropertyForDiagnostic(
+        val functionModeData = readDevicePropertyForDiagnostic(
             label = "Gallery setup DF01 current client state",
             code = CameraVendorDevicePropCode.INIT_SEQUENCE,
         )
@@ -291,19 +299,32 @@ class PtpConnection {
         )
         val functionVersion = CameraVendorOfficialGalleryStartupPolicy.functionVersion(secondFunctionVersionData)
         val officialFunctionVersion = CameraVendorOfficialGalleryStartupPolicy.REMOTE_PHOTO_VIEW_EX_FUNCTION_VERSION
+        return CameraVendorFunctionInspection(
+            functionMode = functionModeData.littleEndianUInt16OrNull()?.toUInt(),
+            firstFunctionVersion = firstFunctionVersion.toUInt(),
+            cameraFunctionVersion = functionVersion.toUInt(),
+            selectedFunctionVersion = officialFunctionVersion.toUInt(),
+        )
+    }
+
+    suspend fun bootstrapCameraVendorGallerySessionOnce(
+        inspection: CameraVendorFunctionInspection,
+    ): CameraVendorFunctionInspection {
         Log.d(
             TAG,
             "Gallery setup DF28 writing official function version " +
-                "first=$firstFunctionVersion second=$functionVersion write=$officialFunctionVersion",
+                "first=${inspection.firstFunctionVersion} second=${inspection.cameraFunctionVersion} " +
+                "write=${inspection.selectedFunctionVersion}",
         )
         setDevicePropertyUInt32(
             CameraVendorDevicePropCode.REFERENCE_APP_IMAGE_HOST,
-            officialFunctionVersion,
+            inspection.selectedFunctionVersion.toInt(),
         )
         readDevicePropertyForDiagnostic(
             label = "Gallery setup D244 after DF28 set",
             code = CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_ACCESS_STATE,
         )
+        return inspection
     }
 
     suspend fun loadCameraVendorGalleryObjectHandles() {
@@ -772,6 +793,11 @@ class PtpConnection {
 
     private fun littleEndianUInt16(value: Int): ByteArray =
         ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(value.toShort()).array()
+
+    private fun ByteArray.littleEndianUInt16OrNull(): Int? =
+        takeIf { size >= 2 }?.let {
+            ByteBuffer.wrap(it, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+        }
 
     private fun littleEndianUInt32(value: Int): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()

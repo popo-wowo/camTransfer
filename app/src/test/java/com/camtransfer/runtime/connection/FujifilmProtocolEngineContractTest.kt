@@ -275,6 +275,31 @@ class FujifilmProtocolEngineContractTest {
     }
 
     @Test
+    fun repeatedRegistrationOfTheSamePhysicalResourceIsIdempotent() {
+        val attempt = testAttempt()
+        val resource = TestConnectionResource("same-resource")
+
+        attempt.acquired(resource)
+        attempt.acquired(resource)
+
+        assertEquals(listOf("same-resource"), attempt.resources().map { it.resourceID })
+    }
+
+    @Test
+    fun cleanupKeepsLogicalResourcesButClosesEachPhysicalOwnerOnce() {
+        val resources = listOf(
+            TestConnectionResource("ptp-session", "ptp-owner"),
+            TestConnectionResource("ptp-transport", "ptp-owner"),
+            TestConnectionResource("wifi", "wifi-owner"),
+        )
+
+        assertEquals(
+            listOf("ptp-session", "wifi"),
+            resources.distinctPhysicalResourcesForCleanup().map { it.resourceID },
+        )
+    }
+
+    @Test
     fun inputFenceValidatorRejectsForeignSessionAndGenerationButAllowsOldPlanRevision() {
         val expected = com.camtransfer.runtime.CameraSessionIdentity(
             UUID.fromString("00000000-0000-0000-0000-000000000333"),
@@ -326,5 +351,8 @@ class FujifilmProtocolEngineContractTest {
         return FujifilmConnectionAttempt(identity, CameraCompatibilityFacts(), plan)
     }
 
-    private data class TestConnectionResource(override val resourceID: String) : FujifilmConnectionResource
+    private data class TestConnectionResource(
+        override val resourceID: String,
+        override val physicalOwnerID: String = resourceID,
+    ) : FujifilmConnectionResource
 }

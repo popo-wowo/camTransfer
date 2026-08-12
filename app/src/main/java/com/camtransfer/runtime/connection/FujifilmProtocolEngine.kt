@@ -1,9 +1,24 @@
 package com.camtransfer.runtime.connection
 
+import android.bluetooth.le.ScanResult
+import android.net.Network
+import com.camtransfer.ble.CameraVendorBleHandshake
+import com.camtransfer.ble.CameraVendorBleHandshakeMode
+import com.camtransfer.ble.CameraVendorBleScanner
+import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.media.CameraTransportOperations
+import com.camtransfer.protocol.CameraVendorConst
+import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
+import com.camtransfer.protocol.CameraVendorPtpInitPolicy
+import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.service.CameraVendorCameraIdentityPolicy
+import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
+import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
+import com.camtransfer.wifi.WifiConnector
 import java.util.UUID
+import kotlinx.coroutines.flow.first
 
 data class FujifilmAttemptFence(
     val connectionSessionID: UUID,
@@ -55,7 +70,11 @@ class FujifilmConnectionAttempt(
 
     fun acquired(resource: FujifilmConnectionResource) {
         require(resource.resourceID.isNotBlank()) { "connection resource ID must not be blank" }
-        synchronized(acquiredResources) { acquiredResources += resource }
+        synchronized(acquiredResources) {
+            if (acquiredResources.none { it.resourceID == resource.resourceID }) {
+                acquiredResources += resource
+            }
+        }
     }
 
     internal fun resources(): List<FujifilmConnectionResource> =
@@ -64,7 +83,11 @@ class FujifilmConnectionAttempt(
 
 interface FujifilmConnectionResource {
     val resourceID: String
+    val physicalOwnerID: String get() = resourceID
 }
+
+internal fun List<FujifilmConnectionResource>.distinctPhysicalResourcesForCleanup(): List<FujifilmConnectionResource> =
+    distinctBy { it.physicalOwnerID }
 
 data class DiscoveredEndpoint(
     override val fence: FujifilmAttemptFence,
@@ -341,6 +364,242 @@ internal class PrimitiveFujifilmProtocolEngineBackend(
 
     override suspend fun cleanup(resources: List<FujifilmConnectionResource>, reason: String) =
         ports.cleanup(resources, reason)
+}
+
+internal class FujifilmProductionProtocolPrimitiveFactory(
+    private val scanner: CameraVendorBleScanner,
+    private val handshake: CameraVendorBleHandshake,
+    private val wifiConnector: WifiConnector,
+    private val ptpConnection: PtpConnection,
+    private val pairingRecordEvidence: (String) -> CameraPairingPersistenceEvidence,
+    private val mediaSession: (CameraSessionIdentity, PtpConnection) -> FujifilmPreparedGallerySessionResult,
+    private val ptpClientName: () -> String,
+) {
+    fun backend(): PrimitiveFujifilmProtocolEngineBackend =
+        PrimitiveFujifilmProtocolEngineBackend(ports())
+
+    private fun ports(): FujifilmProtocolPrimitivePorts = FujifilmProtocolPrimitivePorts(
+        discover = { _, _ ->
+            val result = scanner.scanAll().first()
+            FujifilmDiscoveredEndpointResult(1, DiscoveredScanHandle(result))
+        },
+        resolveIdentity = { handle, _, _ ->
+            val scan = (handle as DiscoveredScanHandle).result
+            val name = scan.device.name ?: scan.scanRecord?.deviceName.orEmpty()
+            val address = scan.device.address
+            val cameraID = CameraVendorCameraIdentityPolicy.cameraId(
+                serialNumber = null,
+                deviceName = name,
+                bluetoothAddress = address,
+            )
+            FujifilmResolvedCameraResult(
+                cameraID = cameraID,
+                endpointDigest = endpointDigest(address),
+                compatibilityFamily = CameraCompatibilityFamilyEvidence.ExplicitUnknown(
+                    "compatibility family awaits GATT evidence",
+                ),
+                handle = ResolvedScanHandle(scan, cameraID),
+            )
+        },
+        reconnectOrPair = { handle, attempt, acquired ->
+            val resolved = handle as ResolvedScanHandle
+            val resource = BleHandshakeResource(handshake, attempt.fence())
+            acquired(resource)
+            handshake.performHandshake(
+                resolved.scan,
+                mode = CameraVendorBleHandshakeMode.RememberedGallery,
+            )
+            val gatt = handshake.currentGattFacts()
+            val cameraID = CameraVendorCameraIdentityPolicy.cameraId(
+                serialNumber = handshake.cameraSerial(),
+                deviceName = handshake.cameraName(),
+                bluetoothAddress = handshake.bluetoothAddress(),
+                wifiSsid = handshake.referenceAppWifiConfigurations().firstOrNull()?.ssid,
+            )
+            FujifilmBleSessionResult(
+                gattIdentity = cameraID,
+                targetRecordIdentity = attempt.expectedIdentity.cameraID,
+                persistence = pairingRecordEvidence(cameraID),
+                discoveredServices = gatt.services,
+                discoveredCharacteristics = gatt.characteristics,
+                handle = BleHandshakeHandle(handshake),
+                resource = resource,
+            )
+        },
+        authorizeTransfer = { handle, _, _ ->
+            val active = (handle as BleHandshakeHandle).handshake
+            val configuration = requireNotNull(active.refreshReferenceAppWifiConfiguration()) {
+                "BLE transfer authorization did not provide a WiFi configuration"
+            }
+            val digest = requireNotNull(active.transferCredentialReferenceDigest()) {
+                "BLE transfer authorization did not provide a credential reference"
+            }
+            FujifilmTransferAuthorizationResult(
+                credentialSource = "ble-gatt",
+                credentialReferenceDigest = digest,
+                handle = AuthorizedWifiHandle(active, configuration),
+            )
+        },
+        activateWirelessGallery = { handle, _, _ ->
+            val authorized = handle as AuthorizedWifiHandle
+            authorized.handshake.writeTransferActivationRequest()
+            authorized.handshake.waitForTransferWifiReady()
+            FujifilmCameraAccessPointResult(
+                activationAcknowledged = true,
+                transferState = CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
+                handle = AccessPointHandle(authorized.handshake, authorized.configuration),
+            )
+        },
+        joinCameraWifi = { handle, attempt, acquired ->
+            val accessPoint = handle as AccessPointHandle
+            accessPoint.handshake.disconnectForWifiHandoff()
+            val resource = WifiNetworkResource(wifiConnector, attempt.fence())
+            acquired(resource)
+            val network = wifiConnector.connect(
+                accessPoint.configuration,
+                timeoutMs = CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS,
+            )
+            val evidence = wifiConnector.evidenceFor(accessPoint.configuration, network)
+            require(evidence.exactTarget) { "WiFi Network evidence does not match the target camera" }
+            FujifilmWifiBindingResult(
+                ssid = evidence.ssid,
+                bssidDigest = evidence.bssid?.let(::endpointDigest),
+                networkHandleDigest = evidence.networkHandleDigest,
+                routeAddress = evidence.routeAddress,
+                routeMatchesCamera = evidence.exactTarget,
+                socketBoundToTargetNetwork = evidence.socketBoundToTargetNetwork,
+                handle = WifiNetworkHandle(network, accessPoint.configuration, evidence.networkHandleDigest),
+                resource = resource,
+            )
+        },
+        openPtpTransport = { handle, attempt, acquired ->
+            val wifi = handle as WifiNetworkHandle
+            val resource = PtpTransportResource(ptpConnection, attempt.fence())
+            acquired(resource)
+            val opened = ptpConnection.openTransportOnce(
+                host = CameraVendorConst.DEFAULT_CAMERA_IP,
+                socketFactory = wifi.network.socketFactory,
+                connectTimeoutMs = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
+                initReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
+            )
+            FujifilmPtpTransportResult(
+                host = opened.host,
+                port = opened.port,
+                networkHandleDigest = wifi.networkHandleDigest,
+                socketBoundToTargetNetwork = true,
+                handle = PtpConnectionHandle(ptpConnection),
+                resource = resource,
+            )
+        },
+        initializePtp = { handle, attempt, _ ->
+            val connection = (handle as PtpConnectionHandle).connection
+            connection.initializePtpOnce(
+                variant = CameraVendorPtpInitPolicy.variantForStrategy(attempt.plan.ptpInitStrategy.value),
+                clientName = ptpClientName(),
+                commandReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.COMMAND_READ_TIMEOUT_MS.toInt(),
+            )
+            FujifilmInitializedPtpResult(
+                strategy = attempt.plan.ptpInitStrategy,
+                transport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                handle = PtpConnectionHandle(connection),
+            )
+        },
+        openCameraSession = { handle, attempt, acquired ->
+            val connection = (handle as PtpConnectionHandle).connection
+            val resource = PtpSessionResource(connection, attempt.fence())
+            acquired(resource)
+            val response = connection.openSessionOnce()
+            FujifilmOpenCameraSessionResult(
+                sessionID = response.transactionId.toUInt().toString(),
+                handle = OpenPtpSessionHandle(connection),
+                resource = resource,
+            )
+        },
+        inspectGalleryFunction = { handle, _, _ ->
+            val session = handle as OpenPtpSessionHandle
+            val inspection = session.connection.inspectCameraVendorGalleryFunctionOnce()
+            FujifilmNegotiatedGalleryFunctionResult(
+                outcome = CameraNegotiationOutcome.Required(
+                    CameraFunctionEvidence(
+                        functionMode = inspection.functionMode,
+                        cameraFunctionVersion = inspection.cameraFunctionVersion,
+                        selectedFunctionVersion = inspection.selectedFunctionVersion,
+                    ),
+                ),
+                handle = InspectedPtpSessionHandle(session.connection, inspection),
+            )
+        },
+        prepareGallerySession = { handle, attempt, acquired ->
+            val inspected = handle as InspectedPtpSessionHandle
+            inspected.connection.bootstrapCameraVendorGallerySessionOnce(inspected.inspection)
+            val result = mediaSession(attempt.expectedIdentity, inspected.connection)
+            acquired(result.resource)
+            result
+        },
+        cleanup = { resources, reason ->
+            resources.distinctPhysicalResourcesForCleanup().forEach { resource ->
+                when (resource) {
+                    is PtpSessionResource -> resource.connection.disconnect()
+                    is PtpTransportResource -> resource.connection.disconnect()
+                    is WifiNetworkResource -> resource.connector.disconnect()
+                    is BleHandshakeResource -> resource.handshake.disconnect()
+                }
+            }
+        },
+    )
+
+    private fun endpointDigest(value: String): String =
+        CameraVendorBleTransferActivationPolicy.credentialReferenceDigest(value)
+}
+
+private data class DiscoveredScanHandle(val result: ScanResult) : FujifilmBackendHandle
+private data class ResolvedScanHandle(val scan: ScanResult, val cameraID: String) : FujifilmBackendHandle
+private data class BleHandshakeHandle(val handshake: CameraVendorBleHandshake) : FujifilmBackendHandle
+private data class AuthorizedWifiHandle(
+    val handshake: CameraVendorBleHandshake,
+    val configuration: CameraVendorWifiNetworkConfiguration,
+) : FujifilmBackendHandle
+private data class AccessPointHandle(
+    val handshake: CameraVendorBleHandshake,
+    val configuration: CameraVendorWifiNetworkConfiguration,
+) : FujifilmBackendHandle
+private data class WifiNetworkHandle(
+    val network: Network,
+    val configuration: CameraVendorWifiNetworkConfiguration,
+    val networkHandleDigest: String,
+) : FujifilmBackendHandle
+private data class PtpConnectionHandle(val connection: PtpConnection) : FujifilmBackendHandle
+private data class OpenPtpSessionHandle(val connection: PtpConnection) : FujifilmBackendHandle
+private data class InspectedPtpSessionHandle(
+    val connection: PtpConnection,
+    val inspection: com.camtransfer.protocol.CameraVendorFunctionInspection,
+) : FujifilmBackendHandle
+
+private data class BleHandshakeResource(
+    val handshake: CameraVendorBleHandshake,
+    val fence: FujifilmAttemptFence,
+) : FujifilmConnectionResource {
+    override val resourceID = "ble:${fence.connectionSessionID}:${fence.generation}"
+}
+private data class WifiNetworkResource(
+    val connector: WifiConnector,
+    val fence: FujifilmAttemptFence,
+) : FujifilmConnectionResource {
+    override val resourceID = "wifi:${fence.connectionSessionID}:${fence.generation}"
+}
+private data class PtpTransportResource(
+    val connection: PtpConnection,
+    val fence: FujifilmAttemptFence,
+) : FujifilmConnectionResource {
+    override val resourceID = "ptp-transport:${fence.connectionSessionID}:${fence.generation}"
+    override val physicalOwnerID = "ptp:${fence.connectionSessionID}:${fence.generation}"
+}
+private data class PtpSessionResource(
+    val connection: PtpConnection,
+    val fence: FujifilmAttemptFence,
+) : FujifilmConnectionResource {
+    override val resourceID = "ptp-session:${fence.connectionSessionID}:${fence.generation}"
+    override val physicalOwnerID = "ptp:${fence.connectionSessionID}:${fence.generation}"
 }
 
 internal class DefaultFujifilmProtocolEngine(

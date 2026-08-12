@@ -320,6 +320,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         return connectedDevice?.address
     }
 
+    fun transferCredentialReferenceDigest(): String? =
+        wifiPassphrase?.takeIf { it.isNotBlank() }?.let(
+            CameraVendorBleTransferActivationPolicy::credentialReferenceDigest,
+        )
+
     fun currentGattFacts(): CameraVendorBleGattFacts = CameraVendorBleGattFacts.from(
         gatt?.services.orEmpty().associate { service ->
             service.uuid to service.characteristics.mapTo(linkedSetOf()) { it.uuid }

@@ -27,6 +27,36 @@ class WifiConnector(private val context: Context) {
 
     val connectedNetwork: Network? get() = network
 
+    fun evidenceFor(
+        configuration: CameraVendorWifiNetworkConfiguration,
+        network: Network = requireNotNull(connectedNetwork) { "camera WiFi is not connected" },
+    ): WifiConnectionEvidence {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val identity = currentWifiIdentity(wifiManager)
+        val routeAddress = cm.getLinkProperties(network)
+            ?.linkAddresses
+            ?.firstOrNull { it.address.isSiteLocalAddress }
+            ?.address
+            ?.hostAddress
+        val networkBound = cm.boundNetworkForProcess == network
+        return WifiConnectionEvidence(
+            ssid = identity?.ssid?.trim()?.removeSurrounding("\"").orEmpty(),
+            bssid = identity?.bssid,
+            networkHandleDigest = CameraVendorWifiJoinEvidencePolicy.networkHandleDigest(network.networkHandle),
+            routeAddress = routeAddress.orEmpty(),
+            exactTarget = CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = configuration.ssid,
+                expectedBssid = configuration.bssid,
+                actualSsid = identity?.ssid,
+                actualBssid = identity?.bssid,
+                routeAddress = routeAddress,
+                networkBound = networkBound,
+            ),
+            socketBoundToTargetNetwork = networkBound,
+        )
+    }
+
     suspend fun connect(
         configuration: CameraVendorWifiNetworkConfiguration,
         timeoutMs: Long = 30_000,
@@ -221,6 +251,15 @@ class WifiConnector(private val context: Context) {
         const val CURRENT_WIFI_POLL_INTERVAL_MS = 500L
     }
 }
+
+data class WifiConnectionEvidence(
+    val ssid: String,
+    val bssid: String?,
+    val networkHandleDigest: String,
+    val routeAddress: String,
+    val exactTarget: Boolean,
+    val socketBoundToTargetNetwork: Boolean,
+)
 
 internal object CameraCurrentWifiMatchPolicy {
     fun matches(
