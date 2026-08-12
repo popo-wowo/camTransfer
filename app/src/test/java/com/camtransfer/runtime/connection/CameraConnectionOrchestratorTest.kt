@@ -185,6 +185,46 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun completeRoundsRetryOpenSessionFailureFromFreshTransportAndInit() = runTest {
+        val engine = ScriptedEngine(failOnceAt = "openCameraSession")
+
+        val prepared = orchestrator(engine, useBaselineRetryPolicy = true).connect()
+
+        assertEquals(2, engine.calls.count { it == "openPtpTransport" })
+        assertEquals(2, engine.calls.count { it == "initializePtp" })
+        assertEquals(2, engine.calls.count { it == "openCameraSession" })
+        prepared.close("done")
+    }
+
+    @Test
+    fun completeRoundsRetryRequiredFunctionInspectAndBootstrapFromFreshTransport() = runTest {
+        listOf("inspectGalleryFunction", "prepareGallerySession").forEach { failedStage ->
+            val engine = ScriptedEngine(failOnceAt = failedStage)
+
+            val prepared = orchestrator(engine, useBaselineRetryPolicy = true).connect()
+
+            assertEquals("$failedStage transport rounds", 2, engine.calls.count { it == "openPtpTransport" })
+            assertEquals("$failedStage init rounds", 2, engine.calls.count { it == "initializePtp" })
+            assertEquals("$failedStage attempts", 2, engine.calls.count { it == failedStage })
+            prepared.close("done")
+        }
+    }
+
+    @Test
+    fun baselineCommandBarriersUseAtLeastFifteenSecondTimeouts() {
+        val policy = CameraConnectionRetryPolicy.DEFAULT
+
+        listOf(
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+        ).forEach { barrier ->
+            assertTrue("$barrier timeout", policy.attemptTimeoutMillis(barrier, 1) >= 15_000L)
+        }
+    }
+
+    @Test
     fun cameraOpenRetryModeIsExplicitAndNotInferredFromEqualAttemptCounts() = runTest {
         val engine = ScriptedEngine(failPtpInitStrategies = setOf(
             "current-baseline-client-ip", "current-baseline-zero-ip",
@@ -241,7 +281,7 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
-    fun ptpInitCleanupFailureStopsBeforeFallback() = runTest {
+    fun ptpInitWireRejectionCleanupFailureKeepsInitFailureAndStopsBeforeFallback() = runTest {
         val engine = ScriptedEngine(
             failPtpInitStrategies = setOf("current-baseline-client-ip"),
             partialResourceAt = "initializePtp",
@@ -251,9 +291,61 @@ class CameraConnectionOrchestratorTest {
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.PTP_INIT_REJECTED, failure.failure.kind)
+        assertEquals(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED, failure.failure.barrier)
         assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
         assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+    }
+
+    @Test
+    fun ptpInitTimeoutCleanupFailureKeepsInitFailureAndStopsBeforeFallback() = runTest {
+        val engine = ScriptedEngine(
+            delayAt = "initializePtp",
+            partialResourceAt = "initializePtp",
+            cleanupFailsAtCall = 1,
+        )
+        val orchestrator = orchestrator(
+            engine,
+            timeoutPolicy = CameraConnectionTimeoutPolicy(1),
+        )
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PTP_INIT_REJECTED, failure.failure.kind)
+        assertEquals(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED, failure.failure.barrier)
+        assertEquals(listOf("current-baseline-client-ip"), engine.ptpInitStrategies)
+        assertTrue(failure.cause?.suppressedExceptions?.any { it.message == "cleanup failed" } == true)
+    }
+
+    @Test
+    fun postInitPartialCleanupFailureIsRetriedByTerminalOwnerWithoutReclosingCleanedResources() = runTest {
+        val engine = ScriptedEngine(
+            partialFailureOnceAt = "openCameraSession",
+            cleanupFailsAtCall = 1,
+        )
+
+        val failure = expectConnectionFailure {
+            orchestrator(engine, useBaselineRetryPolicy = true).connect()
+        }
+
+        assertEquals(CameraConnectionFailureKind.PTP_TRANSPORT_FAILED, failure.failure.kind)
+        assertEquals(1, engine.calls.count { it == "openCameraSession" })
+        assertEquals(2, engine.cleanedResources.count { it == "attempt-openCameraSession" })
+        assertEquals(1, engine.cleanedResources.count { it == "ptp-transport" })
+    }
+
+    @Test
+    fun retryRoundCleanupDoesNotCloseAlreadyCleanedAttemptResourceAgain() = runTest {
+        val engine = ScriptedEngine(
+            partialFailureOnceAt = "openCameraSession",
+        )
+
+        val prepared = orchestrator(engine, useBaselineRetryPolicy = true).connect()
+
+        assertEquals(1, engine.cleanedResources.count { it == "attempt-openCameraSession" })
+        assertEquals(1, engine.cleanupBatches.count { it == listOf("ptp-transport") })
+        prepared.close("done")
+        assertEquals(1, engine.cleanedResources.count { it == "attempt-openCameraSession" })
     }
 
     @Test

@@ -131,27 +131,19 @@ class CameraConnectionOrchestrator(
                 engine.joinCameraWifi(accessPoint, it)
             }
             record(wifi.evidence)
-            val (transport, initialized) = openCameraWithRetry(wifi)
-            record(transport.evidence)
-            record(initialized.evidence)
-            reviseAfterPtpInit(initialized.evidence)
-
-            val session = execute(CameraConnectionBarrier.PTP_SESSION_OPENED, resource = { it }) {
-                requireInputFence(initialized.fence, CameraConnectionBarrier.PTP_SESSION_OPENED)
-                engine.openCameraSession(initialized, it)
-            }
+            val cameraOpen = openCameraWithRetry(wifi)
+            cameraOpen.resources.distinctBy { it.resourceID }.forEach { resources += it }
+            record(cameraOpen.transport.evidence)
+            record(cameraOpen.initialized.evidence)
+            executionState.revisePlan(cameraOpen.ptpPlan, cameraOpen.ptpFacts)
+            val session = cameraOpen.session
             record(session.evidence)
-            val function = execute(CameraConnectionBarrier.FUNCTION_NEGOTIATED) {
-                requireInputFence(session.fence, CameraConnectionBarrier.FUNCTION_NEGOTIATED)
-                engine.inspectGalleryFunction(session, it)
-            }
+            val function = cameraOpen.function
             record(function.evidence)
-            reviseAfterFunction(function.evidence)
-
-            val gallery = executePrepared {
-                requireInputFence(function.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
-                engine.prepareGallerySession(function, it)
+            if (cameraOpen.functionPlan.revision > executionState.plan.revision) {
+                executionState.revisePlan(cameraOpen.functionPlan, cameraOpen.functionFacts)
             }
+            val gallery = cameraOpen.gallery
             if (gallery.identity != expectedIdentity) {
                 throw failure(
                     CameraConnectionFailureKind.IDENTITY_MISMATCH,
@@ -254,75 +246,11 @@ class CameraConnectionOrchestrator(
         )
     }
 
-    private suspend fun executePrepared(
-        operation: suspend (FujifilmConnectionAttempt) -> FujifilmPreparedGallerySession,
-    ): FujifilmPreparedGallerySession {
-        var lastFailure: Throwable? = null
-        for (attemptIndex in 0 until executionState.plan.retryPolicy.maxAttempts) {
-            requireCurrent(CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
-            val attempt = attempt()
-            try {
-                val result = withTimeout(timeoutPolicy.attemptTimeoutMillis) { operation(attempt) }
-                attempt.acquired(result.resource)
-                requireFence(result.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
-                requireCurrent(CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
-                attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
-                return result
-            } catch (timeout: TimeoutCancellationException) {
-                val timeoutFailure = FujifilmEngineAttemptException(
-                    "GALLERY_SESSION_PREPARED timed out",
-                    timeout,
-                    attempt.resources(),
-                )
-                cleanupAttemptResources(
-                    timeoutFailure.partialResources,
-                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-                    timeoutFailure,
-                )
-                lastFailure = timeoutFailure
-            } catch (cancelled: CancellationException) {
-                cleanupAttemptResourcesPreservingPrimary(
-                    attempt.resources(),
-                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-                    cancelled,
-                )
-                throw cancelled
-            } catch (connection: CameraConnectionException) {
-                cleanupAttemptResourcesPreservingPrimary(
-                    attempt.resources(),
-                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-                    connection,
-                )
-                throw connection
-            } catch (failure: Throwable) {
-                lastFailure = cleanupAttemptFailure(
-                    failure,
-                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-                    attempt.resources(),
-                )
-                if (lastFailure is CancellationException) throw lastFailure
-                if (lastFailure is AttemptCleanupException) break
-            }
-            if (attemptIndex + 1 < executionState.plan.retryPolicy.maxAttempts &&
-                executionState.plan.retryPolicy.backoffMillis > 0
-            ) {
-                kotlinx.coroutines.delay(executionState.plan.retryPolicy.backoffMillis)
-            }
-        }
-        val attemptCleanupFailure = lastFailure as? AttemptCleanupException
-        val primaryCause = attemptCleanupFailure?.primary
-            ?: lastFailure
-            ?: error("gallery preparation failed without cause")
-        val timedOut = primaryCause is TimeoutCancellationException || primaryCause.cause is TimeoutCancellationException
-        throw failure(
-            CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,
-            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
-            if (timedOut) "GALLERY_SESSION_PREPARED timed out" else primaryCause.message ?: "gallery preparation failed",
-            attemptCleanupFailure ?: primaryCause,
-        )
-    }
-
-    private suspend fun initializePtpWithFallback(transport: PtpTransport): InitializedPtp {
+    private suspend fun initializePtpWithFallback(
+        transport: PtpTransport,
+        committedResources: MutableList<FujifilmConnectionResource>,
+        roundState: CameraOpenRoundState,
+    ): InitializedPtp {
         val variants = CameraVendorPtpInitPolicy.sequenceForStrategy(executionState.plan.ptpInitStrategy.value)
         var lastFailure: CameraConnectionException? = null
         variants.forEachIndexed { index, (strategyID, _) ->
@@ -330,11 +258,13 @@ class CameraConnectionOrchestrator(
                 val initialized = executeOnce(
                     CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
                     ptpInitStrategy = PtpInitStrategyID(strategyID),
+                    committedResources = committedResources,
                 ) { attempt ->
                     requireInputFence(transport.fence, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
                     engine.initializePtp(transport, attempt)
                 }
                 executionState.recordPtpInitAttempt(CameraPtpInitAttempt(initialized.evidence.strategy, succeeded = true))
+                roundState.complete(CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED)
                 return initialized
             } catch (failure: CameraConnectionException) {
                 if (!failure.isFallbackEligiblePtpInitRejection()) throw failure
@@ -348,39 +278,153 @@ class CameraConnectionOrchestrator(
         throw checkNotNull(lastFailure)
     }
 
-    private suspend fun openCameraWithRetry(wifi: WifiBinding): Pair<PtpTransport, InitializedPtp> {
+    private data class CameraOpenRound(
+        val transport: PtpTransport,
+        val initialized: InitializedPtp,
+        val session: OpenCameraSession,
+        val function: NegotiatedGalleryFunction,
+        val gallery: FujifilmPreparedGallerySession,
+        val ptpFacts: CameraCompatibilityFacts,
+        val ptpPlan: CameraConnectionPlan,
+        val functionFacts: CameraCompatibilityFacts,
+        val functionPlan: CameraConnectionPlan,
+        val resources: List<FujifilmConnectionResource>,
+    )
+
+    private class CameraOpenRoundState {
+        private val barriers = listOf(
+            CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+            CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED,
+            CameraConnectionBarrier.PTP_SESSION_OPENED,
+            CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+            CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+        )
+        private var index = 0
+
+        fun require(barrier: CameraConnectionBarrier) {
+            check(barriers[index] == barrier) {
+                "round barrier $barrier cannot execute while ${barriers[index]} is pending"
+            }
+        }
+
+        fun complete(barrier: CameraConnectionBarrier) {
+            require(barrier)
+            index += 1
+        }
+    }
+
+    private suspend fun openCameraWithRetry(wifi: WifiBinding): CameraOpenRound {
         var lastFailure: CameraConnectionException? = null
         val policy = executionState.plan.retryPolicy
         for (round in 1..policy.cameraOpenMaxAttempts) {
-            var transport: PtpTransport? = null
+            val roundResources = mutableListOf<FujifilmConnectionResource>()
+            val roundState = CameraOpenRoundState()
             try {
-                transport = executeOnce(
+                val transport = executeOnce(
                     CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
                     ptpInitStrategy = executionState.plan.ptpInitStrategy,
                     resource = { it },
+                    committedResources = roundResources,
                 ) { attempt ->
                     requireInputFence(wifi.fence, CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED)
                     engine.openPtpTransport(wifi, attempt)
                 }
-                return transport to initializePtpWithFallback(transport)
+                roundState.complete(CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED)
+                val initialized = initializePtpWithFallback(transport, roundResources, roundState)
+                val ptpFacts = copyFacts(
+                    successfulInit = CameraPtpInitEvidence(initialized.evidence.strategy, initialized.evidence.transport),
+                    operationTransport = initialized.evidence.transport,
+                )
+                val ptpPlan = resolveProvisionalRevision(
+                    executionState.plan,
+                    ptpFacts,
+                    CameraPlanRevisionCheckpoint.PTP_INIT,
+                )
+                val session = executeCameraOpenStage(
+                    CameraConnectionBarrier.PTP_SESSION_OPENED,
+                    ptpFacts,
+                    ptpPlan,
+                    roundState,
+                    resource = { it },
+                    committedResources = roundResources,
+                ) {
+                    requireInputFence(initialized.fence, CameraConnectionBarrier.PTP_SESSION_OPENED)
+                    engine.openCameraSession(initialized, it)
+                }
+                val function = executeCameraOpenStage(
+                    CameraConnectionBarrier.FUNCTION_NEGOTIATED,
+                    ptpFacts,
+                    ptpPlan,
+                    roundState,
+                    committedResources = roundResources,
+                ) {
+                    requireInputFence(session.fence, CameraConnectionBarrier.FUNCTION_NEGOTIATED)
+                    engine.inspectGalleryFunction(session, it)
+                }
+                val requiredFunction = (function.evidence.outcome as? CameraNegotiationOutcome.Required)?.evidence
+                val functionFacts = if (requiredFunction == null) ptpFacts else copyFacts(
+                    successfulInit = ptpFacts.successfulInit,
+                    operationTransport = ptpFacts.operationTransport,
+                    functionEvidence = requiredFunction,
+                )
+                val functionPlan = if (requiredFunction == null) ptpPlan else resolveProvisionalRevision(
+                    ptpPlan,
+                    functionFacts,
+                    CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION,
+                )
+                val gallery = executeCameraOpenStage(
+                    CameraConnectionBarrier.GALLERY_SESSION_PREPARED,
+                    functionFacts,
+                    functionPlan,
+                    roundState,
+                    resource = { it.resource },
+                    committedResources = roundResources,
+                ) {
+                    requireInputFence(function.fence, CameraConnectionBarrier.GALLERY_SESSION_PREPARED)
+                    engine.prepareGallerySession(function, it)
+                }
+                return CameraOpenRound(
+                    transport,
+                    initialized,
+                    session,
+                    function,
+                    gallery,
+                    ptpFacts,
+                    ptpPlan,
+                    functionFacts,
+                    functionPlan,
+                    roundResources.toList(),
+                )
+            } catch (cancelled: CancellationException) {
+                try {
+                    cleanupOwnedResources(roundResources, "PTP camera-open round $round cancelled")
+                } catch (cleanupFailure: Throwable) {
+                    cancelled.addSuppressed(cleanupFailure)
+                    roundResources.distinctBy { it.resourceID }.forEach { resources += it }
+                }
+                throw cancelled
             } catch (failure: CameraConnectionException) {
-                if (failure.cause is AttemptCleanupException) throw failure
-                if (failure.failure.kind == CameraConnectionFailureKind.STALE_GENERATION ||
-                    failure.failure.kind == CameraConnectionFailureKind.IDENTITY_MISMATCH
-                ) throw failure
                 lastFailure = failure
                 val retryable = failure.failure.kind == CameraConnectionFailureKind.PTP_TRANSPORT_FAILED ||
+                    failure.failure.kind == CameraConnectionFailureKind.SESSION_NEGOTIATION_FAILED ||
+                    failure.failure.kind == CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED ||
                     failure.isFallbackEligiblePtpInitRejection()
-                if (!retryable || round == policy.cameraOpenMaxAttempts ||
-                    policy.cameraOpenMode != CameraOpenRetryMode.COMPLETE_ROUNDS
-                ) throw failure
-                transport?.let {
-                    try {
-                        cleanupCommittedResourceForRetry(it, "PTP camera-open round $round failed")
-                    } catch (cleanupFailure: Throwable) {
-                        failure.addSuppressed(cleanupFailure)
-                        throw failure
-                    }
+                val willRetry = failure.cause !is AttemptCleanupException &&
+                    failure.cause?.suppressedExceptions?.isEmpty() != false &&
+                    failure.failure.kind != CameraConnectionFailureKind.STALE_GENERATION &&
+                    failure.failure.kind != CameraConnectionFailureKind.IDENTITY_MISMATCH &&
+                    retryable && round < policy.cameraOpenMaxAttempts &&
+                    policy.cameraOpenMode == CameraOpenRetryMode.COMPLETE_ROUNDS
+                if (!willRetry) {
+                    roundResources.distinctBy { it.resourceID }.forEach { resources += it }
+                    throw failure
+                }
+                try {
+                    cleanupOwnedResources(roundResources, "PTP camera-open round $round failed")
+                } catch (cleanupFailure: Throwable) {
+                    failure.addSuppressed(cleanupFailure)
+                    roundResources.distinctBy { it.resourceID }.forEach { resources += it }
+                    throw failure
                 }
                 val delayMillis = policy.cameraOpenBackoffBaseMillis * round
                 if (delayMillis > 0) kotlinx.coroutines.delay(delayMillis)
@@ -389,21 +433,105 @@ class CameraConnectionOrchestrator(
         throw checkNotNull(lastFailure)
     }
 
-    private suspend fun cleanupCommittedResourceForRetry(resource: FujifilmConnectionResource, reason: String) {
-        withContext(NonCancellable) { engine.cleanup(listOf(resource), reason) }
-        resources.removeAll { it.physicalOwnerID == resource.physicalOwnerID }
+    private suspend fun cleanupOwnedResources(
+        ownedResources: MutableList<FujifilmConnectionResource>,
+        reason: String,
+    ) {
+        ownedResources.asReversed().distinctBy { it.physicalOwnerID }.forEach { resource ->
+            withContext(NonCancellable) { engine.cleanup(listOf(resource), reason) }
+            ownedResources.removeAll { it.physicalOwnerID == resource.physicalOwnerID }
+        }
+    }
+
+    private suspend fun cleanupOwnedAttemptResources(
+        ownedResources: MutableList<FujifilmConnectionResource>,
+        attemptResources: List<FujifilmConnectionResource>,
+        barrier: CameraConnectionBarrier,
+        primary: Throwable,
+    ) {
+        val uniqueAttemptResources = attemptResources.distinctBy { it.physicalOwnerID }
+        uniqueAttemptResources.forEach { resource ->
+            if (ownedResources.none { it.physicalOwnerID == resource.physicalOwnerID }) ownedResources += resource
+        }
+        try {
+            uniqueAttemptResources.forEach { resource ->
+                withContext(NonCancellable) { engine.cleanup(listOf(resource), "${barrier.name} attempt failed") }
+                ownedResources.removeAll { it.physicalOwnerID == resource.physicalOwnerID }
+            }
+        } catch (cleanupFailure: Throwable) {
+            primary.addSuppressed(cleanupFailure)
+        }
     }
 
     private fun CameraConnectionException.isFallbackEligiblePtpInitRejection(): Boolean =
         failure.kind == CameraConnectionFailureKind.PTP_INIT_REJECTED &&
             failure.barrier == CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED &&
             cause !is AttemptCleanupException &&
+            cause?.suppressedExceptions?.isEmpty() != false &&
             (cause is FujifilmPtpInitWireException || cause?.cause is TimeoutCancellationException)
+
+    private suspend fun <T : FujifilmAttemptBound> executeCameraOpenStage(
+        barrier: CameraConnectionBarrier,
+        facts: CameraCompatibilityFacts,
+        plan: CameraConnectionPlan,
+        roundState: CameraOpenRoundState,
+        resource: (T) -> FujifilmConnectionResource? = { null },
+        committedResources: MutableList<FujifilmConnectionResource>,
+        operation: suspend (FujifilmConnectionAttempt) -> T,
+    ): T {
+        roundState.require(barrier)
+        val maxAttempts = if (plan.retryPolicy.cameraOpenMode == CameraOpenRetryMode.COMPLETE_ROUNDS) {
+            1
+        } else {
+            plan.retryPolicy.maxAttemptsFor(barrier)
+        }
+        var lastFailure: CameraConnectionException? = null
+        for (attemptIndex in 0 until maxAttempts) {
+            requireCurrent(barrier)
+            val attempt = attempt(facts = facts, plan = plan)
+            try {
+                val result = withTimeout(plan.retryPolicy.attemptTimeoutMillis(barrier, timeoutPolicy.attemptTimeoutMillis)) {
+                    operation(attempt)
+                }
+                resource(result)?.let { attempt.acquired(it) }
+                requireFence(result.fence, barrier, plan.revision)
+                requireCurrent(barrier)
+                attempt.resources().distinctBy { it.resourceID }.forEach { committedResources += it }
+                roundState.complete(barrier)
+                return result
+            } catch (timeout: TimeoutCancellationException) {
+                val primary = FujifilmEngineAttemptException("${barrier.name} timed out", timeout, attempt.resources())
+                cleanupOwnedAttemptResources(committedResources, attempt.resources(), barrier, primary)
+                lastFailure = failure(failureKind(barrier), barrier, primary.message ?: "camera-open stage timed out", primary)
+            } catch (cancelled: CancellationException) {
+                cleanupOwnedAttemptResources(committedResources, attempt.resources(), barrier, cancelled)
+                throw cancelled
+            } catch (connection: CameraConnectionException) {
+                cleanupOwnedAttemptResources(committedResources, attempt.resources(), barrier, connection)
+                throw connection
+            } catch (cause: Throwable) {
+                val attemptFailure = cause as? FujifilmEngineAttemptException
+                cleanupOwnedAttemptResources(
+                    committedResources,
+                    attempt.resources() + (attemptFailure?.partialResources ?: emptyList()),
+                    barrier,
+                    cause,
+                )
+                lastFailure = failure(failureKind(barrier), barrier, cause.message ?: "camera-open stage failed", cause)
+            }
+            if (lastFailure.cause?.suppressedExceptions?.isEmpty() == false) throw lastFailure
+            if (attemptIndex + 1 < maxAttempts && plan.retryPolicy.backoffMillis > 0) {
+                kotlinx.coroutines.delay(plan.retryPolicy.backoffMillis)
+            }
+        }
+        throw checkNotNull(lastFailure)
+    }
 
     private suspend fun <T : FujifilmAttemptBound> executeOnce(
         barrier: CameraConnectionBarrier,
         ptpInitStrategy: PtpInitStrategyID,
         resource: (T) -> FujifilmConnectionResource? = { null },
+        committedResources: MutableList<FujifilmConnectionResource> = resources,
         operation: suspend (FujifilmConnectionAttempt) -> T,
     ): T {
         requireCurrent(barrier)
@@ -414,21 +542,27 @@ class CameraConnectionOrchestrator(
             resource(result)?.let { attempt.acquired(it) }
             requireFence(result.fence, barrier)
             requireCurrent(barrier)
-            attempt.resources().distinctBy { it.resourceID }.forEach { resources += it }
+            attempt.resources().distinctBy { it.resourceID }.forEach { committedResources += it }
             return result
         } catch (timeout: TimeoutCancellationException) {
             val timeoutFailure = FujifilmEngineAttemptException("${barrier.name} timed out", timeout, attempt.resources())
-            cleanupAttemptResources(timeoutFailure.partialResources, barrier, timeoutFailure)
+            cleanupOwnedAttemptResources(committedResources, timeoutFailure.partialResources, barrier, timeoutFailure)
             throw failure(failureKind(barrier), barrier, "${barrier.name} timed out", timeoutFailure)
         } catch (cancelled: CancellationException) {
-            cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, cancelled)
+            cleanupOwnedAttemptResources(committedResources, attempt.resources(), barrier, cancelled)
             throw cancelled
         } catch (connection: CameraConnectionException) {
-            cleanupAttemptResourcesPreservingPrimary(attempt.resources(), barrier, connection)
+            cleanupOwnedAttemptResources(committedResources, attempt.resources(), barrier, connection)
             throw connection
         } catch (cause: Throwable) {
-            val cleaned = cleanupAttemptFailure(cause, barrier, attempt.resources())
-            throw failure(failureKind(barrier), barrier, cleaned.message ?: "engine attempt failed", cleaned)
+            val attemptFailure = cause as? FujifilmEngineAttemptException
+            val attemptResources = attempt.resources() + (attemptFailure?.partialResources ?: emptyList())
+            cleanupOwnedAttemptResources(committedResources, attemptResources, barrier, cause)
+            val primary = if (attemptFailure?.cause is CancellationException &&
+                attemptFailure.cause !is TimeoutCancellationException
+            ) attemptFailure.cause as CancellationException else cause
+            if (primary is CancellationException) throw primary
+            throw failure(failureKind(barrier), barrier, primary.message ?: "engine attempt failed", primary)
         }
     }
 
@@ -492,22 +626,18 @@ class CameraConnectionOrchestrator(
         revise(CameraPlanRevisionCheckpoint.GATT_DISCOVERY, facts)
     }
 
-    private fun reviseAfterPtpInit(evidence: CameraConnectionEvidence.PtpInitAcknowledged) {
-        revise(
-            CameraPlanRevisionCheckpoint.PTP_INIT,
-            copyFacts(
-                successfulInit = CameraPtpInitEvidence(evidence.strategy, evidence.transport),
-                operationTransport = evidence.transport,
-            ),
+    private fun revise(checkpoint: CameraPlanRevisionCheckpoint, facts: CameraCompatibilityFacts) {
+        executionState.revisePlan(
+            resolveProvisionalRevision(executionState.plan, facts, checkpoint),
+            facts,
         )
     }
 
-    private fun reviseAfterFunction(evidence: CameraConnectionEvidence.FunctionNegotiated) {
-        val function = (evidence.outcome as? CameraNegotiationOutcome.Required)?.evidence ?: return
-        revise(CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION, copyFacts(functionEvidence = function))
-    }
-
-    private fun revise(checkpoint: CameraPlanRevisionCheckpoint, facts: CameraCompatibilityFacts) {
+    private fun resolveProvisionalRevision(
+        currentPlan: CameraConnectionPlan,
+        facts: CameraCompatibilityFacts,
+        checkpoint: CameraPlanRevisionCheckpoint,
+    ): CameraConnectionPlan {
         val decision = CameraConnectionPlanResolver.resolve(facts, registry)
         if (decision.plan.supportStatus == CameraSupportStatus.UNSUPPORTED) {
             throw failure(
@@ -516,15 +646,11 @@ class CameraConnectionOrchestrator(
                 "compatibility became unsupported at $checkpoint",
             )
         }
-        val selected = decision.plan
-        executionState.revisePlan(
-            selected.copy(
-                id = executionState.plan.id,
-                revision = executionState.plan.revision + 1,
-                revisionCheckpoint = checkpoint,
-                revisionReason = "resolver checkpoint $checkpoint",
-            ),
-            facts,
+        return decision.plan.copy(
+            id = currentPlan.id,
+            revision = currentPlan.revision + 1,
+            revisionCheckpoint = checkpoint,
+            revisionReason = "resolver checkpoint $checkpoint",
         )
     }
 
@@ -546,8 +672,11 @@ class CameraConnectionOrchestrator(
         functionEvidence = functionEvidence,
     )
 
-    private fun attempt(ptpInitStrategy: PtpInitStrategyID = executionState.plan.ptpInitStrategy) =
-        FujifilmConnectionAttempt(expectedIdentity, executionState.facts, executionState.plan, ptpInitStrategy)
+    private fun attempt(
+        ptpInitStrategy: PtpInitStrategyID = executionState.plan.ptpInitStrategy,
+        facts: CameraCompatibilityFacts = executionState.facts,
+        plan: CameraConnectionPlan = executionState.plan,
+    ) = FujifilmConnectionAttempt(expectedIdentity, facts, plan, ptpInitStrategy)
 
     private fun requireCurrent(barrier: CameraConnectionBarrier) {
         if (!isCurrent()) {
@@ -563,11 +692,15 @@ class CameraConnectionOrchestrator(
         error("barrier $barrier cannot execute while ${executionState.currentBarrier} is pending")
     }
 
-    private fun requireFence(fence: FujifilmAttemptFence, barrier: CameraConnectionBarrier) {
+    private fun requireFence(
+        fence: FujifilmAttemptFence,
+        barrier: CameraConnectionBarrier,
+        expectedPlanRevision: Int = executionState.plan.revision,
+    ) {
         if (fence.connectionSessionID != expectedIdentity.sessionID) {
             throw failure(CameraConnectionFailureKind.IDENTITY_MISMATCH, barrier, "engine handle belongs to another session")
         }
-        if (fence.generation != expectedIdentity.generation || fence.planRevision != executionState.plan.revision) {
+        if (fence.generation != expectedIdentity.generation || fence.planRevision != expectedPlanRevision) {
             throw failure(CameraConnectionFailureKind.STALE_GENERATION, barrier, "engine handle fence is stale")
         }
     }

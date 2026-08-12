@@ -95,6 +95,9 @@ data class CameraConnectionRetryPolicy(
             attemptTimeoutMillisByBarrier = mapOf(
                 CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED to 1_500L,
                 CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED to 15_000L,
+                CameraConnectionBarrier.PTP_SESSION_OPENED to 15_000L,
+                CameraConnectionBarrier.FUNCTION_NEGOTIATED to 15_000L,
+                CameraConnectionBarrier.GALLERY_SESSION_PREPARED to 15_000L,
             ),
         )
         val UNSUPPORTED = CameraConnectionRetryPolicy(maxAttempts = 1, backoffMillis = 0)
