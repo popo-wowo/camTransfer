@@ -85,25 +85,7 @@ struct CameraVendorCountSweepResult {
 
 enum CameraVendorCatalogTransportEvidencePolicy {
   static func provesTransportLost(_ error: Error) -> Bool {
-    let nsError = error as NSError
-    if nsError.domain == "CameraVendorPtpSocket" {
-      return true
-    }
-    if nsError.domain == NSURLErrorDomain {
-      switch nsError.code {
-      case NSURLErrorCannotConnectToHost,
-           NSURLErrorNetworkConnectionLost,
-           NSURLErrorNotConnectedToInternet,
-           NSURLErrorTimedOut:
-        return true
-      default:
-        break
-      }
-    }
-    let message = nsError.localizedDescription.lowercased()
-    return message.contains("socket 未建立") ||
-      message.contains("connection reset") ||
-      message.contains("broken pipe")
+    CameraTransportFailureDispositionPolicy.disposition(for: error, context: .catalog) == .sessionTerminal
   }
 }
 
@@ -120,7 +102,8 @@ enum CameraVendorCatalogTransactionExecutor {
       throw CameraGalleryCatalogTransactionFailure(
         primaryMessage: error.localizedDescription,
         restorationMessage: nil,
-        provesTransportLost: CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(error)
+        provesTransportLost: CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(error),
+        responseEvidence: CameraGalleryCatalogResponseEvidence(error: error)
       )
     }
 
@@ -152,13 +135,15 @@ enum CameraVendorCatalogTransactionExecutor {
       throw CameraGalleryCatalogTransactionFailure(
         primaryMessage: primaryError.localizedDescription,
         restorationMessage: nil,
-        provesTransportLost: CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(primaryError)
+        provesTransportLost: CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(primaryError),
+        responseEvidence: CameraGalleryCatalogResponseEvidence(error: primaryError)
       )
     case let (.failure(primaryError), restorationError?):
       throw CameraGalleryCatalogTransactionFailure(
         primaryMessage: primaryError.localizedDescription,
         restorationMessage: restorationError.localizedDescription,
-        provesTransportLost: true
+        provesTransportLost: true,
+        responseEvidence: CameraGalleryCatalogResponseEvidence(error: primaryError)
       )
     }
   }
@@ -316,8 +301,11 @@ enum CameraVendorSpecifiedObjectEmptySnapshotRecoveryPolicy {
 
 enum CameraVendorReferenceAppCurrentImageContextPolicy {
   static let currentImageHandle: UInt32 = 0x10000001
-  static let shouldPrimeBeforeImageHandleList = true
-  static let shouldPrimeThumbnailBeforeSearchDescription = true
+  // These are optional XApp context probes, not GalleryReady prerequisites.
+  // Keeping them off the blocking bootstrap avoids poisoning the serialized
+  // command socket when a camera does not answer the synthetic latest handle.
+  static let shouldPrimeBeforeImageHandleList = false
+  static let shouldPrimeThumbnailBeforeSearchDescription = false
 
   static func shouldAttemptCurrentImagePrime(galleryReadyMarker: UInt32?) -> Bool {
     return shouldPrimeBeforeImageHandleList

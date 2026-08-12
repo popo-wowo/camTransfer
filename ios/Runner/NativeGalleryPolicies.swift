@@ -240,15 +240,19 @@ enum NativeGalleryPreviewImageLoadPolicy {
     if hasPreviewImage { return false }
     let label = item.formatLabel.uppercased()
     let filename = item.filename.uppercased()
-    return !item.formatHints.isDisjoint(with: [.jpg, .heif]) ||
+    return !item.formatHints.isDisjoint(with: [.jpg, .heif, .raw]) ||
       label == "JPG" ||
       label == "JPEG" ||
       label == "HEIF" ||
+      label == "RAW" ||
+      label == "RAF" ||
       filename.hasSuffix(".JPG") ||
       filename.hasSuffix(".JPEG") ||
       filename.hasSuffix(".HEIC") ||
       filename.hasSuffix(".HEIF") ||
-      filename.hasSuffix(".HIF")
+      filename.hasSuffix(".HIF") ||
+      filename.hasSuffix(".RAW") ||
+      filename.hasSuffix(".RAF")
   }
 }
 
@@ -344,7 +348,7 @@ enum NativeLogTextViewPolicy {
 }
 
 enum NativeCameraAdapterRegistry {
-  static let defaultAdapter = FujifilmCameraAdapter(profile: .xt5Current)
+  static let defaultAdapter = FujifilmCameraAdapter(profile: .currentVerifiedBaseline)
 
   static var defaultAdapterDescriptor: CameraAdapterDescriptor {
     defaultAdapter.descriptor
@@ -501,7 +505,7 @@ enum NativeGalleryAndroidParityLayoutPolicy {
   static let filterToGridSpacing: CGFloat = 2
   static let filterHeaderHeight: CGFloat = 42
   static let filterTopSpacing: CGFloat = 0
-  static let shouldShowPinchHintBubble = false
+  static let shouldShowPinchHintBubble = true
   static let bottomBarHeight: CGFloat = 52
   static let bottomBarBottomInset: CGFloat = 10
 }
@@ -988,6 +992,30 @@ struct NativeGalleryDecodedThumbnailCacheKey: Hashable, Sendable {
 
   var storageKey: NSString {
     "\(sessionEpoch.uuidString):\(handle):\(orientation ?? -1)" as NSString
+  }
+}
+
+struct NativeGalleryDecodedHDPreviewCacheKey: Hashable, Sendable {
+  let sessionEpoch: UUID
+  let handle: Int
+  let orientation: Int?
+  let target: NativeGalleryHDDecodeTarget
+
+  var storageKey: NSString {
+    ("\(sessionEpoch.uuidString):hd:\(handle):\(orientation ?? -1):" +
+      "\(target.label):\(target.maxPixelSize ?? 0)") as NSString
+  }
+}
+
+enum NativeGalleryHDFullScreenReturnPolicy {
+  static func indexPath(
+    handle: Int,
+    openingCatalogIdentity: CameraGalleryCatalogIdentity,
+    currentCatalogIdentity: CameraGalleryCatalogIdentity?,
+    snapshot: NativeGalleryHDPreviewSnapshot
+  ) -> IndexPath? {
+    guard currentCatalogIdentity == openingCatalogIdentity else { return nil }
+    return snapshot.indexPath(forDisplayHandle: handle)
   }
 }
 
@@ -1607,30 +1635,7 @@ enum NativeGalleryDownloadFailurePolicy {
   static let connectionLostQueueStopMessage = "相机连接已断开，请重新进入相册后重试"
 
   static func shouldStopQueueAfterFailure(_ error: Error) -> Bool {
-    let nsError = error as NSError
-    if nsError.domain == NSPOSIXErrorDomain {
-      return true
-    }
-    if nsError.domain == "CameraVendorPtpSocket", nsError.code == 9 {
-      return true
-    }
-    return errorChainMessages(error).contains { message in
-      message.range(of: "Not connected to camera", options: .caseInsensitive) != nil ||
-        message.range(of: "Socket is closed", options: .caseInsensitive) != nil ||
-        message.range(of: "Broken pipe", options: .caseInsensitive) != nil ||
-        message.range(of: "Connection reset", options: .caseInsensitive) != nil ||
-        message.range(of: "等待相机返回数据超时", options: .caseInsensitive) != nil
-    }
-  }
-
-  private static func errorChainMessages(_ error: Error) -> [String] {
-    var messages: [String] = []
-    var current: NSError? = error as NSError
-    while let nsError = current {
-      messages.append(nsError.localizedDescription)
-      current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
-    }
-    return messages
+    CameraTransportFailureDispositionPolicy.disposition(for: error, context: .download) == .sessionTerminal
   }
 }
 

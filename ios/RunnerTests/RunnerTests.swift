@@ -1,4 +1,3 @@
-import CoreLocation
 import Darwin
 import ImageIO
 import Network
@@ -6,6 +5,31 @@ import NetworkExtension
 import UIKit
 import XCTest
 @testable import Runner
+
+private actor AsyncTestGate {
+  private var continuation: CheckedContinuation<Void, Never>?
+  private var isOpen = false
+
+  func wait() async {
+    if isOpen {
+      return
+    }
+    await withCheckedContinuation { continuation in
+      if isOpen {
+        continuation.resume()
+      } else {
+        self.continuation = continuation
+      }
+    }
+  }
+
+  func open() {
+    guard !isOpen else { return }
+    isOpen = true
+    continuation?.resume()
+    continuation = nil
+  }
+}
 
 final class RunnerTests: XCTestCase {
   func testWiredCameraImportPolicyAcceptsPhotosAndVideos() {
@@ -657,20 +681,19 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("enqueueActivityOperation"))
   }
 
-  func testDownloadDiagnosticLogPolicyDemotesChunkLogsToMemoryOnlyByDefault() throws {
-    let runnerDirectory = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner")
-    let source = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorBluetoothService.swift"),
-      encoding: .utf8
+  func testDownloadDiagnosticPipelineFiltersChunkDiskNoiseAndKeepsLogStoreMemoryOnly() throws {
+    let source = try runnerSource(
+      "CameraVendorDiagnostics.swift",
+      "CameraVendorBluetoothService.swift",
+      "CameraDiagnosticPipeline.swift"
     )
 
     XCTAssertTrue(source.contains("CameraVendorFastDiagnosticLogPolicy.shouldWriteToDisk"))
     XCTAssertTrue(source.contains("PTP_STANDARD_PARTIAL_OBJECT_FILE_CHUNK"))
     XCTAssertTrue(source.contains("PTP_STANDARD_PARTIAL_OBJECT_FILE_REQUEST"))
-    XCTAssertTrue(source.contains("logStore.append(line, writesToDisk: shouldWriteToDisk)"))
+    XCTAssertTrue(source.contains("CameraDiagnosticPipeline.shared.emitLegacy(safeMessage)"))
+    XCTAssertTrue(source.contains("logStore.append(line, writesToDisk: false)"))
+    XCTAssertFalse(source.contains("logStore.append(line, writesToDisk: shouldWriteToDisk)"))
   }
 
   func testCameraVendorFileLoggerUsesRollingFileLimits() throws {
@@ -679,7 +702,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .appendingPathComponent("Runner")
     let source = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorBluetoothService.swift"),
+      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorDiagnostics.swift"),
       encoding: .utf8
     )
 
@@ -1174,7 +1197,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(NativePhotoPreviewInitialImagePolicy.initialImage(item: item, cachedThumbnailImage: cached) === cached)
   }
 
-  func testNativeGalleryPreviewImageLoadPolicyMatchesAndroidJpegAndHeifOnly() {
+  func testNativeGalleryPreviewImageLoadPolicySupportsJpegHeifAndRawOnly() {
     XCTAssertTrue(NativeGalleryPreviewImageLoadPolicy.shouldRequestPreviewImage(
       item: CameraVendorGalleryItem(handle: 1, filename: "A.JPG", formatLabel: "JPG", captureDate: "", byteSizeText: ""),
       hasPreviewImage: false
@@ -1194,7 +1217,7 @@ final class RunnerTests: XCTestCase {
       ),
       hasPreviewImage: false
     ))
-    XCTAssertFalse(NativeGalleryPreviewImageLoadPolicy.shouldRequestPreviewImage(
+    XCTAssertTrue(NativeGalleryPreviewImageLoadPolicy.shouldRequestPreviewImage(
       item: CameraVendorGalleryItem(handle: 3, filename: "C.RAF", formatLabel: "RAW", captureDate: "", byteSizeText: ""),
       hasPreviewImage: false
     ))
@@ -1276,7 +1299,30 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(snapshot.sections[1].items.map(\.displayItem.handle), [90])
     XCTAssertEqual(snapshot.orderedRepresentedHandles, [102, 101, 90])
     XCTAssertEqual(snapshot.allRepresentedHandles, Set([102, 101, 90]))
-    XCTAssertEqual(snapshot.loadableDisplayHandles, [102])
+    XCTAssertEqual(snapshot.loadableDisplayHandles, [102, 90])
+  }
+
+  @MainActor
+  func testFormatSpecificCatalogPlaceholdersCarryRequestedFormatHints() async throws {
+    let transport = CameraSessionRuntimeSpy()
+    transport.catalogItems = [
+      CameraVendorGalleryItem(
+        handle: 7,
+        filename: "0x00000007",
+        formatLabel: "",
+        captureDate: "20260802",
+        byteSizeText: ""
+      ),
+    ]
+    let source = CameraSessionGalleryCatalogRuntimeSource(transport: transport)
+
+    let jpg = try await source.loadExactCatalog(for: .jpg)
+    let raw = try await source.loadExactCatalog(for: .raw)
+    let heif = try await source.loadSubtractBaselineCatalog(for: .heif)
+
+    XCTAssertEqual(jpg.items.first?.formatHints, [.jpg])
+    XCTAssertEqual(raw.items.first?.formatHints, [.raw])
+    XCTAssertEqual(heif.items.first?.formatHints, [.heif])
   }
 
   func testNativeGalleryHDProjectionNeverPairsRawAcrossDateSections() throws {
@@ -1403,6 +1449,30 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(window, [2, 3, 4, 1])
   }
 
+  func testNativeGalleryHDFullScreenPriorityUsesCurrentNextPrevious() {
+    XCTAssertEqual(
+      NativeGalleryHDPreviewSessionPolicy.fullScreenPriority(
+        orderedHandles: [10, 20, 30, 40],
+        currentHandle: 30
+      ),
+      [30, 40, 20]
+    )
+    XCTAssertEqual(
+      NativeGalleryHDPreviewSessionPolicy.fullScreenPriority(
+        orderedHandles: [10, 20, 30, 40],
+        currentHandle: 10
+      ),
+      [10, 20]
+    )
+    XCTAssertEqual(
+      NativeGalleryHDPreviewSessionPolicy.fullScreenPriority(
+        orderedHandles: [10, 20, 30, 40],
+        currentHandle: 40
+      ),
+      [40, 30]
+    )
+  }
+
   func testNativeGalleryHDPreviewAdvancesPriorityWindowWhileScrolling() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -1421,6 +1491,135 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(body.contains("runtime.updateGalleryHDPreviewVisibleHandles(visibleHandles)"))
   }
 
+  func testNativeGalleryHDPreviewDecodesOffMainThreadWithoutGlobalLayoutInvalidation() throws {
+    let sourceURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+    let applyStart = try XCTUnwrap(source.range(of: "private func applyHDPreviewState")?.lowerBound)
+    let applyEnd = try XCTUnwrap(
+      source.range(of: "\n  private func refreshHDCell", range: applyStart..<source.endIndex)?.lowerBound
+    )
+    let applyBody = String(source[applyStart..<applyEnd])
+    XCTAssertFalse(applyBody.contains("invalidateLayout()"))
+
+    let loadStart = try XCTUnwrap(source.range(of: "private func hdLoadState")?.lowerBound)
+    let loadEnd = try XCTUnwrap(
+      source.range(of: "\n  private func configureHDCell", range: loadStart..<source.endIndex)?.lowerBound
+    )
+    let loadBody = String(source[loadStart..<loadEnd])
+    XCTAssertFalse(loadBody.contains("CameraVendorGalleryThumbnailRenderer.decoded"))
+    let decodeStart = try XCTUnwrap(
+      source.range(of: "private func scheduleHDPreviewDecode(for handle: Int)")?.lowerBound
+    )
+    let decodeEnd = try XCTUnwrap(
+      source.range(of: "\n  private func", range: source.index(after: decodeStart)..<source.endIndex)?.lowerBound
+    )
+    let decodeBody = String(source[decodeStart..<decodeEnd])
+    XCTAssertTrue(decodeBody.contains("NativeGalleryHDTargetDecoder.decodedImage"))
+    XCTAssertTrue(decodeBody.contains("target: target"))
+    XCTAssertFalse(decodeBody.contains("UIImage(data:"))
+
+    let decoderURL = sourceURL
+      .deletingLastPathComponent()
+      .appendingPathComponent("NativeGalleryHDTargetDecoder.swift")
+    let decoderSource = try String(contentsOf: decoderURL, encoding: .utf8)
+    XCTAssertTrue(decoderSource.contains("CGImageSourceCreateThumbnailAtIndex"))
+    XCTAssertTrue(decoderSource.contains("kCGImageSourceThumbnailMaxPixelSize"))
+    XCTAssertTrue(decoderSource.contains("maxConcurrentOperationCount = maxConcurrentDecodeCount"))
+
+    let sizeStart = try XCTUnwrap(
+      source.range(of: "func collectionView(\n    _ collectionView: UICollectionView,\n    layout collectionViewLayout: UICollectionViewLayout,\n    sizeForItemAt indexPath: IndexPath")?.lowerBound
+    )
+    let sizeEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  func collectionView(\n    _ collectionView: UICollectionView,\n    layout collectionViewLayout: UICollectionViewLayout,\n    insetForSectionAt section: Int",
+        range: sizeStart..<source.endIndex
+      )?.lowerBound
+    )
+    let sizeBody = String(source[sizeStart..<sizeEnd])
+    XCTAssertFalse(sizeBody.contains("UIImage(data:"))
+  }
+
+  func testNativeGalleryHDTargetDecodeSizingBoundsVerticalAndFullScreenPixels() {
+    XCTAssertEqual(
+      NativeGalleryHDDecodeSizingPolicy.verticalCardMaxPixelSize(
+        renderedWidth: 390,
+        displayScale: 3
+      ),
+      1404
+    )
+    XCTAssertEqual(
+      NativeGalleryHDDecodeSizingPolicy.fullScreenFitMaxPixelSize(
+        viewport: CGSize(width: 390, height: 844),
+        displayScale: 3
+      ),
+      2532
+    )
+    XCTAssertEqual(NativeGalleryHDTargetDecoder.maxConcurrentDecodeCount, 2)
+  }
+
+  func testHDFullScreenDecodeUsesFitBeforeNativeAndDowngradesAdjacentPages() {
+    let viewport = CGSize(width: 390, height: 844)
+    let fit = NativeGalleryHDDecodeTarget.fullScreenFit(maxPixelSize: 2532)
+
+    XCTAssertEqual(
+      NativeGalleryHDFullScreenDecodePolicy.nextTarget(
+        isDisplayedPage: true,
+        renderedTarget: nil,
+        viewport: viewport,
+        displayScale: 3,
+        allowsNativeDecode: true
+      ),
+      fit
+    )
+    XCTAssertEqual(
+      NativeGalleryHDFullScreenDecodePolicy.nextTarget(
+        isDisplayedPage: true,
+        renderedTarget: fit,
+        viewport: viewport,
+        displayScale: 3,
+        allowsNativeDecode: true
+      ),
+      .fullScreenNative
+    )
+    XCTAssertEqual(
+      NativeGalleryHDFullScreenDecodePolicy.nextTarget(
+        isDisplayedPage: false,
+        renderedTarget: .fullScreenNative,
+        viewport: viewport,
+        displayScale: 3,
+        allowsNativeDecode: true
+      ),
+      fit
+    )
+    XCTAssertNil(
+      NativeGalleryHDFullScreenDecodePolicy.nextTarget(
+        isDisplayedPage: true,
+        renderedTarget: fit,
+        viewport: viewport,
+        displayScale: 3,
+        allowsNativeDecode: false
+      )
+    )
+  }
+
+  func testHDDecodeCancellationTokenSkipsQueuedStaleDecodeWork() {
+    let token = NativeGalleryHDDecodeCancellationToken()
+    var didDecode = false
+    token.cancel()
+
+    let result = token.performIfActive {
+      didDecode = true
+      return 1
+    }
+
+    XCTAssertNil(result)
+    XCTAssertFalse(didDecode)
+  }
+
   func testNativeGalleryHDCoordinatorCountsOnlySnapshotLoadedHandles() {
     let snapshot = NativeGalleryHDPreviewSnapshot.fixture(handles: [1, 2])
     let state = NativeGalleryHDPreviewState(snapshot: snapshot, loadedHandles: [1, 99])
@@ -1429,7 +1628,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(state.totalCount, 2)
   }
 
-  func testNativeGalleryHDCoordinatorCountsNonPreviewableRawAsSettled() {
+  func testNativeGalleryHDCoordinatorKeepsRawOnlyPendingUntilPreviewLoads() {
     let raw = CameraVendorGalleryItem(
       handle: 90,
       filename: "DSCF0090.RAF",
@@ -1443,7 +1642,7 @@ final class RunnerTests: XCTestCase {
     ])
     let state = NativeGalleryHDPreviewState(snapshot: snapshot, loadedHandles: [])
 
-    XCTAssertEqual(state.loadedCount, 1)
+    XCTAssertEqual(state.loadedCount, 0)
     XCTAssertEqual(state.totalCount, 1)
   }
 
@@ -1540,7 +1739,7 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertTrue(source.contains("final class NativeGalleryModeControl: UIControl"))
     XCTAssertTrue(source.contains("circle.grid.2x2.fill"))
-    XCTAssertTrue(source.contains("HD 高清"))
+    XCTAssertTrue(source.contains("title: \"高清\""))
     XCTAssertTrue(source.contains("selectedBackgroundColor = NativeLuxuryTheme.ink"))
     XCTAssertTrue(source.contains("systemName: \"slider.horizontal.3\""))
     XCTAssertTrue(source.contains("systemName: \"square.stack.3d.up\""))
@@ -1548,8 +1747,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("galleryFilterButton.widthAnchor.constraint(equalToConstant: 74)"))
     XCTAssertTrue(source.contains("browseModeControl.heightAnchor.constraint(equalToConstant: 38)"))
     XCTAssertTrue(source.contains("galleryToolsButton.widthAnchor.constraint(equalToConstant: 74)"))
-    XCTAssertTrue(source.contains("UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)"))
-    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 13, weight: .bold)"))
+    XCTAssertTrue(source.contains("UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)"))
+    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 14, weight: .black)"))
     XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 15, weight: .semibold)"))
     XCTAssertTrue(source.contains("galleryHeaderCountLabel"))
     XCTAssertTrue(source.contains("galleryHeaderTitleStack"))
@@ -1568,11 +1767,10 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("countTitle: String"))
     XCTAssertTrue(source.contains("sortTitle: String"))
     XCTAssertTrue(source.contains("header.onSortTapped"))
-    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 20, weight: .black)"))
-    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 12, weight: .bold)"))
-    XCTAssertTrue(source.contains("countLabel.heightAnchor.constraint(equalToConstant: 28)"))
-    XCTAssertTrue(source.contains("selectionButton.heightAnchor.constraint(equalToConstant: 30)"))
-    XCTAssertTrue(source.contains("sortButton.heightAnchor.constraint(equalToConstant: 30)"))
+    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 15, weight: .black)"))
+    XCTAssertTrue(source.contains("UIFont.systemFont(ofSize: 13, weight: .medium)"))
+    XCTAssertTrue(source.contains("selectionButton.heightAnchor.constraint(equalToConstant: 28)"))
+    XCTAssertTrue(source.contains("sortButton.heightAnchor.constraint(equalToConstant: 28)"))
   }
 
   func testNativeGalleryFilterPanelCanExpandInBothBrowseModes() {
@@ -1661,6 +1859,88 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("initialPage.setDisplayedPage(true)"))
     XCTAssertTrue(source.contains("previousViewControllers.forEach"))
     XCTAssertTrue(source.contains("page.setDisplayedPage(true)"))
+  }
+
+  func testThumbnailFullScreenUsesReadOnlyHDCacheAndReturnsSettledHandle() throws {
+    let sourceURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/NativePhotoPreviewViewController.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+    let controllerStart = try XCTUnwrap(
+      source.range(of: "final class NativePhotoPreviewViewController")?.lowerBound
+    )
+    let pageStart = try XCTUnwrap(
+      source.range(of: "final class NativePhotoPreviewPageController", range: controllerStart..<source.endIndex)?.lowerBound
+    )
+    let controllerBody = String(source[controllerStart..<pageStart])
+
+    XCTAssertTrue(controllerBody.contains("readOnlyLoadedPreview"))
+    XCTAssertFalse(controllerBody.contains("restoreLoadedPreview"))
+    XCTAssertFalse(controllerBody.contains("previewImageCache.store"))
+    XCTAssertTrue(controllerBody.contains("onPreviewClosed(items[currentIndex].handle, previewCatalogIdentity)"))
+    let transitionStart = try XCTUnwrap(
+      controllerBody.range(of: "willTransitionTo pendingViewControllers")?.lowerBound
+    )
+    let transitionEnd = try XCTUnwrap(
+      controllerBody.range(of: "didFinishAnimating finished", range: transitionStart..<controllerBody.endIndex)?.lowerBound
+    )
+    XCTAssertFalse(String(controllerBody[transitionStart..<transitionEnd]).contains("currentIndex = page.index"))
+  }
+
+  func testLinkedHDFullScreenUsesExistingPipelineAndNeverFetchesPTPDirectly() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let controller = try String(
+      contentsOf: root.appendingPathComponent("Runner/NativeGalleryHDFullScreenViewController.swift"),
+      encoding: .utf8
+    )
+    let gallery = try String(
+      contentsOf: root.appendingPathComponent("Runner/NativeGalleryViewController.swift"),
+      encoding: .utf8
+    )
+
+    XCTAssertTrue(controller.contains("runtime.focusGalleryHDFullScreen(handle: currentHandle)"))
+    XCTAssertTrue(controller.contains("runtime.observeGalleryPreview"))
+    XCTAssertFalse(controller.contains("requestPreviewImageWithInfo"))
+    XCTAssertFalse(controller.contains("fetchPreviewImageWithInfo"))
+    XCTAssertTrue(controller.contains("onClosed(currentHandle, context.catalogIdentity)"))
+    XCTAssertTrue(gallery.contains("case .highDefinition:"))
+    XCTAssertTrue(gallery.contains("NativeGalleryHDFullScreenViewController"))
+  }
+
+  func testHDFullScreenReturnPositionRequiresMatchingCatalogAndCurrentHandle() {
+    let openingCatalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let replacementCatalog = CameraGalleryCatalogIdentity.fixture(generation: 2)
+    let snapshot = NativeGalleryHDPreviewSnapshot.fixture(handles: [10, 20, 30])
+
+    XCTAssertEqual(
+      NativeGalleryHDFullScreenReturnPolicy.indexPath(
+        handle: 20,
+        openingCatalogIdentity: openingCatalog,
+        currentCatalogIdentity: openingCatalog,
+        snapshot: snapshot
+      ),
+      IndexPath(item: 1, section: 0)
+    )
+    XCTAssertNil(
+      NativeGalleryHDFullScreenReturnPolicy.indexPath(
+        handle: 20,
+        openingCatalogIdentity: openingCatalog,
+        currentCatalogIdentity: replacementCatalog,
+        snapshot: snapshot
+      )
+    )
+    XCTAssertNil(
+      NativeGalleryHDFullScreenReturnPolicy.indexPath(
+        handle: 99,
+        openingCatalogIdentity: openingCatalog,
+        currentCatalogIdentity: openingCatalog,
+        snapshot: snapshot
+      )
+    )
   }
 
   func testFullScreenPreviewUsesCatalogIdentityBoundRequestAndBalancedAdmission() throws {
@@ -1765,7 +2045,7 @@ final class RunnerTests: XCTestCase {
   func testNativeGalleryThumbnailLayoutMatchesAndroidGridSpacing() {
     XCTAssertEqual(NativeGalleryGridLayoutPolicy.androidGridSpacing, 2)
     XCTAssertEqual(NativeGalleryAndroidParityGridPolicy.horizontalInset, 0)
-    XCTAssertEqual(NativeGalleryAndroidParityGridPolicy.sectionHeaderHeight, 48)
+    XCTAssertEqual(NativeGalleryAndroidParityGridPolicy.sectionHeaderHeight, 40)
   }
 
   func testNativeGalleryContentUpdatesDoNotReloadWholeCollection() throws {
@@ -1891,6 +2171,46 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertNil(cache.restoreLoadedPreview(for: identities[0]))
     XCTAssertEqual(cache.loadedHandles(for: catalog), Set([2, 3]))
+  }
+
+  func testNativeGalleryHighDefinitionPreviewCacheReadOnlyDiskHitDoesNotChangeLRUOrder() throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-read-only-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(maxEntries: 2, directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let identities = [1, 2, 3].map {
+      CameraGalleryMediaIdentity(catalog: catalog, handle: $0, variant: .hdPreview)
+    }
+    cache.store(Data([1]), for: identities[0], objectOrientation: 2)
+    cache.store(Data([2]), for: identities[1], objectOrientation: 4)
+    cache.releaseMemoryData(for: identities[0])
+
+    XCTAssertEqual(cache.readOnlyLoadedPreview(for: identities[0])?.data, Data([1]))
+    XCTAssertEqual(cache.readOnlyLoadedPreview(for: identities[0])?.objectOrientation, 2)
+    cache.store(Data([3]), for: identities[2])
+
+    XCTAssertNil(cache.readOnlyLoadedPreview(for: identities[0]))
+    XCTAssertEqual(cache.loadedHandles(for: catalog), Set([2, 3]))
+  }
+
+  func testNativeGalleryHighDefinitionPreviewCacheDoesNotEvictPinnedFullScreenHandles() throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-pinned-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(maxEntries: 3, directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let identities = [1, 2, 3, 4].map {
+      CameraGalleryMediaIdentity(catalog: catalog, handle: $0, variant: .hdPreview)
+    }
+    identities.prefix(3).enumerated().forEach { index, identity in
+      cache.store(Data([UInt8(index + 1)]), for: identity)
+    }
+    cache.setPinnedHandles([1, 2, 3], for: catalog)
+    cache.store(Data([4]), for: identities[3])
+
+    XCTAssertEqual(cache.loadedHandles(for: catalog), Set([1, 2, 3]))
+    XCTAssertNil(cache.readOnlyLoadedPreview(for: identities[3]))
   }
 
   func testHDPreviewCacheUsesSessionEpochHandleAndVariantIdentity() throws {
@@ -2079,6 +2399,156 @@ final class RunnerTests: XCTestCase {
     await pipeline.suspend()
 
     XCTAssertEqual(Array(fetchedHandles.prefix(2)), [1, 4])
+  }
+
+  @MainActor
+  func testHDPreviewPipelineSameCatalogSnapshotUpdateStartsNewlyLoadableHandle() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-snapshot-refresh-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let unresolvedItem = CameraVendorGalleryItem(
+      handle: 7,
+      filename: "0x00000007",
+      formatLabel: "",
+      captureDate: "20260802",
+      byteSizeText: ""
+    )
+    let resolvedItem = CameraVendorGalleryItem(
+      handle: 7,
+      filename: "DSCF0007.HEIC",
+      formatLabel: "HEIF",
+      captureDate: "20260802",
+      byteSizeText: "4 MB"
+    )
+    let unresolved = NativeGalleryHDPreviewSnapshot(sections: [
+      NativeGalleryHDPreviewSection(
+        day: nil,
+        title: "8月2日",
+        orderedRepresentedHandles: [7],
+        items: [NativeGalleryHDPreviewItem(displayItem: unresolvedItem, rawSidecar: nil)]
+      ),
+    ])
+    let resolved = NativeGalleryHDPreviewSnapshot(sections: [
+      NativeGalleryHDPreviewSection(
+        day: nil,
+        title: "8月2日",
+        orderedRepresentedHandles: [7],
+        items: [NativeGalleryHDPreviewItem(displayItem: resolvedItem, rawSidecar: nil)]
+      ),
+    ])
+    var fetchedHandles: [Int] = []
+    var suspendCount = 0
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: { suspendCount += 1 },
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        return CameraGalleryPreviewResult(data: Data([7]), objectOrientation: nil)
+      },
+      publish: { _ in }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: unresolved,
+      visibleHandles: [7]
+    )
+    await pipeline.waitUntilIdle()
+    XCTAssertTrue(fetchedHandles.isEmpty)
+
+    await pipeline.updateSnapshot(
+      catalogIdentity: catalog,
+      snapshot: resolved
+    )
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(fetchedHandles, [7])
+    XCTAssertEqual(pipeline.state?.snapshot, resolved)
+    XCTAssertEqual(suspendCount, 1)
+  }
+
+  @MainActor
+  func testHDPreviewPipelineFullScreenFocusUsesCurrentNextPrevious() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-fullscreen-focus-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var fetchedHandles: [Int] = []
+    var firstFetchContinuation: CheckedContinuation<Void, Never>?
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: {},
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        if fetchedHandles.count == 1 {
+          await withCheckedContinuation { continuation in
+            firstFetchContinuation = continuation
+          }
+        }
+        return CameraGalleryPreviewResult(
+          data: Data([UInt8(identity.handle)]),
+          objectOrientation: nil
+        )
+      },
+      publish: { _ in }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: .fixture(handles: [1, 2, 3, 4]),
+      visibleHandles: [1]
+    )
+    for _ in 0..<100 where firstFetchContinuation == nil { await Task.yield() }
+    pipeline.focusFullScreen(on: 3)
+    firstFetchContinuation?.resume()
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(fetchedHandles, [1, 3, 4, 2])
+    XCTAssertEqual(cache.loadedHandles(for: catalog), Set([1, 2, 3, 4]))
+  }
+
+  @MainActor
+  func testHDPreviewPipelineFallsBackToListFocusWhenSnapshotRemovesFullScreenHandle() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-fullscreen-refresh-fallback-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var fetchedHandles: [Int] = []
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: {},
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        return CameraGalleryPreviewResult(
+          data: Data([UInt8(identity.handle)]),
+          objectOrientation: nil
+        )
+      },
+      publish: { _ in }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: .fixture(handles: [3]),
+      visibleHandles: [1]
+    )
+    await pipeline.waitUntilIdle()
+    pipeline.focusFullScreen(on: 3)
+
+    await pipeline.updateSnapshot(
+      catalogIdentity: catalog,
+      snapshot: .fixture(handles: [1, 2, 4])
+    )
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(fetchedHandles, [3, 1, 2, 4])
   }
 
   @MainActor
@@ -2637,10 +3107,10 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(descriptor.legalDisclaimer?.contains("not affiliated") == true)
   }
 
-  func testFujifilmXSeriesProfilePreservesCurrentXt5ConnectionAndDownloadPolicies() {
-    let profile = FujifilmXSeriesProfile.xt5Current
+  func testFujifilmXSeriesProfileCurrentVerifiedBaselinePreservesConnectionAndDownloadPolicies() {
+    let profile = FujifilmXSeriesProfile.currentVerifiedBaseline
 
-    XCTAssertEqual(profile.id, "fujifilm-x-series-xt5-current")
+    XCTAssertEqual(profile.id, "fujifilm-x-series-current-verified-baseline")
     XCTAssertEqual(
       profile.ptpStartupDelaySeconds,
       CameraVendorGalleryPtpStartupPolicy.startupDelaySeconds(didCompleteWifiHandoff: true)
@@ -2653,7 +3123,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testFujifilmXSeriesProfilePreservesCurrentObjectSizePolicy() {
-    let profile = FujifilmXSeriesProfile.xt5Current
+    let profile = FujifilmXSeriesProfile.currentVerifiedBaseline
 
     XCTAssertFalse(profile.shouldSkipFreshFileInfoProbe(formatLabel: "HEIF", cachedExpectedSize: 100))
     XCTAssertTrue(profile.shouldSkipFreshFileInfoProbe(formatLabel: "RAW", cachedExpectedSize: 100))
@@ -2683,7 +3153,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testFujifilmCameraAdapterCreatesCurrentGallerySession() {
-    let adapter = FujifilmCameraAdapter(profile: .xt5Current)
+    let adapter = FujifilmCameraAdapter(profile: .currentVerifiedBaseline)
     let session = adapter.makeGallerySession()
 
     XCTAssertEqual(adapter.descriptor.id, "fujifilm-x-series")
@@ -2691,39 +3161,42 @@ final class RunnerTests: XCTestCase {
   }
 
   func testFujifilmCameraAdapterExposesCurrentProfileForDiagnostics() {
-    let adapter = FujifilmCameraAdapter(profile: .xt5Current)
+    let adapter = FujifilmCameraAdapter(profile: .currentVerifiedBaseline)
 
-    XCTAssertEqual(adapter.profile.id, FujifilmXSeriesProfile.xt5Current.id)
+    XCTAssertEqual(adapter.profile.id, FujifilmXSeriesProfile.currentVerifiedBaseline.id)
   }
 
   func testNativeConnectUsesDefaultFujifilmAdapterDescriptor() {
+    XCTAssertEqual(
+      NativeCameraAdapterRegistry.defaultAdapter.profile,
+      FujifilmXSeriesProfile.currentVerifiedBaseline
+    )
+
     let descriptor = NativeCameraAdapterRegistry.defaultAdapterDescriptor
 
     XCTAssertEqual(descriptor.id, "fujifilm-x-series")
   }
 
-  func testCameraVendorAdvertisementMatcherAcceptsCameraVendorName() {
+  func testCameraVendorAdvertisementMatcherAcceptsManufacturerTokenRegardlessOfName() {
     let match = CameraVendorDeviceMatcher.matchAdvertisement(
-      name: "CAMERA-DEVICE-A",
+      name: "Arbitrary Display Label",
       serviceUUIDs: [],
-      manufacturerData: nil
+      manufacturerData: Data([0xD8, 0x04, 0x02, 0x11, 0x22, 0x33, 0x44])
     )
 
     XCTAssertNotNil(match)
     XCTAssertEqual(match?.appVariant, .unknown)
-    XCTAssertNil(match?.pairingToken)
+    XCTAssertEqual(match?.pairingToken, Data([0x11, 0x22, 0x33, 0x44]))
   }
 
-  func testCameraVendorAdvertisementMatcherAcceptsFujifilmXSeriesModelName() {
+  func testCameraVendorAdvertisementMatcherDoesNotAdmitObservedModelNameWithoutProtocolEvidence() {
     let match = CameraVendorDeviceMatcher.matchAdvertisement(
       name: "X-T5",
       serviceUUIDs: [],
       manufacturerData: nil
     )
 
-    XCTAssertNotNil(match)
-    XCTAssertEqual(match?.resolvedName, "X-T5")
-    XCTAssertEqual(match?.appVariant, .unknown)
+    XCTAssertNil(match)
   }
 
   func testCameraVendorAdvertisementMatcherAcceptsCameraRemoteUuidWithoutName() {
@@ -2762,14 +3235,266 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(match?.pairingToken, Data([0x01, 0x02, 0x03, 0x04]))
   }
 
+  func testRememberedRedReconnectAcceptsExactEndpointWith123D() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    XCTAssertTrue(
+      CameraVendorRememberedRedReconnectAdmissionPolicy.shouldAdmit(
+        observedPeripheralID: peripheralID,
+        rememberedPeripheralID: peripheralID,
+        serviceUUIDs: [CameraVendorDeviceMatcher.securePairServiceUUIDString]
+      )
+    )
+  }
+
+  func testRememberedRedReconnectRejectsWrongEndpoint() {
+    let rememberedID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+    let observedID = UUID(uuidString: "A3DD810A-E306-8298-E4A0-D94124300FD7")!
+
+    XCTAssertFalse(
+      CameraVendorRememberedRedReconnectAdmissionPolicy.shouldAdmit(
+        observedPeripheralID: observedID,
+        rememberedPeripheralID: rememberedID,
+        serviceUUIDs: [CameraVendorDeviceMatcher.securePairServiceUUIDString]
+      )
+    )
+  }
+
+  func testRememberedRedReconnectRejectsWrongService() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    XCTAssertFalse(
+      CameraVendorRememberedRedReconnectAdmissionPolicy.shouldAdmit(
+        observedPeripheralID: peripheralID,
+        rememberedPeripheralID: peripheralID,
+        serviceUUIDs: [CameraVendorDeviceMatcher.standbyServiceUUIDString]
+      )
+    )
+  }
+
+  func testRememberedRedReconnectBuildsTypedMatchWithoutModelFallback() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+    let services = [CameraVendorDeviceMatcher.securePairServiceUUIDString]
+    let manufacturerData = Data([0xD8, 0x04, 0x01, 0x31, 0x41, 0x44, 0x36, 0x33])
+
+    XCTAssertNil(
+      CameraVendorDeviceMatcher.matchAdvertisement(
+        name: "X-M5",
+        serviceUUIDs: services,
+        manufacturerData: manufacturerData
+      )
+    )
+
+    let match = CameraVendorDeviceMatcher.matchRememberedRedReconnectAdvertisement(
+      name: "X-M5",
+      observedPeripheralID: peripheralID,
+      rememberedPeripheralID: peripheralID,
+      rememberedAppVariant: .standby,
+      serviceUUIDs: services,
+      manufacturerData: manufacturerData
+    )
+
+    XCTAssertEqual(match?.resolvedName, "X-M5")
+    XCTAssertEqual(match?.appVariant, .standby)
+    XCTAssertEqual(match?.admission, .rememberedRedReconnect)
+    XCTAssertTrue(match?.reasons.contains("remembered-endpoint") == true)
+    XCTAssertTrue(match?.reasons.contains("service:ConnectedDeviceInformationRED") == true)
+  }
+
+  func testRememberedRedReconnectAdmissionRunsBeforeGenericAdvertisementMatcher() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+    let methodStart = try XCTUnwrap(
+      source.range(of: "func centralManager(\n    _ central: CBCentralManager,\n    didDiscover peripheral: CBPeripheral")?.lowerBound
+    )
+    let methodEnd = try XCTUnwrap(
+      source.range(of: "private func logUnmatchedAdvertisementSample", range: methodStart..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[methodStart..<methodEnd])
+    let rememberedAdmission = try XCTUnwrap(
+      body.range(of: "matchRememberedRedReconnectAdvertisement")?.lowerBound
+    )
+    let genericAdmission = try XCTUnwrap(
+      body.range(of: "matchAdvertisement", range: rememberedAdmission..<body.endIndex)?.lowerBound
+    )
+
+    XCTAssertLessThan(rememberedAdmission, genericAdmission)
+  }
+
+  func testRememberedRedReconnectIdentityAcceptsExactEndpointAndFullSerial() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    XCTAssertEqual(
+      CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+        admission: .rememberedRedReconnect,
+        rememberedPeripheralID: peripheralID,
+        connectedPeripheralID: peripheralID,
+        rememberedSerialNumber: "AD63001234",
+        connectedSerialNumber: "AD63001234"
+      ),
+      .accepted
+    )
+  }
+
+  func testRememberedRedReconnectIdentityRejectsMissingStoredSerial() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    for missingSerial in [nil, "", "  ", "-"] as [String?] {
+      XCTAssertEqual(
+        CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+          admission: .rememberedRedReconnect,
+          rememberedPeripheralID: peripheralID,
+          connectedPeripheralID: peripheralID,
+          rememberedSerialNumber: missingSerial,
+          connectedSerialNumber: "AD63001234"
+        ),
+        .rejected(reason: .missingRememberedSerial)
+      )
+    }
+  }
+
+  func testRememberedRedReconnectIdentityRejectsMissingObservedSerial() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    for missingSerial in [nil, "", "  ", "-"] as [String?] {
+      XCTAssertEqual(
+        CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+          admission: .rememberedRedReconnect,
+          rememberedPeripheralID: peripheralID,
+          connectedPeripheralID: peripheralID,
+          rememberedSerialNumber: "AD63001234",
+          connectedSerialNumber: missingSerial
+        ),
+        .rejected(reason: .missingConnectedSerial)
+      )
+    }
+  }
+
+  func testRememberedRedReconnectIdentityRejectsSerialMismatch() {
+    let peripheralID = UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90")!
+
+    XCTAssertEqual(
+      CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+        admission: .rememberedRedReconnect,
+        rememberedPeripheralID: peripheralID,
+        connectedPeripheralID: peripheralID,
+        rememberedSerialNumber: "AD63001234",
+        connectedSerialNumber: "AD63005678"
+      ),
+      .rejected(reason: .serialMismatch)
+    )
+  }
+
+  func testRememberedRedReconnectIdentityRejectsEndpointMismatch() {
+    XCTAssertEqual(
+      CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+        admission: .rememberedRedReconnect,
+        rememberedPeripheralID: UUID(uuidString: "42D39012-FB38-3F92-C07A-53625FCCAB90"),
+        connectedPeripheralID: UUID(uuidString: "A3DD810A-E306-8298-E4A0-D94124300FD7"),
+        rememberedSerialNumber: "AD63001234",
+        connectedSerialNumber: "AD63001234"
+      ),
+      .rejected(reason: .endpointMismatch)
+    )
+  }
+
+  func testGenericAdvertisementDoesNotRequireRememberedRedIdentityGate() {
+    XCTAssertEqual(
+      CameraVendorRememberedRedReconnectIdentityPolicy.decision(
+        admission: .generic,
+        rememberedPeripheralID: nil,
+        connectedPeripheralID: nil,
+        rememberedSerialNumber: nil,
+        connectedSerialNumber: nil
+      ),
+      .notRequired
+    )
+  }
+
+  func testRememberedRedReconnectIdentityGateRunsBeforeHandshakeMutation() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+    let methodStart = try XCTUnwrap(
+      source.range(of: "private func maybeStartPairing(on peripheral: CBPeripheral)")?.lowerBound
+    )
+    let methodEnd = try XCTUnwrap(
+      source.range(of: "private func startPairingIfReady", range: methodStart..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[methodStart..<methodEnd])
+    let identityGate = try XCTUnwrap(
+      body.range(of: "CameraVendorRememberedRedReconnectIdentityPolicy.decision")?.lowerBound
+    )
+    let handshakeMutation = try XCTUnwrap(
+      body.range(of: "handshakeCoordinator.markHandshakeStarted()")?.lowerBound
+    )
+
+    XCTAssertLessThan(identityGate, handshakeMutation)
+    XCTAssertTrue(body.contains("central.cancelPeripheralConnection(peripheral)"))
+  }
+
+  func testRememberedRedReconnectIdentityRejectionStatusSurvivesDisconnectCallback() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+    let gateStart = try XCTUnwrap(
+      source.range(of: "private func maybeStartPairing(on peripheral: CBPeripheral)")?.lowerBound
+    )
+    let gateEnd = try XCTUnwrap(
+      source.range(of: "private func startPairingIfReady", range: gateStart..<source.endIndex)?.lowerBound
+    )
+    let gateBody = String(source[gateStart..<gateEnd])
+    let rejectionState = try XCTUnwrap(
+      gateBody.range(of: "pendingRememberedRedReconnectIdentityRejectionReason = reason")?.lowerBound
+    )
+    let cancellation = try XCTUnwrap(
+      gateBody.range(of: "central.cancelPeripheralConnection(peripheral)")?.lowerBound
+    )
+    XCTAssertLessThan(rejectionState, cancellation)
+
+    let disconnectStart = try XCTUnwrap(
+      source.range(of: "didDisconnectPeripheral peripheral: CBPeripheral")?.lowerBound
+    )
+    let disconnectEnd = try XCTUnwrap(
+      source.range(of: "extension CameraVendorBluetoothService: CBPeripheralDelegate", range: disconnectStart..<source.endIndex)?.lowerBound
+    )
+    let disconnectBody = String(source[disconnectStart..<disconnectEnd])
+    let preservedStatus = try XCTUnwrap(
+      disconnectBody.range(of: "pendingRememberedRedReconnectIdentityRejectionReason")?.lowerBound
+    )
+    let genericStatus = try XCTUnwrap(
+      disconnectBody.range(of: "updateStatus(\"连接已断开\"")?.lowerBound
+    )
+
+    XCTAssertLessThan(preservedStatus, genericStatus)
+    XCTAssertTrue(disconnectBody.contains("相机身份校验失败，请重新配对"))
+  }
+
   func testCameraVendorAdvertisementMatcherRejectsUnrelatedAdvertisement() {
     let match = CameraVendorDeviceMatcher.matchAdvertisement(
       name: "Unrelated Camera",
       serviceUUIDs: [],
-      manufacturerData: Data([0xD8, 0x04, 0x02, 0x10, 0x20, 0x30, 0x40])
+      manufacturerData: nil
     )
 
     XCTAssertNil(match)
+  }
+
+  func testCameraVendorAdvertisementMatcherRejectsShortPairingTokenWithoutKnownService() {
+    let match = CameraVendorDeviceMatcher.matchAdvertisement(
+      name: "Arbitrary Display Label",
+      serviceUUIDs: [],
+      manufacturerData: Data([0x02, 0x99, 0x88, 0x77, 0x66])
+    )
+
+    XCTAssertNil(match)
+  }
+
+  func testCameraVendorAdvertisementMatcherExtractsShortPairingTokenAfterKnownServiceMatch() {
+    let match = CameraVendorDeviceMatcher.matchAdvertisement(
+      name: nil,
+      serviceUUIDs: [CameraVendorDeviceMatcher.legacyRemoteServiceUUIDString],
+      manufacturerData: Data([0x02, 0x99, 0x88, 0x77, 0x66])
+    )
+
+    XCTAssertNotNil(match)
+    XCTAssertEqual(match?.appVariant, .legacyRemote)
+    XCTAssertEqual(match?.pairingToken, Data([0x99, 0x88, 0x77, 0x66]))
   }
 
   func testPairingTokenExtractsFromManufacturerDataWithCompanyPrefix() {
@@ -2794,6 +3519,138 @@ final class RunnerTests: XCTestCase {
     )
 
     XCTAssertNil(token)
+  }
+
+  func testManufacturerDiagnosticSummaryRedactsKnownPairingFrame() {
+    let manufacturerData = Data([0xD8, 0x04, 0x02, 0x11, 0x22, 0x33, 0x44])
+    let first = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(manufacturerData)
+    let second = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(manufacturerData)
+    let differentToken = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+      Data([0xD8, 0x04, 0x02, 0xAA, 0xBB, 0xCC, 0xDD])
+    )
+
+    XCTAssertEqual(first, second)
+    XCTAssertEqual(first, differentToken)
+    XCTAssertTrue(first.contains("family=fujifilm-pairing"))
+    XCTAssertTrue(first.contains("length=7"))
+    XCTAssertTrue(first.contains("redacted=true"))
+    XCTAssertNotNil(
+      first.range(of: #"fingerprint=[0-9a-f]{16}"#, options: .regularExpression)
+    )
+
+    var persisted: [String] = []
+    let pipeline = CameraDiagnosticPipeline(
+      persist: { persisted.append($0) },
+      observe: nil
+    )
+    pipeline.emitLegacy("BLE_ADVERTISEMENT mfg \(first)")
+    XCTAssertEqual(persisted.count, 1)
+
+    for message in [first] + persisted {
+      let lowercaseMessage = message.lowercased()
+      XCTAssertFalse(lowercaseMessage.contains("11223344"))
+      XCTAssertFalse(lowercaseMessage.contains("d8040211223344"))
+      XCTAssertFalse(lowercaseMessage.contains("pairingtoken"))
+      XCTAssertFalse(lowercaseMessage.contains("pairing token"))
+    }
+  }
+
+  func testManufacturerFingerprintIgnoresTokenEntropyAndUsesSafeStructure() {
+    func fingerprint(_ summary: String) -> String {
+      summary.components(separatedBy: "fingerprint=").last ?? ""
+    }
+
+    let knownFingerprints = Set((0...255).map { value in
+      fingerprint(
+        CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+          Data([0xD8, 0x04, 0x02, UInt8(value), 0x33, 0x44, 0x55])
+        )
+      )
+    })
+    XCTAssertEqual(knownFingerprints.count, 1)
+
+    let legacyFingerprints = Set((0...255).map { value in
+      fingerprint(
+        CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+          Data([0x02, UInt8(value), 0x88, 0x77, 0x66])
+        )
+      )
+    })
+    XCTAssertEqual(legacyFingerprints.count, 1)
+
+    let baseline = knownFingerprints.first!
+    let changedFamily = fingerprint(
+      CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+        Data([0xD8, 0x04, 0x01, 0x11, 0x33, 0x44, 0x55])
+      )
+    )
+    let changedStructure = fingerprint(
+      CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+        Data([0xD8, 0x04, 0x02, 0x11, 0x33, 0x44, 0x55, 0x00])
+      )
+    )
+    XCTAssertNotEqual(baseline, changedFamily)
+    XCTAssertNotEqual(baseline, changedStructure)
+
+    let unknownA = fingerprint(
+      CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+        Data([0x90, 0x01, 0x02, 0x03])
+      )
+    )
+    let unknownB = fingerprint(
+      CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+        Data([0x90, 0xFE, 0xFD, 0xFC])
+      )
+    )
+    XCTAssertEqual(unknownA, unknownB)
+    XCTAssertNotEqual(
+      unknownA,
+      fingerprint(
+        CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+          Data([0x90, 0x01, 0x02, 0x03, 0x04])
+        )
+      )
+    )
+  }
+
+  func testManufacturerDiagnosticSummaryHandlesAbsentShortAndLegacyFrames() {
+    let absent = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(nil)
+    let short = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(Data([0xD8, 0x04]))
+    let legacy = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(
+      Data([0x02, 0x99, 0x88, 0x77, 0x66])
+    )
+
+    XCTAssertEqual(absent, "family=absent length=0 redacted=true fingerprint=none")
+    XCTAssertTrue(short.contains("family=truncated"))
+    XCTAssertTrue(short.contains("length=2"))
+    XCTAssertNotNil(
+      short.range(of: #"fingerprint=[0-9a-f]{16}"#, options: .regularExpression)
+    )
+    XCTAssertTrue(legacy.contains("family=legacy-pairing"))
+    XCTAssertTrue(legacy.contains("length=5"))
+    XCTAssertNotNil(
+      legacy.range(of: #"fingerprint=[0-9a-f]{16}"#, options: .regularExpression)
+    )
+    XCTAssertFalse(legacy.lowercased().contains("99887766"))
+    XCTAssertFalse(legacy.lowercased().contains("0299887766"))
+  }
+
+  func testDurableManufacturerDiagnosticsUseSummaryWithoutRawHexSites() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+
+    XCTAssertFalse(source.contains("hexString(manufacturerData)"))
+    XCTAssertTrue(
+      source.contains(
+        "let manufacturerSummary = " +
+        "CameraDiagnosticPayloadSummary.manufacturerAdvertisement(manufacturerData)"
+      )
+    )
+    XCTAssertGreaterThanOrEqual(
+      source.components(separatedBy: "manufacturerSummary").count - 1,
+      5
+    )
+    XCTAssertTrue(source.contains("return manufacturerData.subdata(in: 3..<7)"))
+    XCTAssertTrue(source.contains("return manufacturerData.subdata(in: 1..<5)"))
   }
 
   func testPairingPayloadUsesTokenBytesUnchanged() {
@@ -3158,15 +4015,15 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(CameraVendorWifiJoinDiagnostics.shouldContinueAssociationCheck(after: error))
   }
 
-  func testWifiJoinDiagnosticsRequestsLocationAuthorizationWhenNeeded() {
-    XCTAssertTrue(
-      CameraVendorWifiJoinDiagnostics.shouldRequestLocationAuthorization(for: CLAuthorizationStatus.notDetermined)
+  func testWifiJoinDoesNotRequestLocationAuthorization() throws {
+    let source = try runnerSource(
+      "CameraVendorBluetoothService.swift",
+      "CameraVendorWifiPolicy.swift"
     )
-    XCTAssertFalse(
-      CameraVendorWifiJoinDiagnostics.shouldRequestLocationAuthorization(
-        for: CLAuthorizationStatus.authorizedWhenInUse
-      )
-    )
+
+    XCTAssertFalse(source.contains("CameraVendorWifiLocationAuthorizer"))
+    XCTAssertFalse(source.contains("CLLocationManager"))
+    XCTAssertFalse(source.contains("requestWhenInUseAuthorization()"))
   }
 
   func testWifiAssociationReadinessDoesNotUsePtpProbeBeforeGallerySession() {
@@ -3186,29 +4043,13 @@ final class RunnerTests: XCTestCase {
     )
   }
 
-  func testHiddenGalleryRoutePolicyOnlyRunsStrictReferenceAppAfterBleHandoff() {
-    let routes = CameraVendorGalleryRoutePolicy.hiddenDiagnosticRoutes
+  func testProductionStrategyDefinitionsPreserveStrictReferenceAppWireBaseline() {
+    let activation = ActivationStrategyDefinition.currentWireBaseline
+    let ptpInit = PtpInitStrategyDefinition.currentWireBaseline
 
-    XCTAssertEqual(
-      routes.map(\.id),
-      [.strictReferenceApp]
-    )
-    XCTAssertEqual(routes.count, 1)
-    XCTAssertEqual(routes[0].launchRequestPayload, Data([0x03, 0x00]))
-    XCTAssertEqual(routes[0].ptpStartupDelaySeconds, 0)
-  }
-
-  func testHiddenGalleryRoutePolicyStopsAfterSuccessfulItems() {
-    let item = CameraVendorGalleryItem(
-      handle: 1,
-      filename: "DSCF0001.JPG",
-      formatLabel: "JPG",
-      captureDate: "2026:04:30 14:00:00",
-      byteSizeText: "1 MB"
-    )
-
-    XCTAssertTrue(CameraVendorGalleryRoutePolicy.shouldStopRouteSearch(after: [item]))
-    XCTAssertFalse(CameraVendorGalleryRoutePolicy.shouldStopRouteSearch(after: []))
+    XCTAssertEqual(activation.launchRequestPayload, Data([0x03, 0x00]))
+    XCTAssertFalse(activation.allowsUnverifiedWifiHandoffAfterRecoverableError)
+    XCTAssertEqual(ptpInit.startupDelaySeconds, 0)
   }
 
   func testBluetoothConnectFailurePolicyRecognizesRemovedPairingInformation() {
@@ -3420,21 +4261,25 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(CameraVendorPtpConnectionStartupPolicy.shouldRetry(afterFailedAttempt: 5))
   }
 
-  func testPriorityDownloadReconnectUsesSameBoundedRetryWindowAsMainPtpConnect() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+  func testPriorityDownloadReconnectUsesBoundPtpInitDefinitionTiming() throws {
+    let source = try runnerSource("CameraVendorPtpSession.swift")
     let methodStart = try XCTUnwrap(source.range(of: "func ensureConnectedForPriorityDownload() throws")?.lowerBound)
     let methodEnd = try XCTUnwrap(
       source.range(of: "private func performStandardGalleryHandshake() throws", range: methodStart..<source.endIndex)?.lowerBound
     )
     let methodBody = String(source[methodStart..<methodEnd])
 
-    XCTAssertTrue(methodBody.contains("CameraVendorPtpConnectionStartupPolicy.maxAttempts"))
-    XCTAssertTrue(methodBody.contains("CameraVendorPtpConnectionStartupPolicy.retryDelaySeconds(afterFailedAttempt: attempt)"))
-    XCTAssertTrue(methodBody.contains("CameraVendorPtpConnectionStartupPolicy.shouldRetry(afterFailedAttempt: attempt)"))
+    XCTAssertTrue(
+      methodBody.contains("1...ptpInitDefinition.retryTiming.connectionMaxAttempts")
+    )
+    XCTAssertTrue(methodBody.contains("ptpInitDefinition.startupDelaySeconds"))
+    XCTAssertTrue(
+      methodBody.contains("backoff: ptpInitDefinition.retryTiming.connectionRetryBackoff")
+    )
+    XCTAssertFalse(methodBody.contains("CameraVendorPtpConnectionStartupPolicy.maxAttempts"))
+    XCTAssertFalse(
+      methodBody.contains("CameraVendorPtpConnectionStartupPolicy.shouldRetry(afterFailedAttempt: attempt)")
+    )
     XCTAssertTrue(methodBody.contains("PTP_PRIORITY_DOWNLOAD_RECONNECT_RETRY"))
     XCTAssertTrue(methodBody.contains("Thread.sleep(forTimeInterval: delay)"))
   }
@@ -3529,6 +4374,10 @@ final class RunnerTests: XCTestCase {
     let relativeFiles = [
       "Runner/CameraVendorBluetoothService.swift",
       "Runner/CameraVendorGalleryMainlineSessionLoader.swift",
+      "Runner/CameraVendorOriginalTransferWorker.swift",
+      "Runner/CameraVendorPtpSession.swift",
+      "Runner/CameraVendorPtpSocket.swift",
+      "Runner/CameraVendorRealtimeGalleryService.swift",
       "Runner/CameraSessionTransferExecutor.swift",
       "Runner/CameraSessionRuntime.swift",
       "Runner/CameraSessionBackgroundSupervisor.swift",
@@ -3560,11 +4409,11 @@ final class RunnerTests: XCTestCase {
       }
     }
 
-    let vendor = try XCTUnwrap(sources["Runner/CameraVendorBluetoothService.swift"])
-    XCTAssertTrue(vendor.contains("PTP_PRIORITY_DOWNLOAD_BATCH_BEGIN"))
-    XCTAssertTrue(vendor.contains("PTP_DOWNLOAD_D235_PROFILE"))
-    XCTAssertTrue(vendor.contains("executor=original-read-image"))
-    XCTAssertTrue(vendor.contains("withExclusiveDownloadWindow"))
+    let productionSource = sources.values.joined(separator: "\n")
+    XCTAssertTrue(productionSource.contains("PTP_PRIORITY_DOWNLOAD_BATCH_BEGIN"))
+    XCTAssertTrue(productionSource.contains("PTP_DOWNLOAD_D235_PROFILE"))
+    XCTAssertTrue(productionSource.contains("executor=original-read-image"))
+    XCTAssertTrue(productionSource.contains("withExclusiveDownloadWindow"))
   }
 
   func testDebugPtpNetworkServicePolicyDefaultsToCurrentWithoutArgument() {
@@ -3605,11 +4454,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testPtpResponsiveDataProfileIsIsolatedAndAppliedBeforeConnect() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSocket.swift", "CameraVendorPtpSession.swift")
     XCTAssertTrue(source.contains("CameraVendorDebugPtpNetworkServicePolicy"))
     XCTAssertTrue(source.contains("--camtransfer-debug-ptp-network-service=responsive-data"))
     XCTAssertTrue(source.contains("SO_NET_SERVICE_TYPE"))
@@ -3617,14 +4462,14 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("PTP_NETWORK_SERVICE_PROFILE"))
     XCTAssertTrue(source.contains("guard networkServiceProfile == .responsiveData else { return }"))
 
-    let socketStart = try XCTUnwrap(source.range(of: "private final class CameraVendorPtpSocket")?.lowerBound)
-    let socketEnd = try XCTUnwrap(source.range(of: "private final class CameraVendorPtpDownloadCancellation")?.lowerBound)
+    let socketStart = try XCTUnwrap(source.range(of: "final class CameraVendorPtpSocket")?.lowerBound)
+    let socketEnd = try XCTUnwrap(source.range(of: "final class CameraVendorPtpDownloadCancellation")?.lowerBound)
     let socketSource = String(source[socketStart..<socketEnd])
     let profileApply = try XCTUnwrap(socketSource.range(of: "try applyNetworkServiceProfile")?.lowerBound)
     let tcpConnect = try XCTUnwrap(socketSource.range(of: "Darwin.connect")?.lowerBound)
     XCTAssertLessThan(profileApply, tcpConnect)
 
-    let sessionConnectStart = try XCTUnwrap(source.range(of: "func connect(\n    host: String = CameraVendorPtpConstants.defaultHost")?.lowerBound)
+    let sessionConnectStart = try XCTUnwrap(source.range(of: "func connectTransportAndOpenSession(\n    host: String = CameraVendorPtpConstants.defaultHost")?.lowerBound)
     let sessionConnectEnd = try XCTUnwrap(source.range(of: "private func performInitHandshake", range: sessionConnectStart..<source.endIndex)?.lowerBound)
     let sessionConnectSource = String(source[sessionConnectStart..<sessionConnectEnd])
     XCTAssertTrue(sessionConnectSource.contains("networkServiceProfile: networkServiceProfile"))
@@ -3718,11 +4563,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testSocketBufferProfileIsPassedToSocketConnect() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSocket.swift", "CameraVendorPtpSession.swift")
 
     // Verify the socket buffer profile is declared and resolved in the session.
     XCTAssertTrue(source.contains("CameraVendorDebugPtpSocketBufferPolicy"))
@@ -3730,8 +4571,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(source.contains("PTP_SOCKET_BUFFER_PROFILE"))
 
     // Verify the socket connect method accepts the buffer profile parameter.
-    let socketStart = try XCTUnwrap(source.range(of: "private final class CameraVendorPtpSocket")?.lowerBound)
-    let socketEnd = try XCTUnwrap(source.range(of: "private final class CameraVendorPtpDownloadCancellation")?.lowerBound)
+    let socketStart = try XCTUnwrap(source.range(of: "final class CameraVendorPtpSocket")?.lowerBound)
+    let socketEnd = try XCTUnwrap(source.range(of: "final class CameraVendorPtpDownloadCancellation")?.lowerBound)
     let socketSource = String(source[socketStart..<socketEnd])
     XCTAssertTrue(socketSource.contains("socketBufferProfile: CameraVendorPtpSocketBufferProfile"))
     XCTAssertTrue(socketSource.contains("socketBufferProfile.receiveBufferBytes"))
@@ -3740,7 +4581,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(socketSource.contains("actualSnd="))
 
     // Verify the session connect passes the profile through.
-    let sessionConnectStart = try XCTUnwrap(source.range(of: "func connect(\n    host: String = CameraVendorPtpConstants.defaultHost")?.lowerBound)
+    let sessionConnectStart = try XCTUnwrap(source.range(of: "func connectTransportAndOpenSession(\n    host: String = CameraVendorPtpConstants.defaultHost")?.lowerBound)
     let sessionConnectEnd = try XCTUnwrap(source.range(of: "private func performInitHandshake", range: sessionConnectStart..<source.endIndex)?.lowerBound)
     let sessionConnectSource = String(source[sessionConnectStart..<sessionConnectEnd])
     XCTAssertTrue(sessionConnectSource.contains("socketBufferProfile: socketBufferProfile"))
@@ -3769,7 +4610,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
     let start = try XCTUnwrap(source.range(of: "var physicalSessionID: String?")?.lowerBound)
@@ -3787,16 +4628,16 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
     let orderedMarkers = [
       "PTP_FACTORY_D212_1",
       "referenceApp-remote-image-viewer",
       "PTP_FACTORY_D212_2",
-      "PTP_GALLERY_BOOTSTRAP_9054",
-      "PTP_GALLERY_BOOTSTRAP_9055",
-      "PTP_GALLERY_BOOTSTRAP_9050",
+      "PTP_GALLERY_BOOTSTRAP_9054_SKIPPED",
+      "PTP_GALLERY_BOOTSTRAP_9055_SKIPPED",
+      "PTP_GALLERY_BOOTSTRAP_9050_SKIPPED",
       "PTP_GALLERY_BOOTSTRAP_D22B",
       "PTP_FACTORY_D212_3",
       "PTP_INITIAL_CAMERA_CATALOG_9053",
@@ -3816,7 +4657,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
     let start = try XCTUnwrap(source.range(of: "func objectFile(")?.lowerBound)
@@ -3826,7 +4667,7 @@ final class RunnerTests: XCTestCase {
     let body = String(source[start..<end])
     let d226 = try XCTUnwrap(body.range(of: "prepareDownloadModeForPriorityBatch"))
     let objectInfo = try XCTUnwrap(
-      body.range(of: "let freshInfo = try objectInfo(handle: handle)", range: d226.upperBound..<body.endIndex)
+      body.range(of: "let freshInfo = try objectInfo(", range: d226.upperBound..<body.endIndex)
     )
     _ = try XCTUnwrap(
       body.range(of: "mergingMissingDownloadMetadata", range: objectInfo.upperBound..<body.endIndex)
@@ -3843,33 +4684,43 @@ final class RunnerTests: XCTestCase {
     let root = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-    let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+    let runtimeSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorRealtimeGalleryService.swift"),
+      encoding: .utf8
+    )
+    let sessionSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
 
     let runtimeStart = try XCTUnwrap(
-      source.range(
+      runtimeSource.range(
         of: "func downloadOriginalFile(\n    for handle: Int,\n    mode: CameraVendorTransferDownloadMode,\n    cachedInfo: CameraVendorCameraObjectInfo?"
       )?.lowerBound
     )
     let runtimeEnd = try XCTUnwrap(
-      source.range(of: "func fetchInitialCameraCatalog()", range: runtimeStart..<source.endIndex)?.lowerBound
+      runtimeSource.range(
+        of: "\n  func fetchInitialCameraCatalog(",
+        range: runtimeStart..<runtimeSource.endIndex
+      )?.lowerBound
     )
-    let runtimeBody = String(source[runtimeStart..<runtimeEnd])
+    let runtimeBody = String(runtimeSource[runtimeStart..<runtimeEnd])
     XCTAssertFalse(
       runtimeBody.contains("self.session.objectInfo"),
       "the outer runtime must not issue a second ObjectInfo before objectFile"
     )
     XCTAssertTrue(runtimeBody.contains("fileResult.info"))
 
-    let objectStart = try XCTUnwrap(source.range(of: "func objectFile(")?.lowerBound)
+    let objectStart = try XCTUnwrap(sessionSource.range(of: "func objectFile(")?.lowerBound)
     let objectEnd = try XCTUnwrap(
-      source.range(of: "private func withSerializedCommand", range: objectStart..<source.endIndex)?.lowerBound
+      sessionSource.range(
+        of: "private func withSerializedCommand",
+        range: objectStart..<sessionSource.endIndex
+      )?.lowerBound
     )
-    let objectBody = String(source[objectStart..<objectEnd])
+    let objectBody = String(sessionSource[objectStart..<objectEnd])
     XCTAssertEqual(
-      objectBody.components(separatedBy: "objectInfo(handle: handle)").count - 1,
+      objectBody.components(separatedBy: "let freshInfo = try objectInfo(").count - 1,
       1,
       "one fresh ObjectInfo must sit between D226 preparation and D235"
     )
@@ -3880,7 +4731,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
 
@@ -3970,7 +4821,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorRealtimeGalleryService.swift"),
       encoding: .utf8
     )
     let serviceStart = try XCTUnwrap(
@@ -4125,11 +4976,10 @@ final class RunnerTests: XCTestCase {
   }
 
   func testOriginalReadImageExecutorUsesNegotiatedD235BeforeCachedProfile() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource(
+      "CameraVendorOriginalTransferWorker.swift",
+      "CameraVendorPtpSession.swift"
+    )
 
     XCTAssertTrue(source.contains("static func negotiatedReadSize(from data: Data) -> UInt32?"))
     XCTAssertTrue(source.contains("let compressionCutOffData = try readCameraVendorDeviceProperty"))
@@ -4542,6 +5392,97 @@ final class RunnerTests: XCTestCase {
     )
   }
 
+  func testRawPreviewSourceUsesAdjacentSameStemHEIFCompanion() {
+    let raw = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1861,
+      formatCode: 0xB101,
+      compressedSize: 84_304_384,
+      filename: "DSCF7854.RAF"
+    )
+    let heif = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1862,
+      formatCode: CameraVendorWirelessRealFileFormat.heif,
+      compressedSize: 529_920,
+      filename: "DSCF7854.HEIC"
+    )
+
+    XCTAssertEqual(
+      CameraVendorPreviewImageSourcePolicy.companionCandidateHandle(for: raw),
+      1862
+    )
+    XCTAssertEqual(
+      CameraVendorPreviewImageSourcePolicy.source(
+        originalInfo: raw,
+        companionInfo: heif
+      ),
+      .compressedObject(handle: 1862, size: 529_920)
+    )
+  }
+
+  func testRawPreviewSourceRejectsMismatchedCompanionMetadata() {
+    let raw = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1861,
+      formatCode: 0xB101,
+      compressedSize: 84_304_384,
+      filename: "DSCF7854.RAF"
+    )
+    let wrongStem = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1862,
+      formatCode: CameraVendorWirelessRealFileFormat.heif,
+      compressedSize: 529_920,
+      filename: "DSCF7855.HEIC"
+    )
+    let wrongFormat = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1862,
+      formatCode: 0xB103,
+      compressedSize: 529_920,
+      filename: "DSCF7854.RAF"
+    )
+    let wrongDate = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 1862,
+      formatCode: CameraVendorWirelessRealFileFormat.heif,
+      compressedSize: 529_920,
+      filename: "DSCF7854.HEIC",
+      captureDate: "20260802T120001"
+    )
+
+    for companion in [wrongStem, wrongFormat, wrongDate] {
+      XCTAssertEqual(
+        CameraVendorPreviewImageSourcePolicy.source(
+          originalInfo: raw,
+          companionInfo: companion
+        ),
+        .standardThumbnail(handle: 1861)
+      )
+    }
+  }
+
+  func testRawOnlyPreviewUsesStandardThumbnailWithoutReadingRawObject() {
+    let raw = CameraVendorCameraObjectInfo.previewFixture(
+      handle: 2416,
+      formatCode: 0xB101,
+      compressedSize: 86_911_488,
+      filename: "DSCF8100.RAF"
+    )
+    let terminalRaw = CameraVendorCameraObjectInfo.previewFixture(
+      handle: Int(UInt32.max),
+      formatCode: 0xB101,
+      compressedSize: 86_911_488,
+      filename: "DSCF9999.RAF"
+    )
+
+    XCTAssertEqual(
+      CameraVendorPreviewImageSourcePolicy.source(
+        originalInfo: raw,
+        companionInfo: nil
+      ),
+      .standardThumbnail(handle: 2416)
+    )
+    XCTAssertNil(
+      CameraVendorPreviewImageSourcePolicy.companionCandidateHandle(for: terminalRaw)
+    )
+  }
+
   func testImageDataNormalizerStripsCameraVendorPrefixBeforeJpegHeader() {
     let data = Data([0x15, 0x00, 0x10, 0x00, 0xFF, 0xD8, 0xFF, 0xE1, 0x01])
 
@@ -4929,7 +5870,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let galleryStart = try XCTUnwrap(source.range(of: "private final class NativeGalleryViewController")?.lowerBound)
+    let galleryStart = try XCTUnwrap(source.range(of: "final class NativeGalleryViewController")?.lowerBound)
     let galleryPage = String(source[galleryStart...])
 
     XCTAssertFalse(galleryPage.contains("CameraVendorGalleryStartupCoordinator"))
@@ -4986,9 +5927,9 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .appendingPathComponent("Runner")
-      .appendingPathComponent("NativeConnectViewController.swift")
+      .appendingPathComponent("NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let galleryStart = try XCTUnwrap(source.range(of: "private final class NativeGalleryViewController")?.lowerBound)
+    let galleryStart = try XCTUnwrap(source.range(of: "final class NativeGalleryViewController")?.lowerBound)
     let galleryPage = String(source[galleryStart...])
     let startDownloadStart = try XCTUnwrap(galleryPage.range(of: "private func openDownloadCenter(for handles: [Int])")?.lowerBound)
     let startDownloadEnd = try XCTUnwrap(galleryPage.range(of: "\n}\nextension NativeGalleryViewController", range: startDownloadStart..<galleryPage.endIndex)?.lowerBound)
@@ -4998,7 +5939,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(startDownloadBody.contains("summary.activeTransferDownloadMode"))
   }
 
-  func testNativeDownloadListBackWaitsForRuntimeStopBeforePopping() throws {
+  func testNativeDownloadListBackLetsRuntimeOwnGalleryNavigationAfterStop() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -5023,14 +5964,8 @@ final class RunnerTests: XCTestCase {
       backBody.range(of: "NativeDownloadCenterChrome.terminateAlertConfirmTitle")?.lowerBound
     )
     let confirmBody = String(backBody[confirmStart...])
-    let awaitStop = try XCTUnwrap(
-      confirmBody.range(of: "await runtime.stopDownloadAndWait()")?.lowerBound
-    )
-    let pop = try XCTUnwrap(
-      confirmBody.range(of: "navigationController?.popViewController")?.lowerBound
-    )
-
-    XCTAssertLessThan(awaitStop, pop)
+    XCTAssertNotNil(confirmBody.range(of: "await runtime.stopDownloadAndWait()"))
+    XCTAssertFalse(confirmBody.contains("navigationController?.popViewController"))
     XCTAssertTrue(backBody.contains("isStoppingForExit"))
     XCTAssertFalse(confirmBody.contains("onTerminateDownload()"))
   }
@@ -5278,7 +6213,7 @@ final class RunnerTests: XCTestCase {
     )
   }
 
-  func testCameraVendorGalleryDiagnosticsUsesFilteredRollingWriterOnly() throws {
+  func testCameraVendorGalleryDiagnosticsUsesCentralDiagnosticPipelineOnly() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -5288,8 +6223,9 @@ final class RunnerTests: XCTestCase {
     let end = try XCTUnwrap(source.range(of: "enum CameraVendorGalleryPreparationPolicy", range: start..<source.endIndex)?.lowerBound)
     let body = String(source[start..<end])
 
-    XCTAssertTrue(body.contains("CameraVendorFastDiagnosticLogPolicy.shouldWriteToDisk"))
-    XCTAssertTrue(body.contains("CameraVendorFileLogger.log"))
+    XCTAssertTrue(body.contains("CameraDiagnosticPipeline.shared.emitLegacy"))
+    XCTAssertFalse(body.contains("CameraVendorFastDiagnosticLogPolicy.shouldWriteToDisk"))
+    XCTAssertFalse(body.contains("CameraVendorFileLogger.log("))
     XCTAssertFalse(body.contains("appendToFile"))
   }
 
@@ -5297,7 +6233,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let appendStart = try XCTUnwrap(source.range(of: "private func appendDiagnostic(")?.lowerBound)
     let appActiveStart = try XCTUnwrap(
@@ -5603,11 +6539,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testOriginalFileDownloadRoutesAroundGenericCommandDataPath() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorOriginalTransferWorker.swift", "CameraVendorPtpSession.swift")
     let branchStart = try XCTUnwrap(
       source.range(of: "if CameraVendorOriginalReadImageExecutorPolicy.shouldUse(")?.lowerBound
     )
@@ -5624,11 +6556,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testOriginalReadImageRunsOnDedicatedTransferWorkerInsideSerializedLease() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorOriginalTransferWorker.swift", "CameraVendorPtpSession.swift")
     let branchStart = try XCTUnwrap(
       source.range(of: "if CameraVendorOriginalReadImageExecutorPolicy.shouldUse(")?.lowerBound
     )
@@ -5650,6 +6578,28 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(originalBranch.contains("Task.detached"))
   }
 
+  func testOriginalReadImageLogsEveryBlockingTransactionStage() throws {
+    let source = try runnerSource("CameraVendorOriginalTransferWorker.swift", "CameraVendorPtpSession.swift")
+
+    for marker in [
+      "PTP_ORIGINAL_COMMAND_LOCK_WAIT",
+      "PTP_ORIGINAL_COMMAND_LOCK_ACQUIRED",
+      "PTP_ORIGINAL_COMMAND_LOCK_RELEASED",
+      "PTP_ORIGINAL_REQUEST_SEND_BEGIN",
+      "PTP_ORIGINAL_REQUEST_SEND_END",
+      "PTP_ORIGINAL_RECEIVE_BEGIN",
+      "PTP_ORIGINAL_LEGACY_HEADER_WAIT",
+      "PTP_ORIGINAL_LEGACY_HEADER_RECEIVED",
+      "PTP_ORIGINAL_LEGACY_PAYLOAD_BEGIN",
+      "PTP_ORIGINAL_LEGACY_PAYLOAD_END",
+      "PTP_ORIGINAL_RESPONSE_RECEIVED",
+      "PTP_ACTIVE_DOWNLOAD_SOFT_CANCELLATION_REQUESTED",
+      "PTP_ACTIVE_DOWNLOAD_SOFT_CANCELLED_AT_CHUNK_BOUNDARY",
+    ] {
+      XCTAssertTrue(source.contains(marker), "Missing transaction-stage marker: \(marker)")
+    }
+  }
+
   func testOriginalTransferWorkerExecutesOnDedicatedThread() throws {
     let worker = CameraVendorOriginalTransferWorker()
     let callerThread = pthread_mach_thread_np(pthread_self())
@@ -5662,11 +6612,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testOriginalReadImageReceiveUsesTheBaselineSocketReader() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSocket.swift", "CameraVendorPtpSession.swift")
 
     let originalStart = try XCTUnwrap(
       source.range(of: "private func receiveOriginalReadImagePayloadAndResponse(")?.lowerBound
@@ -5714,9 +6660,9 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(source.contains("PTP_ORIGINAL_READIMAGE_RECEIVE_EXPERIMENT"))
   }
 
-  func testNativeConnectFlowResultLogPolicySummarizesGalleryReadyWithoutItems() {
+  func testNativeConnectFlowResultLogPolicySummarizesPreparedSessionWithoutItems() {
     let peripheralID = UUID()
-    let state = IOSCameraConnectFlowState.galleryReady(
+    let state = IOSCameraConnectFlowState.gallerySessionPrepared(
       IOSCameraGallerySession(
         cameraID: "221019F1932011003B_X-T5",
         rememberedPeripheralID: peripheralID,
@@ -5729,7 +6675,7 @@ final class RunnerTests: XCTestCase {
       peripheralID: peripheralID
     )
 
-    XCTAssertTrue(message.contains("[BEGIN_USER_GALLERY_FLOW_RESULT] state=galleryReady"))
+    XCTAssertTrue(message.contains("[BEGIN_USER_GALLERY_FLOW_RESULT] state=gallerySessionPrepared"))
     XCTAssertTrue(message.contains("cameraID=221019F1932011003B_X-T5"))
     XCTAssertTrue(message.contains("ptpSessionID=x-t5-ptp"))
     XCTAssertTrue(message.contains("peripheralID=\(peripheralID.uuidString)"))
@@ -5738,11 +6684,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testPtpSocketReadExactlyReadsDirectlyIntoData() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSocket.swift")
     let start = try XCTUnwrap(source.range(of: "func readExactly(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "func close()", range: start..<source.endIndex)?.lowerBound)
     let body = String(source[start..<end])
@@ -5753,11 +6695,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testFileDownloadStreamsPtpPayloadDirectlyFromSocketToTemporaryFile() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSocket.swift", "CameraVendorPtpSession.swift")
     let readStart = try XCTUnwrap(
       source.range(of: "private func readObjectByPartialObjectsToFile(")?.lowerBound
     )
@@ -5802,6 +6740,35 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(projectYAML.contains("CameraSessionActivityWidget:"))
     XCTAssertTrue(projectYAML.contains("type: app-extension"))
     XCTAssertTrue(projectYAML.contains("embed: true"))
+  }
+
+  func testIOSProjectAndGeneratorKeepBuildNumberAtOrAbovePublishedBaseline() throws {
+    let iosDirectory = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let project = try String(
+      contentsOf: iosDirectory.appendingPathComponent("Runner.xcodeproj/project.pbxproj"),
+      encoding: .utf8
+    )
+    let projectYAML = try String(
+      contentsOf: iosDirectory.appendingPathComponent("project.yml"),
+      encoding: .utf8
+    )
+
+    let projectVersions = project
+      .components(separatedBy: "CURRENT_PROJECT_VERSION = ")
+      .dropFirst()
+      .compactMap { Int($0.prefix { $0.isNumber }) }
+    let generatorVersions = projectYAML
+      .components(separatedBy: "CURRENT_PROJECT_VERSION: ")
+      .dropFirst()
+      .compactMap { Int($0.prefix { $0.isNumber }) }
+
+    XCTAssertFalse(projectVersions.isEmpty)
+    XCTAssertFalse(generatorVersions.isEmpty)
+    XCTAssertTrue(projectVersions.allSatisfy { $0 >= 6 })
+    XCTAssertTrue(generatorVersions.allSatisfy { $0 >= 6 })
+    XCTAssertEqual(Set(projectVersions), Set(generatorVersions))
   }
 
   func testCameraSessionLiveActivityDoesNotStartGalleryProtocol() throws {
@@ -5869,13 +6836,34 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(source.contains("\"Connected\""))
   }
 
+  func testCameraSessionActivityWidgetMinimalViewShowsRemainingDownloadCount() throws {
+    let sourceURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("CameraSessionActivityWidget/CameraSessionActivityWidget.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let minimalStart = try XCTUnwrap(source.range(of: "} minimal: {")?.upperBound)
+    let minimalEnd = try XCTUnwrap(
+      source.range(
+        of: "\n      }\n    }\n  }\n}",
+        range: minimalStart..<source.endIndex
+      )?.lowerBound
+    )
+    let minimalSource = String(source[minimalStart..<minimalEnd])
+
+    XCTAssertTrue(minimalSource.contains("if context.state.isShowingDownloadProgress"))
+    XCTAssertTrue(minimalSource.contains("Text(\"\\(context.state.downloadRemainingCount)\")"))
+    XCTAssertTrue(minimalSource.contains(".monospacedDigit()"))
+    XCTAssertTrue(minimalSource.contains(".minimumScaleFactor("))
+  }
+
   func testIOSRuntimeGalleryEntryUsesDedicatedRememberedCameraConnectionBoundary() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let beginStart = try XCTUnwrap(source.range(of: "func startRememberedCameraConnection(peripheralID: UUID) -> Bool")?.lowerBound)
+    let beginStart = try XCTUnwrap(source.range(of: "func startRememberedCameraConnection(\n    peripheralID: UUID,")?.lowerBound)
     let nextFunction = try XCTUnwrap(
       source.range(of: "var requiresSystemBluetoothPairingCleanup: Bool", range: beginStart..<source.endIndex)?.lowerBound
     )
@@ -5928,13 +6916,14 @@ final class RunnerTests: XCTestCase {
     let end = try XCTUnwrap(bridgeSource.range(of: "  func cancelActiveFlow()", range: start..<bridgeSource.endIndex)?.lowerBound)
     let body = String(bridgeSource[start..<end])
 
-    XCTAssertTrue(body.contains("galleryReadyConnectionSummary"))
+    XCTAssertTrue(body.contains("gallerySessionPreparedConnectionSummary"))
     XCTAssertTrue(body.contains("activeGalleryDestinationByPeripheralID"))
     XCTAssertTrue(body.contains("gallerySessionLoader.loadGallerySession"))
     XCTAssertTrue(body.contains("ptpSessionID: galleryLoadResult.ptpSessionID"))
-    XCTAssertTrue(loaderSource.contains("IOSCameraGalleryConnectionCoordinator"))
-    XCTAssertTrue(loaderSource.contains("CameraVendorGalleryRoutePolicy.hiddenDiagnosticRoutes"))
-    XCTAssertTrue(loaderSource.contains("galleryReadyPTPSessionID = ptpSessionID"))
+    XCTAssertTrue(loaderSource.contains("CameraConnectionOrchestrator"))
+    XCTAssertFalse(loaderSource.contains("CameraVendorGalleryRoutePolicy"))
+    XCTAssertTrue(loaderSource.contains("preparedFujifilmSession"))
+    XCTAssertTrue(loaderSource.contains("fujifilmSession: preparedFujifilmSession"))
   }
 
   func testConnectionSummaryUpdatingVerifiedStepsPreservesOtherFields() {
@@ -5995,7 +6984,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let confirmStart = try XCTUnwrap(
       source.range(of: "private func confirmCameraVendorLegacyReferenceAppGalleryMode()")?.lowerBound
@@ -6040,8 +7029,8 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .appendingPathComponent("Runner")
-    let serviceSource = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorBluetoothService.swift"),
+    let sessionSource = try String(
+      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
     let loaderSource = try String(
@@ -6049,64 +7038,66 @@ final class RunnerTests: XCTestCase {
       encoding: .utf8
     )
 
-    XCTAssertTrue(serviceSource.contains("private func prepareCameraVendorLegacyGalleryLoad()"))
-    XCTAssertTrue(serviceSource.contains("func prepareCameraVendorLegacyGalleryLoadIfNeeded()"))
+    XCTAssertTrue(sessionSource.contains("private func prepareCameraVendorLegacyGalleryLoad()"))
+    XCTAssertTrue(sessionSource.contains("func prepareCameraVendorLegacyGalleryLoadIfNeeded()"))
 
-    let loadStart = try XCTUnwrap(loaderSource.range(of: "func executeLoadGalleryStep(")?.lowerBound)
-    let loadBody = String(loaderSource[loadStart...])
-    XCTAssertFalse(loadBody.contains("galleryService.prepareCameraVendorLegacyGalleryLoadIfNeeded()"))
+    XCTAssertFalse(loaderSource.contains("IOSCameraConnectionStepRunner(step: .gallerySessionPrepared)"))
+    XCTAssertTrue(loaderSource.contains("onBarrierProgress: { event in"))
+    XCTAssertTrue(loaderSource.contains("try orchestrator.recordProgress(event)"))
+    XCTAssertFalse(loaderSource.contains("prepareCameraVendorLegacyGalleryLoadIfNeeded()"))
+    XCTAssertFalse(loaderSource.contains("fetchInitialCameraCatalog()"))
 
     let realtimeServiceSource = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorBluetoothService.swift"),
+      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorRealtimeGalleryService.swift"),
       encoding: .utf8
     )
     let initialFetchStart = try XCTUnwrap(
       realtimeServiceSource.range(
-        of: "func fetchInitialCameraCatalog() async throws -> CameraVendorCatalogSnapshot {\n    try await requestScheduler.runExclusiveMutation"
+        of: "func fetchInitialCameraCatalog(\n    definition: InitialCatalogStrategyDefinition"
       )?.lowerBound
     )
-    let initialFetchBody = String(realtimeServiceSource[initialFetchStart...])
-    let initialCatalog = try XCTUnwrap(
-      initialFetchBody.range(of: "self.session.cameraVendorInitialCatalogSnapshot()")
+    let initialFetchEnd = try XCTUnwrap(
+      realtimeServiceSource.range(
+        of: "func fetchCameraCatalog(query:",
+        range: initialFetchStart..<realtimeServiceSource.endIndex
+      )?.lowerBound
     )
-    let bootstrap = try XCTUnwrap(
-      initialFetchBody.range(of: "self.session.recoverInitialCameraCatalogAfterStoreNotAvailable()")
+    let initialFetchBody = String(realtimeServiceSource[initialFetchStart..<initialFetchEnd])
+    XCTAssertTrue(initialFetchBody.contains("FujifilmInitialCatalogStrategyExecutor.execute("))
+    XCTAssertTrue(initialFetchBody.contains("self.session.cameraVendorInitialCatalogSnapshot()"))
+    XCTAssertTrue(
+      initialFetchBody.contains("self.session.recoverInitialCameraCatalogAfterStoreNotAvailable()")
     )
-    XCTAssertLessThan(initialCatalog.lowerBound, bootstrap.lowerBound)
-    XCTAssertTrue(initialFetchBody.contains("CameraVendorInitialCatalogBootstrapRecoveryPolicy.shouldRecover(after: error)"))
 
     let serviceConfirmStart = try XCTUnwrap(
-      serviceSource.range(of: "private func confirmCameraVendorLegacyReferenceAppGalleryMode()")?.lowerBound
+      sessionSource.range(of: "private func confirmCameraVendorLegacyReferenceAppGalleryMode()")?.lowerBound
     )
     let confirmEnd = try XCTUnwrap(
-      serviceSource.range(
+      sessionSource.range(
         of: "private func prepareCameraVendorLegacyGalleryLoad()",
-        range: serviceConfirmStart..<serviceSource.endIndex
+        range: serviceConfirmStart..<sessionSource.endIndex
       )?.lowerBound
     )
-    let serviceConfirmBody = String(serviceSource[serviceConfirmStart..<confirmEnd])
+    let serviceConfirmBody = String(sessionSource[serviceConfirmStart..<confirmEnd])
     XCTAssertFalse(serviceConfirmBody.contains("prepareCameraVendorLegacyGalleryLoad"))
   }
 
-  func testRealtimeGalleryServiceConfirmGalleryModeRunnerDoesNotStartLoadGallery() throws {
+  func testGallerySessionPreparedRunnerDoesNotManufactureCatalogReadyEvidence() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .appendingPathComponent("Runner/CameraVendorGalleryMainlineSessionLoader.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let confirmStart = try XCTUnwrap(
-      source.range(of: "func executeConfirmGalleryModeStep(")?.lowerBound
-    )
-    let loadStart = try XCTUnwrap(
-      source.range(of: "func executeLoadGalleryStep(", range: confirmStart..<source.endIndex)?.lowerBound
-    )
-    let confirmBody = String(source[confirmStart..<loadStart])
-
-    XCTAssertFalse(confirmBody.contains("prepareCameraVendorLegacyGalleryLoadIfNeeded"))
-    XCTAssertTrue(confirmBody.contains("evidence: .galleryModeConfirmed"))
+    XCTAssertFalse(source.contains("IOSCameraConnectionStepRunner(step: .gallerySessionPrepared)"))
+    XCTAssertTrue(source.contains("onBarrierProgress: { event in"))
+    XCTAssertTrue(source.contains("try orchestrator.recordProgress(event)"))
+    XCTAssertTrue(source.contains("step: .gallerySessionPrepared"))
+    XCTAssertFalse(source.contains("evidence: .galleryModeConfirmed"))
+    XCTAssertFalse(source.contains("evidence: .galleryLoaded"))
+    XCTAssertFalse(source.contains("fetchInitialCameraCatalog()"))
   }
 
-  func testRealtimeGalleryServicePersistsGalleryReadyConfirmedStepsIntoResolvedSummary() throws {
+  func testLoaderPersistsPreparedConnectionStepsIntoResolvedSummary() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -6120,7 +7111,7 @@ final class RunnerTests: XCTestCase {
     )
 
     XCTAssertTrue(bridgeSource.contains("confirmedSteps: galleryLoadResult.confirmedSteps"))
-    XCTAssertTrue(loaderSource.contains("galleryReadyConfirmedSteps = routeCoordinator.confirmedSteps()"))
+    XCTAssertTrue(loaderSource.contains("preparedConfirmedSteps = orchestrator.confirmedSteps()"))
   }
 
   func testRealtimeGalleryServiceHasNoLegacyGalleryItemLoader() throws {
@@ -6177,7 +7168,7 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .appendingPathComponent("Runner")
     let source = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("NativeConnectViewController.swift"),
+      contentsOf: runnerDirectory.appendingPathComponent("NativeGalleryViewController.swift"),
       encoding: .utf8
     )
     let backgroundStart = try XCTUnwrap(source.range(of: "@objc private func appDidEnterBackground()")?.lowerBound)
@@ -6281,7 +7272,7 @@ final class RunnerTests: XCTestCase {
       contentsOf: runnerDirectory.appendingPathComponent("CameraVendorBluetoothService.swift"),
       encoding: .utf8
     )
-    let beginStart = try XCTUnwrap(source.range(of: "func startRememberedCameraConnection(peripheralID: UUID) -> Bool")?.lowerBound)
+    let beginStart = try XCTUnwrap(source.range(of: "func startRememberedCameraConnection(\n    peripheralID: UUID,")?.lowerBound)
     let nextFunction = try XCTUnwrap(
       source.range(of: "var requiresSystemBluetoothPairingCleanup: Bool", range: beginStart..<source.endIndex)?.lowerBound
     )
@@ -6331,13 +7322,9 @@ final class RunnerTests: XCTestCase {
   }
 
   func testBluetoothCleanupPromptRequiresCheckedDeletionBeforeRepair() throws {
-    let runnerDirectory = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner")
-    let source = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("NativeConnectViewController.swift"),
-      encoding: .utf8
+    let source = try runnerSource(
+      "NativeConnectViewController.swift",
+      "NativeScanViewController.swift"
     )
     let promptStart = try XCTUnwrap(
       source.range(of: "private func presentSystemBluetoothPairingCleanupPromptIfNeeded")?.lowerBound
@@ -6348,7 +7335,7 @@ final class RunnerTests: XCTestCase {
     let body = String(source[promptStart..<nextFunction])
 
     XCTAssertTrue(body.contains("presentBluetoothCleanupConfirmationPrompt"))
-    XCTAssertTrue(body.contains("confirmDeletedBluetoothAndStartFreshPairing()"))
+    XCTAssertTrue(body.contains("completeSystemBluetoothCleanupForRepair()"))
     XCTAssertTrue(source.contains("final class NativeBluetoothCleanupConfirmationViewController"))
     XCTAssertTrue(source.contains("checkboxButton"))
     XCTAssertTrue(source.contains("checkboxButton.addTarget(self, action: #selector(toggleCheckbox), for: .touchUpInside)"))
@@ -6577,7 +7564,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(body.contains("service.rememberedCameraRecords.first"))
     XCTAssertTrue(body.contains("pendingGalleryPeripheralID"))
     XCTAssertTrue(body.contains("first(where: { $0.peripheralID == pendingGalleryPeripheralID })"))
-    XCTAssertTrue(body.contains("activeHandshakeSummaryByPeripheralID"))
+    XCTAssertTrue(body.contains("attempt.succeed(summary)"))
+    XCTAssertFalse(body.contains("activeHandshakeSummaryByPeripheralID"))
   }
 
   func testWarmGalleryResumeDoesNotPopBackToHomeBeforeReconnect() throws {
@@ -6622,9 +7610,9 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let galleryStart = try XCTUnwrap(source.range(of: "private final class NativeGalleryViewController")?.lowerBound)
+    let galleryStart = try XCTUnwrap(source.range(of: "final class NativeGalleryViewController")?.lowerBound)
     let galleryPage = String(source[galleryStart...])
     let viewDidAppearStart = try XCTUnwrap(galleryPage.range(of: "override func viewDidAppear(_ animated: Bool)")?.lowerBound)
     let viewWillDisappearStart = try XCTUnwrap(galleryPage.range(of: "override func viewWillDisappear(_ animated: Bool)")?.lowerBound)
@@ -6759,6 +7747,25 @@ final class RunnerTests: XCTestCase {
       NativeHomePassiveConnectionResetPolicy.shouldResetOnViewWillAppear(
         isRootHome: false,
         isEnteringGalleryFromRememberedCamera: false
+      )
+    )
+  }
+
+  func testHomePairingProbeDoesNotRestartAfterReturningFromCameraSession() {
+    XCTAssertTrue(
+      NativeHomePairingProbePolicy.shouldBegin(
+        hasRememberedCamera: true,
+        isConnectionWorkerActive: false,
+        hasPairingProbeTask: false,
+        hasReturnedFromCameraSession: false
+      )
+    )
+    XCTAssertFalse(
+      NativeHomePairingProbePolicy.shouldBegin(
+        hasRememberedCamera: true,
+        isConnectionWorkerActive: false,
+        hasPairingProbeTask: false,
+        hasReturnedFromCameraSession: true
       )
     )
   }
@@ -7067,6 +8074,27 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(CameraVendorTransferActivationResizePolicy.postWriteDelaySeconds, 0.5)
   }
 
+  func testTransferActivationDefaultsToOriginalWhenNoPreferenceWasSaved() {
+    let defaults = UserDefaults.standard
+    let key = "camtransfer.downloadCompressionEnabled"
+    let previousValue = defaults.object(forKey: key)
+    defer {
+      if let previousValue {
+        defaults.set(previousValue, forKey: key)
+      } else {
+        defaults.removeObject(forKey: key)
+      }
+    }
+
+    defaults.removeObject(forKey: key)
+
+    XCTAssertFalse(CameraVendorTransferActivationResizePolicy.preferCompressedDownloads)
+    XCTAssertEqual(
+      CameraVendorTransferActivationResizePolicy.currentPayload,
+      CameraVendorTransferActivationResizePolicy.resizeDisabledPayload
+    )
+  }
+
   func testTransferActivationDisconnectPolicyAcceptsPromptDisconnectAfterWaitingForCameraConfirmation() {
     XCTAssertTrue(
       CameraVendorTransferActivationDisconnectPolicy.shouldTreatDisconnectAsWifiHandoff(
@@ -7127,7 +8155,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(configurations[0].bssid, "aa:bb:cc:dd:ee:ff")
   }
 
-  func testRunnerInfoPlistIncludesLocationUsageDescription() throws {
+  func testRunnerInfoPlistExcludesLocationUsageDescriptions() throws {
     let testsDirectory = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
     let plistURL = testsDirectory
@@ -7135,14 +8163,8 @@ final class RunnerTests: XCTestCase {
       .appendingPathComponent("Runner/Info.plist")
     let plist = try XCTUnwrap(NSDictionary(contentsOf: plistURL))
 
-    XCTAssertEqual(
-      plist["NSLocationWhenInUseUsageDescription"] as? String,
-      "CamTransfer 需要定位权限来确认当前连接的 Wi-Fi 网络名称，以便自动切换到相机热点"
-    )
-    XCTAssertEqual(
-      plist["NSLocationAlwaysAndWhenInUseUsageDescription"] as? String,
-      "CamTransfer 需要在相机相册会话期间继续确认相机 Wi-Fi 状态，以便锁屏或切到后台时保持相机传输连接"
-    )
+    XCTAssertNil(plist["NSLocationWhenInUseUsageDescription"])
+    XCTAssertNil(plist["NSLocationAlwaysAndWhenInUseUsageDescription"])
     XCTAssertNotNil(plist["NSLocalNetworkUsageDescription"] as? String)
     let appTransportSecurity = try XCTUnwrap(plist["NSAppTransportSecurity"] as? [String: Any])
     XCTAssertEqual(appTransportSecurity["NSAllowsLocalNetworking"] as? Bool, true)
@@ -7170,7 +8192,7 @@ final class RunnerTests: XCTestCase {
     let backgroundModes = try XCTUnwrap(plist["UIBackgroundModes"] as? [String])
 
     XCTAssertTrue(backgroundModes.contains("bluetooth-central"))
-    XCTAssertTrue(backgroundModes.contains("location"))
+    XCTAssertFalse(backgroundModes.contains("location"))
   }
 
   func testRunnerTargetSignsWithWifiEntitlements() throws {
@@ -7719,7 +8741,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: .failed("network")))
     XCTAssertFalse(NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: .queued))
     XCTAssertFalse(NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: .downloading))
-    XCTAssertFalse(NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: .saved))
+    XCTAssertTrue(NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: .saved))
   }
 
   func testNativeGalleryNavigationPolicyBlocksLeavingWhileDownloading() {
@@ -7755,16 +8777,16 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let galleryStart = try XCTUnwrap(source.range(of: "private final class NativeGalleryViewController")?.lowerBound)
-    let galleryEnd = try XCTUnwrap(source.range(of: "private final class NativeDownloadListViewController")?.lowerBound)
+    let galleryStart = try XCTUnwrap(source.range(of: "final class NativeGalleryViewController")?.lowerBound)
+    let galleryEnd = try XCTUnwrap(source.range(of: "final class NativeDownloadListViewController")?.lowerBound)
     let galleryBody = String(source[galleryStart..<galleryEnd])
     let entryStart = try XCTUnwrap(galleryBody.range(of: "private func openDownloadCenter(for handles: [Int])")?.lowerBound)
     let entryEnd = galleryBody.endIndex
     let entryBody = String(galleryBody[entryStart..<entryEnd])
 
-    let startCommand = try XCTUnwrap(entryBody.range(of: "runtime.send(.startDownload"))
+    let startCommand = try XCTUnwrap(entryBody.range(of: "runtime.submitDownload(CameraDownloadSubmission("))
     let push = try XCTUnwrap(entryBody.range(of: "navigationController?.pushViewController"))
     XCTAssertLessThan(startCommand.lowerBound, push.lowerBound)
     XCTAssertFalse(entryBody.contains("onStartDownload"))
@@ -7777,7 +8799,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let buttonStart = try XCTUnwrap(source.range(of: "private let bottomDownloadButton: UIButton")?.lowerBound)
     let buttonEnd = try XCTUnwrap(source.range(of: "private let reservedReceiveProbeButton", range: buttonStart..<source.endIndex)?.lowerBound)
@@ -7981,11 +9003,11 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(NativeHomeQuickDownloadEntryPolicy.action(ruleIsEnabled: true), .start)
   }
 
-  func testQuickDownloadSettingsConfirmationForcesRuleEnabled() {
+  func testSavingQuickDownloadSettingsAlwaysMarksRuleEnabled() {
     var rule = CameraAutoDownloadRule()
     rule.isEnabled = false
 
-    XCTAssertFalse(
+    XCTAssertTrue(
       NativeAutoDownloadSettingsSavePolicy.resolvedRule(
         rule,
         forcesEnabled: false
@@ -8568,6 +9590,46 @@ final class RunnerTests: XCTestCase {
     )
   }
 
+  private func runnerSource(_ relativePaths: String...) throws -> String {
+    let runnerDirectory = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner")
+    return try relativePaths.map { relativePath in
+      try String(
+        contentsOf: runnerDirectory.appendingPathComponent(relativePath),
+        encoding: .utf8
+      )
+    }.joined(separator: "\n")
+  }
+
+  private func runnerSwiftSources() throws -> [(relativePath: String, source: String)] {
+    let runnerDirectory = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner")
+    guard let enumerator = FileManager.default.enumerator(
+      at: runnerDirectory,
+      includingPropertiesForKeys: [.isRegularFileKey],
+      options: [.skipsHiddenFiles]
+    ) else {
+      throw NSError(
+        domain: "RunnerTests",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Unable to enumerate ios/Runner Swift sources"]
+      )
+    }
+
+    return try enumerator.compactMap { value in
+      guard let url = value as? URL, url.pathExtension == "swift" else { return nil }
+      let relativePath = String(url.path.dropFirst(runnerDirectory.path.count + 1))
+      return (
+        relativePath: relativePath,
+        source: try String(contentsOf: url, encoding: .utf8)
+      )
+    }.sorted { $0.relativePath < $1.relativePath }
+  }
+
   func testCatalogProjectionStaysInsideQueryEngineAndGalleryRuntime() throws {
     let runner = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -8700,8 +9762,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(cardSource.contains("quickDownloadButton.heightAnchor.constraint(equalToConstant: 44)"))
     XCTAssertTrue(cardSource.contains("connectButton.heightAnchor.constraint(equalToConstant: 44)"))
     XCTAssertTrue(cardSource.contains("quickDownloadSettingsButton.configuration?.title = quickDownloadSummary"))
-    XCTAssertTrue(cardSource.contains("UIFont.systemFont(ofSize: 11.5, weight: .medium)"))
-    XCTAssertTrue(cardSource.contains("quickDownloadSettingsButton.heightAnchor.constraint(equalToConstant: 20)"))
+    XCTAssertTrue(cardSource.contains("UIFont.systemFont(ofSize: 12, weight: .semibold)"))
+    XCTAssertTrue(cardSource.contains("quickDownloadSettingsButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 20)"))
     XCTAssertFalse(homeSource.contains("let autoDownloadButton = UIButton(type: .system)"))
     XCTAssertTrue(
       homeSource.contains(
@@ -8739,7 +9801,11 @@ final class RunnerTests: XCTestCase {
         "title = forcesEnabledOnSave ? \"快速下载参数\" : \"自动下载规则\""
       )
     )
-    XCTAssertTrue(settingsSource.contains("if !forcesEnabledOnSave {"))
+    XCTAssertFalse(settingsSource.contains("启用自动下载"))
+    XCTAssertFalse(settingsSource.contains("enableSwitch"))
+    XCTAssertFalse(settingsSource.contains("enableChanged"))
+    XCTAssertTrue(settingsSource.contains("点击快速下载后，将按此规则筛选并开始下载。"))
+    XCTAssertFalse(settingsSource.contains("连接相机后将自动按此规则筛选并开始下载"))
     XCTAssertTrue(
       settingsSource.contains(
         "NativeAutoDownloadSettingsSavePolicy.resolvedRule(rule, forcesEnabled: forcesEnabledOnSave)"
@@ -9000,12 +10066,11 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-    XCTAssertTrue(source.contains("private final class NativeGallerySelectionButton: UIButton"))
-    XCTAssertTrue(source.contains("static let minimumHitTargetSide: CGFloat = 44"))
-    XCTAssertTrue(source.contains("let button = NativeGallerySelectionButton(type: .system)"))
+    XCTAssertTrue(source.contains("private let selectionButton: UIButton"))
+    XCTAssertTrue(source.contains("selectionButton.addTarget(self, action: #selector(selectionTapped)"))
     XCTAssertTrue(source.contains("selectionButton.widthAnchor.constraint(equalToConstant: 26)"))
     XCTAssertTrue(source.contains("selectionButton.heightAnchor.constraint(equalToConstant: 26)"))
   }
@@ -9029,6 +10094,26 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(applyBody.contains("collectionView.reloadData()"))
     XCTAssertFalse(applyBody.contains("loadVisibleThumbnails()"))
     XCTAssertFalse(applyBody.contains("requestVisibleGalleryThumbnails"))
+  }
+
+  func testNativeGalleryIncrementalObserverRefreshesActiveHDSnapshot() throws {
+    let sourceURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let observerStart = try XCTUnwrap(
+      source.range(of: "incrementalCatalogObserverID = runtime.observeIncrementalCatalogUpdates")?.lowerBound
+    )
+    let observerEnd = try XCTUnwrap(
+      source.range(of: "galleryPreviewObserverID = runtime.observeGalleryPreview", range: observerStart..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[observerStart..<observerEnd])
+
+    XCTAssertTrue(body.contains("if self.browseMode == .highDefinition"))
+    XCTAssertTrue(body.contains("scheduleHDPreviewSnapshotRefresh("))
+    XCTAssertTrue(source.contains("NativeGalleryHDPreviewSessionPolicy.snapshot("))
+    XCTAssertTrue(source.contains("runtime.updateGalleryHDPreviewSnapshot("))
   }
 
   func testGalleryFormatSelectionUsesTheRuntimeCameraCatalogTransaction() throws {
@@ -9064,8 +10149,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(gallerySource.contains("catalogSubmission"))
     XCTAssertTrue(gallerySource.contains("runtime.submitGalleryFilter("))
     XCTAssertTrue(gallerySource.contains("rule: filterState.rule"))
-    XCTAssertTrue(gallerySource.contains("let sortIntent = filterState.sortIntent"))
-    XCTAssertTrue(gallerySource.contains("sort: sortIntent"))
+    XCTAssertTrue(gallerySource.contains("sort: filterState.sortIntent"))
     XCTAssertFalse(gallerySource.contains("submitUnsupportedGalleryFilter"))
     XCTAssertTrue(gallerySource.contains("private func applyCatalogPresentation(_ presentation: CameraGalleryPresentation)"))
     XCTAssertFalse(gallerySource.contains("runtime.requestCameraCatalog(query:"))
@@ -9793,7 +10877,7 @@ final class RunnerTests: XCTestCase {
       .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(source.range(of: "func connectPairedCamera(peripheralID: UUID) -> Bool")?.lowerBound)
-    let end = try XCTUnwrap(source.range(of: "  @discardableResult\n  func startRememberedCameraConnection(peripheralID: UUID) -> Bool", range: start..<source.endIndex)?.lowerBound)
+    let end = try XCTUnwrap(source.range(of: "  @discardableResult\n  func startRememberedCameraConnection(\n    peripheralID: UUID,", range: start..<source.endIndex)?.lowerBound)
     let body = String(source[start..<end])
 
     XCTAssertTrue(body.contains("IOSCameraRememberedConnectionFlowDriver.connectPairedCamera"))
@@ -10112,7 +11196,8 @@ final class RunnerTests: XCTestCase {
       rssi: -48,
       appVariant: .referenceApp,
       pairingToken: nil,
-      matchDetails: "service:ReferenceApp"
+      matchDetails: "service:ReferenceApp",
+      admission: .generic
     )
 
     XCTAssertFalse(
@@ -10140,7 +11225,8 @@ final class RunnerTests: XCTestCase {
       rssi: -48,
       appVariant: .referenceApp,
       pairingToken: nil,
-      matchDetails: "service:ReferenceApp"
+      matchDetails: "service:ReferenceApp",
+      admission: .generic
     )
 
     XCTAssertTrue(
@@ -10308,10 +11394,52 @@ final class RunnerTests: XCTestCase {
     )
   }
 
-  func testCameraVendorCurrentImageContextPolicyMatchesOfficialGalleryBootstrap() {
+  func testCameraVendorCurrentImageContextPolicyKeepsOptionalPrimesOffBlockingGalleryBootstrap() {
     XCTAssertEqual(CameraVendorReferenceAppCurrentImageContextPolicy.currentImageHandle, 0x10000001)
-    XCTAssertTrue(CameraVendorReferenceAppCurrentImageContextPolicy.shouldPrimeBeforeImageHandleList)
-    XCTAssertTrue(CameraVendorReferenceAppCurrentImageContextPolicy.shouldPrimeThumbnailBeforeSearchDescription)
+    XCTAssertFalse(CameraVendorReferenceAppCurrentImageContextPolicy.shouldPrimeBeforeImageHandleList)
+    XCTAssertFalse(CameraVendorReferenceAppCurrentImageContextPolicy.shouldPrimeThumbnailBeforeSearchDescription)
+  }
+
+  func testProductionGalleryBootstrapSkipsOptionalSearchDescriptionRequest() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+    let start = try XCTUnwrap(source.range(of: "private func prepareCameraVendorLegacyGalleryLoad()")?.lowerBound)
+    let end = try XCTUnwrap(
+      source.range(of: "func prepareCameraVendorLegacyGalleryLoadIfNeeded()", range: start..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[start..<end])
+
+    XCTAssertTrue(body.contains("PTP_GALLERY_BOOTSTRAP_9050_SKIPPED"))
+    XCTAssertFalse(body.contains("try requestCameraVendorSearchModeDescAll()"))
+  }
+
+  func testProductionGalleryBootstrapDoesNotContinueAfterCurrentObjectHandleFailure() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+    let methodStart = try XCTUnwrap(
+      source.range(of: "private func requestCameraVendorCurrentObjectHandleSnapshot(stage: String) throws")?.lowerBound
+    )
+    let bootstrapStart = try XCTUnwrap(
+      source.range(of: "private func prepareCameraVendorLegacyGalleryLoad()")?.lowerBound
+    )
+    let bootstrapEnd = try XCTUnwrap(
+      source.range(of: "func prepareCameraVendorLegacyGalleryLoadIfNeeded()", range: bootstrapStart..<source.endIndex)?.lowerBound
+    )
+    let bootstrapBody = String(source[bootstrapStart..<bootstrapEnd])
+
+    XCTAssertTrue(source[methodStart...].contains("throw error"))
+    XCTAssertTrue(bootstrapBody.contains("try requestCameraVendorCurrentObjectHandleSnapshot(stage: \"gallery-bootstrap\")"))
+    XCTAssertFalse(bootstrapBody.contains("\n    requestCameraVendorCurrentObjectHandleSnapshot(stage: \"gallery-bootstrap\")"))
   }
 
   func testCameraVendorCurrentImageContextPolicySkipsThumbnailPrimeAfterImagePrimeFailure() {
@@ -10320,30 +11448,30 @@ final class RunnerTests: XCTestCase {
         imagePrimeSucceeded: false
       )
     )
-    XCTAssertTrue(
+    XCTAssertFalse(
       CameraVendorReferenceAppCurrentImageContextPolicy.shouldPrimeThumbnailAfterImageContextPrime(
         imagePrimeSucceeded: true
       )
     )
   }
 
-  func testCameraVendorCurrentImageContextPolicyPrimesOfficialGalleryBootstrapMarkers() {
-    XCTAssertTrue(
+  func testCameraVendorCurrentImageContextPolicyDoesNotPromoteObservedMarkersIntoBlockingPrimes() {
+    XCTAssertFalse(
       CameraVendorReferenceAppCurrentImageContextPolicy.shouldAttemptCurrentImagePrime(
         galleryReadyMarker: 0x0992
       )
     )
-    XCTAssertTrue(
+    XCTAssertFalse(
       CameraVendorReferenceAppCurrentImageContextPolicy.shouldAttemptCurrentImagePrime(
         galleryReadyMarker: 0x0993
       )
     )
-    XCTAssertTrue(
+    XCTAssertFalse(
       CameraVendorReferenceAppCurrentImageContextPolicy.shouldAttemptCurrentImagePrime(
         galleryReadyMarker: nil
       )
     )
-    XCTAssertTrue(
+    XCTAssertFalse(
       CameraVendorReferenceAppCurrentImageContextPolicy.shouldAttemptCurrentImagePrime(
         galleryReadyMarker: 0x05F4
       )
@@ -10386,12 +11514,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(summary.recvCallCount, 3)
   }
 
-  func testOriginalDownloadAggregatesReceiveCadenceWithoutPerRecvLogging() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+  func testOriginalDownloadTracksReceiveCadenceWithoutPerRecvOrPollTimingLogging() throws {
+    let source = try runnerSource("CameraVendorPtpSocket.swift", "CameraVendorPtpSession.swift")
     let readStart = try XCTUnwrap(source.range(of: "func readExactlyToFile(")?.lowerBound)
     let readEnd = try XCTUnwrap(
       source.range(of: "func close()", range: readStart..<source.endIndex)?.lowerBound
@@ -10399,10 +11523,129 @@ final class RunnerTests: XCTestCase {
     let readBody = String(source[readStart..<readEnd])
 
     XCTAssertTrue(readBody.contains("var cadence = CameraVendorPtpReceiveCadenceSummary()"))
-    XCTAssertTrue(readBody.contains("cadence.recordPoll(waitMs:"))
+    XCTAssertTrue(readBody.contains("mach_absolute_time()"))
+    XCTAssertFalse(readBody.contains("cadence.recordPoll(waitMs:"))
     XCTAssertTrue(readBody.contains("cadence.recordRecv()"))
     XCTAssertFalse(readBody.contains("CameraVendorFileLogger.log"))
     XCTAssertTrue(source.contains("[OBS] PTP_ORIGINAL_RECEIVE_CADENCE"))
+  }
+
+  func testPtpSocketReceiveLoopsCannotBlockPastTheirPollDeadline() throws {
+    let source = try runnerSource("CameraVendorPtpSocket.swift")
+    let readStart = try XCTUnwrap(source.range(of: "func readExactly(")?.lowerBound)
+    let fileReadStart = try XCTUnwrap(
+      source.range(of: "func readExactlyToFile(", range: readStart..<source.endIndex)?.lowerBound
+    )
+    let closeStart = try XCTUnwrap(
+      source.range(of: "func close()", range: fileReadStart..<source.endIndex)?.lowerBound
+    )
+    let readBody = String(source[readStart..<fileReadStart])
+    let fileReadBody = String(source[fileReadStart..<closeStart])
+
+    for body in [readBody, fileReadBody] {
+      XCTAssertTrue(body.contains("MSG_DONTWAIT"))
+      XCTAssertTrue(body.contains("errno == EAGAIN || errno == EWOULDBLOCK"))
+    }
+  }
+
+  func testPtpFilePayloadReaderRetriesEagainAfterPoll() throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+    let readerDescriptor = descriptors[0]
+    let writerDescriptor = descriptors[1]
+    defer { Darwin.close(writerDescriptor) }
+
+    let payload = Data("camera-payload".utf8)
+    let written = payload.withUnsafeBytes { buffer in
+      Darwin.send(writerDescriptor, buffer.baseAddress, buffer.count, 0)
+    }
+    XCTAssertEqual(written, payload.count)
+
+    var injectedEagain = false
+    let socket = CameraVendorPtpSocket(
+      connectedFileDescriptor: readerDescriptor,
+      receiveFunction: { descriptor, buffer, length, flags in
+        if !injectedEagain {
+          injectedEagain = true
+          errno = EAGAIN
+          return -1
+        }
+        return Darwin.recv(descriptor, buffer, length, flags)
+      }
+    )
+    defer { socket.close() }
+
+    let fileURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ptp-eagain-\(UUID().uuidString).bin")
+    XCTAssertTrue(FileManager.default.createFile(atPath: fileURL.path, contents: nil))
+    defer { try? FileManager.default.removeItem(at: fileURL) }
+    let fileHandle = try FileHandle(forWritingTo: fileURL)
+    defer { try? fileHandle.close() }
+
+    let result = try socket.readExactlyToFile(
+      payload.count,
+      fileHandle: fileHandle,
+      timeout: 1,
+      prefixByteCount: payload.count
+    )
+
+    XCTAssertTrue(injectedEagain)
+    XCTAssertEqual(result.byteCount, payload.count)
+    XCTAssertEqual(result.prefix, payload)
+    XCTAssertEqual(try Data(contentsOf: fileURL), payload)
+  }
+
+  func testPtpSocketInterruptionUnblocksPendingReadAsCancellation() throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+    let readerDescriptor = descriptors[0]
+    let writerDescriptor = descriptors[1]
+    defer { Darwin.close(writerDescriptor) }
+
+    let socket = CameraVendorPtpSocket(connectedFileDescriptor: readerDescriptor)
+    let readFinished = expectation(description: "blocked PTP read is interrupted")
+    let resultLock = NSLock()
+    var readError: NSError?
+    DispatchQueue.global(qos: .userInitiated).async {
+      defer { readFinished.fulfill() }
+      do {
+        _ = try socket.readExactly(4, timeout: 60)
+      } catch {
+        resultLock.lock()
+        readError = error as NSError
+        resultLock.unlock()
+      }
+    }
+
+    usleep(50_000)
+    socket.interrupt(reason: "user-cancelled-download")
+
+    wait(for: [readFinished], timeout: 1)
+    resultLock.lock()
+    let capturedError = readError
+    resultLock.unlock()
+    XCTAssertEqual(capturedError?.domain, NSURLErrorDomain)
+    XCTAssertEqual(capturedError?.code, NSURLErrorCancelled)
+    socket.close()
+  }
+
+  func testPtpUserCancellationKeepsSharedSocketsConnectedUntilChunkBoundary() throws {
+    let source = try runnerSource("CameraVendorPtpSession.swift")
+    let start = try XCTUnwrap(
+      source.range(of: "func requestActiveDownloadCancellation(reason: String)")?.lowerBound
+    )
+    let end = try XCTUnwrap(
+      source.range(
+        of: "\n  private func throwIfActiveDownloadCancelled",
+        range: start..<source.endIndex
+      )?.lowerBound
+    )
+    let body = String(source[start..<end])
+
+    XCTAssertTrue(body.contains("activeDownloadCancellation.request()"))
+    XCTAssertFalse(body.contains("commandSocket.interrupt"))
+    XCTAssertFalse(body.contains("eventSocket.interrupt"))
+    XCTAssertFalse(body.contains("isConnected = false"))
   }
 
   func testCameraVendorOriginalDownloadPolicyUsesUInt16PayloadForCorrectFileSize() {
@@ -10449,7 +11692,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(source.range(of: "func objectData(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "func objectFile(", range: start..<source.endIndex)?.lowerBound)
@@ -10463,7 +11706,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(source.range(of: "func objectData(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "func objectFile(", range: start..<source.endIndex)?.lowerBound)
@@ -11565,17 +12808,17 @@ final class RunnerTests: XCTestCase {
     let runtime = makePtpRuntimeForExclusiveWindowTests()
     let firstStarted = expectation(description: "first PTP runtime window started")
     let secondStarted = expectation(description: "second PTP runtime window started")
-    let releaseFirst = DispatchSemaphore(value: 0)
-    let releaseSecond = DispatchSemaphore(value: 0)
+    let releaseFirst = AsyncTestGate()
+    let releaseSecond = AsyncTestGate()
     let firstOperation: () async throws -> String = {
       firstStarted.fulfill()
-      releaseFirst.wait()
+      await releaseFirst.wait()
       try Task.checkCancellation()
       return "first"
     }
     let secondOperation: () async throws -> String = {
       secondStarted.fulfill()
-      releaseSecond.wait()
+      await releaseSecond.wait()
       try Task.checkCancellation()
       return "second"
     }
@@ -11601,11 +12844,11 @@ final class RunnerTests: XCTestCase {
 
     await fulfillment(of: [firstStarted, secondStarted], timeout: 1)
     if releaseFirstWindowFirst {
-      releaseFirst.signal()
+      await releaseFirst.open()
       let firstResult = await first.value
       XCTAssertEqual(firstResult, "first")
     } else {
-      releaseSecond.signal()
+      await releaseSecond.open()
       let secondResult = await second.value
       XCTAssertEqual(secondResult, "second")
     }
@@ -11622,11 +12865,11 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(probeResult, "cancelled")
 
     if releaseFirstWindowFirst {
-      releaseSecond.signal()
+      await releaseSecond.open()
       let secondResult = await second.value
       XCTAssertEqual(secondResult, "second")
     } else {
-      releaseFirst.signal()
+      await releaseFirst.open()
       let firstResult = await first.value
       XCTAssertEqual(firstResult, "first")
     }
@@ -11645,24 +12888,28 @@ final class RunnerTests: XCTestCase {
     }
     let firstStarted = expectation(description: "first service window started")
     let secondStarted = expectation(description: "second service window started")
-    let releaseFirst = DispatchSemaphore(value: 0)
-    let releaseSecond = DispatchSemaphore(value: 0)
+    let releaseFirst = AsyncTestGate()
+    let releaseSecond = AsyncTestGate()
     let firstOperation: () async throws -> String = {
       firstStarted.fulfill()
-      releaseFirst.wait()
+      await releaseFirst.wait()
       try Task.checkCancellation()
       return "first"
     }
     let secondOperation: () async throws -> String = {
       secondStarted.fulfill()
-      releaseSecond.wait()
+      await releaseSecond.wait()
       try Task.checkCancellation()
       return "second"
     }
 
+    let firstOwner = service.beginExclusiveDownloadWindow()
+    let secondOwner = service.beginExclusiveDownloadWindow()
     let first = Task { () -> String in
+      defer { service.endExclusiveDownloadWindow(ownerID: firstOwner) }
       do {
-        return try await service.withExclusiveDownloadWindow(firstOperation)
+        try await service.awaitExclusiveDownloadWindowReady(ownerID: firstOwner)
+        return try await firstOperation()
       } catch is CancellationError {
         return "cancelled"
       } catch {
@@ -11670,8 +12917,10 @@ final class RunnerTests: XCTestCase {
       }
     }
     let second = Task { () -> String in
+      defer { service.endExclusiveDownloadWindow(ownerID: secondOwner) }
       do {
-        return try await service.withExclusiveDownloadWindow(secondOperation)
+        try await service.awaitExclusiveDownloadWindowReady(ownerID: secondOwner)
+        return try await secondOperation()
       } catch is CancellationError {
         return "cancelled"
       } catch {
@@ -11688,11 +12937,11 @@ final class RunnerTests: XCTestCase {
     )
 
     if releaseFirstWindowFirst {
-      releaseFirst.signal()
+      await releaseFirst.open()
       let firstResult = await first.value
       XCTAssertEqual(firstResult, "first")
     } else {
-      releaseSecond.signal()
+      await releaseSecond.open()
       let secondResult = await second.value
       XCTAssertEqual(secondResult, "second")
     }
@@ -11709,11 +12958,11 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(probeResult, "cancelled")
 
     if releaseFirstWindowFirst {
-      releaseSecond.signal()
+      await releaseSecond.open()
       let secondResult = await second.value
       XCTAssertEqual(secondResult, "second")
     } else {
-      releaseFirst.signal()
+      await releaseFirst.open()
       let firstResult = await first.value
       XCTAssertEqual(firstResult, "first")
     }
@@ -11781,13 +13030,13 @@ final class RunnerTests: XCTestCase {
     let lane = CameraCommandLane()
     let runtime = makePtpRuntimeForExclusiveWindowTests(commandLane: lane)
     let operationStarted = expectation(description: "exclusive operation started")
-    let releaseOperation = DispatchSemaphore(value: 0)
+    let releaseOperation = AsyncTestGate()
 
     let window = Task { () -> String in
       do {
         return try await runtime.withExclusiveDownloadWindow {
           operationStarted.fulfill()
-          releaseOperation.wait()
+          await releaseOperation.wait()
           return "operation"
         }
       } catch is CancellationError {
@@ -11811,7 +13060,7 @@ final class RunnerTests: XCTestCase {
     }
     XCTAssertEqual(probeWhileOperationIsRunning, "cancelled")
 
-    releaseOperation.signal()
+    await releaseOperation.open()
     let windowResult = await window.value
     XCTAssertEqual(windowResult, "operation")
 
@@ -11951,6 +13200,10 @@ final class RunnerTests: XCTestCase {
     try await service.awaitExclusiveDownloadWindowReady(ownerID: oldOwner)
 
     service.terminateCameraCommunication(reason: "replace-exclusive-owner")
+    service.configure(connectionSummary: CameraVendorConnectionSummary(
+      deviceName: "X-T5",
+      serialNumber: "replacement-session"
+    ))
     let replacementOwner = service.beginExclusiveDownloadWindow()
     try await service.awaitExclusiveDownloadWindowReady(ownerID: replacementOwner)
 
@@ -12924,12 +14177,12 @@ final class RunnerTests: XCTestCase {
       contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
     )
     let runtimeSource = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraCore/Gallery/CameraGalleryCatalogRuntime.swift")
+      contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraCore/Gallery/CameraGalleryThumbnailPipeline.swift")
     )
 
     XCTAssertFalse(vendorSource.contains("scheduleFullObjectInfoRefreshAfterInitialPlaceholders"))
-    XCTAssertTrue(runtimeSource.contains("private func processDetails("))
-    XCTAssertTrue(runtimeSource.contains("let result = try await source.loadDetails(handle: handle)"))
+    XCTAssertTrue(runtimeSource.contains("private func loadDetails("))
+    XCTAssertTrue(runtimeSource.contains("result = try await source.loadDetails(handle: handle)"))
   }
 
   func testRealtimeGalleryServiceHasNoFastInitialOrFullObjectInfoCatalogFallback() throws {
@@ -12953,10 +14206,11 @@ final class RunnerTests: XCTestCase {
     let configureStart = try XCTUnwrap(source.range(of: "func configure(connectionSummary:", range: serviceStart..<source.endIndex)?.lowerBound)
     let serviceBody = String(source[serviceStart..<configureStart])
 
-    XCTAssertTrue(serviceBody.contains("private lazy var ptpRuntime = CameraVendorPtpSessionRuntime("))
-    XCTAssertTrue(serviceBody.contains("session: session"))
+    XCTAssertTrue(serviceBody.contains("private var commandLane = CameraCommandLane()"))
+    XCTAssertTrue(serviceBody.contains("private var ptpRuntime: CameraVendorPtpSessionRuntime!"))
+    XCTAssertTrue(source.contains("installCommandRuntime(commandLane: commandLane)"))
     XCTAssertTrue(source.contains("private let commandLane: CameraCommandLane"))
-    XCTAssertTrue(source.contains("commandLane: CameraCommandLane = CameraCommandLane()"))
+    XCTAssertFalse(source.contains("commandLane: CameraCommandLane = CameraCommandLane()"))
     XCTAssertFalse(serviceBody.contains("private let requestScheduler = CameraVendorGalleryRequestScheduler()"))
     XCTAssertFalse(serviceBody.contains("private let priorityDownloadLock = NSLock()"))
   }
@@ -13500,9 +14754,9 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    let start = try XCTUnwrap(source.range(of: "fileprivate func cameraVendorCatalogSnapshot(")?.lowerBound)
+    let start = try XCTUnwrap(source.range(of: "func cameraVendorCatalogSnapshot(")?.lowerBound)
     let end = try XCTUnwrap(
       source.range(of: "private func primeCameraVendorCurrentImageContextIfNeeded(", range: start..<source.endIndex)?.lowerBound
     )
@@ -13541,8 +14795,7 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertTrue(requestBody.contains("runtime.submitGalleryFilter("))
     XCTAssertTrue(requestBody.contains("rule: filterState.rule"))
-    XCTAssertTrue(requestBody.contains("let sortIntent = filterState.sortIntent"))
-    XCTAssertTrue(requestBody.contains("sort: sortIntent"))
+    XCTAssertTrue(requestBody.contains("sort: filterState.sortIntent"))
     XCTAssertFalse(requestBody.contains("submitUnsupportedGalleryFilter"))
     XCTAssertFalse(requestBody.contains("runtime.requestCameraCatalog(query:"))
     XCTAssertFalse(requestBody.contains("runtime.requestCompleteGalleryCatalog()"))
@@ -14321,6 +15574,7 @@ final class RunnerTests: XCTestCase {
     let ready = expectation(description: "initial catalog ready")
     var didObserveReady = false
     let detailsCancelled = expectation(description: "old details task cancelled")
+    detailsCancelled.assertForOverFulfill = false
     source.onDetailsRequestCancelled = {
       detailsCancelled.fulfill()
     }
@@ -15352,7 +16606,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSocket.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(source.range(of: "func readExactlyToFile(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "func close()", range: start..<source.endIndex)?.lowerBound)
@@ -15431,7 +16685,20 @@ final class RunnerTests: XCTestCase {
     _ = try await source.loadExpandedCatalog()
 
     XCTAssertEqual(transport.capturedCatalogQueries, [])
+    XCTAssertEqual(transport.expandedCatalogRequestCount, 1)
+    XCTAssertEqual(transport.initialCatalogRequestCount, 0)
+  }
+
+  @MainActor
+  func testRuntimeCatalogSourceRoutesInitialJpgQueryThroughInitialTransport() async throws {
+    let transport = CameraSessionRuntimeSpy()
+    let source = CameraSessionGalleryCatalogRuntimeSource(transport: transport)
+
+    _ = try await source.loadInitialExactCatalog(for: .jpg)
+
     XCTAssertEqual(transport.initialCatalogRequestCount, 1)
+    XCTAssertEqual(transport.requestedCatalogLabels, ["format-jpg"])
+    XCTAssertEqual(transport.capturedCatalogQueries.count, 1)
   }
 
   func testPriorityDownloadBatchFinishSkipsD226ResetAfterSocketLoss() throws {
@@ -15472,14 +16739,14 @@ final class RunnerTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let vendorSource = try String(
-      contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
       encoding: .utf8
     )
     let runtimeSource = try String(
       contentsOf: runnerDirectory.appendingPathComponent("Runner/CameraCore/Gallery/CameraGalleryCatalogRuntime.swift"),
       encoding: .utf8
     )
-    let vendorStart = try XCTUnwrap(vendorSource.range(of: "fileprivate func cameraVendorCatalogSnapshot(")?.lowerBound)
+    let vendorStart = try XCTUnwrap(vendorSource.range(of: "func cameraVendorCatalogSnapshot(")?.lowerBound)
     let vendorEnd = try XCTUnwrap(
       vendorSource.range(
         of: "private func primeCameraVendorCurrentImageContextIfNeeded(",
@@ -15499,18 +16766,19 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
-    XCTAssertTrue(source.contains("fileprivate func cameraVendorInitialCatalogSnapshot("))
-    guard let start = source.range(of: "fileprivate func cameraVendorInitialCatalogSnapshot(")?.lowerBound,
-          let end = source.range(of: "fileprivate func cameraVendorCatalogSnapshot(", range: start..<source.endIndex)?.lowerBound else {
+    XCTAssertTrue(source.contains("func cameraVendorInitialCatalogSnapshot("))
+    guard let start = source.range(of: "func cameraVendorInitialCatalogSnapshot(")?.lowerBound,
+          let end = source.range(of: "func cameraVendorCatalogSnapshot(", range: start..<source.endIndex)?.lowerBound else {
       return
     }
     let body = String(source[start..<end])
-    let snapshot = try XCTUnwrap(body.range(of: "requestCameraVendorSpecifiedObjectSnapshot("))
+    let baseline = try XCTUnwrap(body.range(of: "stage: \"initial-camera-catalog-baseline\""))
+    let expanded = try XCTUnwrap(body.range(of: "stage: \"initial-camera-catalog\""))
     XCTAssertFalse(body.contains("requestCameraVendorSearchModeAll("))
-    XCTAssertFalse(body.contains("cameraVendorSetSearchModeAll"))
-    XCTAssertTrue(body.distance(from: body.startIndex, to: snapshot.lowerBound) >= 0)
+    XCTAssertTrue(body.contains("cameraVendorSetSearchModeAll"))
+    XCTAssertLessThan(baseline.lowerBound, expanded.lowerBound)
   }
 
   @MainActor
@@ -15518,7 +16786,7 @@ final class RunnerTests: XCTestCase {
     let transport = CameraSessionRuntimeSpy()
     let source = CameraSessionGalleryCatalogRuntimeSource(transport: transport)
 
-    _ = try await source.loadExpandedCatalog()
+    _ = try await source.loadInitialExpandedCatalog()
 
     XCTAssertEqual(transport.requestedCatalogLabels, [])
     XCTAssertEqual(transport.initialCatalogRequestCount, 1)
@@ -15533,7 +16801,8 @@ final class RunnerTests: XCTestCase {
     _ = try await engine.resolve(
       rule: CameraMediaFilterRule(formats: .all, date: .today, downloadScope: .all),
       owner: .gallery(UUID()),
-      downloadedHandles: []
+      downloadedHandles: [],
+      usesInitialCatalogStrategy: true
     )
 
     XCTAssertEqual(transport.initialCatalogRequestCount, 1)
@@ -15553,94 +16822,170 @@ final class RunnerTests: XCTestCase {
         downloadScope: .all
       ),
       owner: .gallery(UUID()),
-      downloadedHandles: []
+      downloadedHandles: [],
+      usesInitialCatalogStrategy: true
     )
 
     XCTAssertEqual(transport.initialCatalogRequestCount, 1)
     XCTAssertEqual(transport.requestedCatalogLabels.count, 0)
   }
 
-  func testOriginalDownloadBatchModePreparesOnceAndResetsAtBatchEnd() {
-    var state = CameraVendorOriginalDownloadBatchModeState()
+  @MainActor
+  func testSubsequentAllCatalogDoesNotReuseInitialCatalogStrategy() async throws {
+    let transport = CameraSessionRuntimeSpy()
+    let source = CameraSessionGalleryCatalogRuntimeSource(transport: transport)
+    let engine = CameraCatalogQueryEngine(source: source)
 
-    XCTAssertEqual(state.actionsForPreparing(.original), [.prepare(.original)])
-    XCTAssertEqual(state.actionsForPreparing(.original), [])
-    XCTAssertEqual(state.actionsForEndingBatch(), [.reset])
-    XCTAssertEqual(state.actionsForEndingBatch(), [])
+    _ = try await engine.resolve(
+      rule: .galleryDefault,
+      owner: .gallery(UUID()),
+      downloadedHandles: []
+    )
+
+    XCTAssertEqual(transport.initialCatalogRequestCount, 0)
+    XCTAssertEqual(transport.expandedCatalogRequestCount, 1)
   }
 
-  func testD226LifetimePolicyDefaultsToBatchAndRequiresExplicitDebugSessionArgument() {
-    XCTAssertEqual(
-      CameraVendorDebugOriginalDownloadD226LifetimePolicy.resolve(
-        arguments: [],
-        debugBuild: true
-      ),
-      .batch
-    )
-    XCTAssertEqual(
-      CameraVendorDebugOriginalDownloadD226LifetimePolicy.resolve(
-        arguments: ["--camtransfer-debug-d226-lifetime=session"],
-        debugBuild: true
-      ),
-      .session
-    )
-    XCTAssertEqual(
-      CameraVendorDebugOriginalDownloadD226LifetimePolicy.resolve(
-        arguments: ["--camtransfer-debug-d226-lifetime=unknown"],
-        debugBuild: true
-      ),
-      .batch
-    )
-    XCTAssertEqual(
-      CameraVendorDebugOriginalDownloadD226LifetimePolicy.resolve(
-        arguments: ["--camtransfer-debug-d226-lifetime=session"],
-        debugBuild: false
-      ),
-      .batch
-    )
-  }
+  func testTransferModeCoordinatorResetPreviewResetOriginalOrder() {
+    var coordinator = CameraVendorTransferModeCoordinator()
 
-  func testD226SessionLifetimeRetainsPreparedModeAcrossBatchesAndClearsOnDisconnectOrModeSwitch() {
-    var state = CameraVendorOriginalDownloadBatchModeState()
+    XCTAssertEqual(
+      coordinator.actionsForReset(),
+      [.setProperty(CameraVendorDownloadModeProperty(
+        code: CameraVendorDevicePropCode.imageForceCompression,
+        value: 0,
+        width: .uint16
+      ))]
+    )
+    coordinator.recordResetSucceeded()
+    XCTAssertEqual(coordinator.currentPurpose, .reset)
 
-    XCTAssertEqual(state.actionsForPreparing(.original), [.prepare(.original)])
     XCTAssertEqual(
-      state.actionsForEndingBatch(lifetime: .session),
-      [],
-      "the XApp-like session branch must not send D226=0 at a batch boundary"
+      coordinator.actionsForPreparing(.screenPreview),
+      [.setProperty(CameraVendorDownloadModeProperty(
+        code: CameraVendorDevicePropCode.imageForceCompression,
+        value: 1,
+        width: .uint16
+      ))]
     )
-    XCTAssertEqual(
-      state.actionsForPreparing(.original),
-      [],
-      "the prepared original mode must remain owned across consecutive batches"
-    )
-    XCTAssertEqual(
-      state.actionsForPreparing(.compressed),
-      [.reset, .prepare(.compressed)],
-      "a mode switch must still reset the previous D226 mode before preparing the new one"
-    )
-    XCTAssertEqual(state.actionsForEndingBatch(lifetime: .session), [])
+    coordinator.recordPreparationSucceeded(.screenPreview)
+    XCTAssertEqual(coordinator.currentPurpose, .screenPreview)
 
-    state.resetForSessionEnd()
     XCTAssertEqual(
-      state.actionsForPreparing(.original),
-      [.prepare(.original)],
-      "disconnect/session end must clear the retained mode locally"
+      coordinator.actionsForReset(),
+      [.setProperty(CameraVendorDownloadModeProperty(
+        code: CameraVendorDevicePropCode.imageForceCompression,
+        value: 0,
+        width: .uint16
+      ))]
+    )
+    coordinator.recordResetSucceeded()
+
+    XCTAssertEqual(
+      coordinator.actionsForPreparing(.originalDownload),
+      [.setProperty(CameraVendorDownloadModeProperty(
+        code: CameraVendorDevicePropCode.imageForceCompression,
+        value: 2,
+        width: .uint16
+      ))]
     )
   }
 
-  func testD226BatchLifetimeKeepsCurrentProductionResetContract() {
-    var state = CameraVendorOriginalDownloadBatchModeState()
-
-    XCTAssertEqual(state.actionsForPreparing(.original), [.prepare(.original)])
+  func testTransferModeCoordinatorCompressedToOriginalResetsBeforeD2262() {
+    var coordinator = CameraVendorTransferModeCoordinator(currentPurpose: .reset)
     XCTAssertEqual(
-      state.actionsForEndingBatch(lifetime: .batch),
-      [.reset]
+      coordinator.actionsForPreparing(.compressedDownload),
+      [
+        .setProperty(CameraVendorDownloadModeProperty(
+          code: CameraVendorDevicePropCode.objectCompressionSetting,
+          value: 1,
+          width: .uint16
+        )),
+        .setProperty(CameraVendorDownloadModeProperty(
+          code: CameraVendorDevicePropCode.imageForceCompression,
+          value: 1,
+          width: .uint16
+        )),
+      ]
     )
-    XCTAssertEqual(state.actionsForEndingBatch(lifetime: .batch), [])
+    coordinator.recordPreparationSucceeded(.compressedDownload)
+
+    XCTAssertEqual(
+      coordinator.actionsForPreparing(.originalDownload),
+      [
+        .setProperty(CameraVendorDownloadModeProperty(
+          code: CameraVendorDevicePropCode.imageForceCompression,
+          value: 0,
+          width: .uint16
+        )),
+        .setProperty(CameraVendorDownloadModeProperty(
+          code: CameraVendorDevicePropCode.imageForceCompression,
+          value: 2,
+          width: .uint16
+        )),
+      ]
+    )
   }
 
-  func testD226SessionLifetimeExperimentLogsGenerationAtTheExistingBatchOwner() throws {
+  func testTransferModeCoordinatorFailuresMakePhysicalStateUnknown() {
+    var coordinator = CameraVendorTransferModeCoordinator(currentPurpose: .reset)
+    coordinator.recordPreparationFailed()
+    XCTAssertEqual(coordinator.currentPurpose, .unknown)
+
+    coordinator.recordPreparationSucceeded(.originalDownload)
+    coordinator.recordResetFailed()
+    XCTAssertEqual(coordinator.currentPurpose, .unknown)
+    XCTAssertEqual(
+      coordinator.actionsForPreparing(.screenPreview).first,
+      .setProperty(CameraVendorDownloadModeProperty(
+        code: CameraVendorDevicePropCode.imageForceCompression,
+        value: 0,
+        width: .uint16
+      ))
+    )
+  }
+
+  func testPtpSessionRoutesPreviewAndDownloadsThroughSingleTransferModeCoordinator() throws {
+    let runnerDirectory = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner")
+    let source = try String(
+      contentsOf: runnerDirectory.appendingPathComponent("CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+
+    XCTAssertTrue(source.contains("private var transferModeCoordinator = CameraVendorTransferModeCoordinator()"))
+    let previewStart = try XCTUnwrap(source.range(of: "func previewImageWithInfo(handle: UInt32)")?.lowerBound)
+    let previewEnd = try XCTUnwrap(
+      source.range(of: "private func readObjectSample", range: previewStart..<source.endIndex)?.lowerBound
+    )
+    let previewBody = String(source[previewStart..<previewEnd])
+    XCTAssertTrue(previewBody.contains("prepareTransferMode("))
+    XCTAssertTrue(previewBody.contains(".screenPreview"))
+    XCTAssertTrue(source.contains("physicalPurpose(for: downloadMode)"))
+    XCTAssertTrue(source.contains("resetTransferMode(reason:"))
+    XCTAssertFalse(source.contains("originalDownloadD226Lifetime"))
+    XCTAssertFalse(source.contains("originalDownloadBatchModeState"))
+    XCTAssertFalse(source.contains("PTP_PRIORITY_DOWNLOAD_BATCH_D226_RESET_SUPPRESSED"))
+
+    let uiAndRuntimeFiles = [
+      "NativeGalleryViewController.swift",
+      "NativePhotoPreviewViewController.swift",
+      "NativeGalleryHDFullScreenViewController.swift",
+      "CameraSessionRuntime.swift",
+    ]
+    for filename in uiAndRuntimeFiles {
+      let body = try String(
+        contentsOf: runnerDirectory.appendingPathComponent(filename),
+        encoding: .utf8
+      )
+      XCTAssertFalse(body.contains("imageForceCompression"), "\(filename) must not write D226")
+      XCTAssertFalse(body.contains("0xD226"), "\(filename) must not write D226")
+    }
+  }
+
+  func testTransferModeCoordinatorLogsGenerationAtTheExistingBatchOwner() throws {
     let runnerDirectory = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -15664,26 +17009,16 @@ final class RunnerTests: XCTestCase {
       source.range(of: "func finishPriorityDownloadBatchOnCommandLane()", range: start..<source.endIndex)?.lowerBound
     )
     let body = String(source[start..<end])
-    XCTAssertTrue(body.contains("d226Lifetime="))
+    XCTAssertTrue(body.contains("transferPurpose="))
     XCTAssertTrue(body.contains("session="))
     XCTAssertTrue(body.contains(#"generation=\(generation)"#))
   }
 
-  func testOriginalDownloadBatchModeResetsBeforeModeSwitch() {
-    var state = CameraVendorOriginalDownloadBatchModeState()
-
-    XCTAssertEqual(state.actionsForPreparing(.original), [.prepare(.original)])
-    XCTAssertEqual(
-      state.actionsForPreparing(.compressed),
-      [.reset, .prepare(.compressed)]
-    )
-  }
-
-  func testOriginalDownloadFileUsesBatchModeInsteadOfPerFileReset() throws {
+  func testOriginalDownloadFileUsesSharedTransferModeCoordinatorInsteadOfPerFileReset() throws {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(source.range(of: "func objectFile(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "private func withSerializedCommand", range: start..<source.endIndex)?.lowerBound)
@@ -15761,14 +17096,14 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let start = try XCTUnwrap(
-      source.range(of: "fileprivate func cameraVendorCatalogSnapshot(")?.lowerBound
+      source.range(of: "private func cameraVendorSubtractBaselineCatalogSnapshot(")?.lowerBound
     )
     let end = try XCTUnwrap(
       source.range(
-        of: "private func primeCameraVendorCurrentImageContextIfNeeded(",
+        of: "private func cameraVendorCountSweepCatalogSnapshot(",
         range: start..<source.endIndex
       )?.lowerBound
     )
@@ -15881,11 +17216,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testFileDownloadTimingIncludesNetworkAndWriteStages() throws {
-    let sourceURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
-    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let source = try runnerSource("CameraVendorPtpSession.swift")
     let start = try XCTUnwrap(source.range(of: "private func readObjectByPartialObjectsToFile(")?.lowerBound)
     let end = try XCTUnwrap(source.range(of: "private func persistOriginalTransferCapability", range: start..<source.endIndex)?.lowerBound)
     let body = String(source[start..<end])
@@ -15978,7 +17309,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let keepAliveStart = try XCTUnwrap(source.range(of: "func keepAlive(readTimeout: TimeInterval = 3) throws")?.lowerBound)
     let nextMethodStart = try XCTUnwrap(source.range(of: "private func sendCommand(operationCode:", range: keepAliveStart..<source.endIndex)?.lowerBound)
@@ -16342,7 +17673,8 @@ final class RunnerTests: XCTestCase {
     }
 
     let writes = CameraVendorReferenceAppTransferActivationPlan.writes(
-      for: .officialImportImage
+      for: .officialImportImage,
+      activationDefinition: .currentWireBaseline
     )
 
     XCTAssertEqual(
@@ -16368,6 +17700,495 @@ final class RunnerTests: XCTestCase {
     )
   }
 
+  func testTransferActivationWritesRequireAnExplicitBoundDefinition() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+
+    XCTAssertFalse(
+      source.contains(
+        "activationDefinition: ActivationStrategyDefinition = .currentWireBaseline"
+      )
+    )
+    XCTAssertTrue(
+      source.contains(
+        "private var activeActivationDefinition: ActivationStrategyDefinition?"
+      )
+    )
+    XCTAssertTrue(
+      source.contains("guard let activationDefinition = activeActivationDefinition else")
+    )
+  }
+
+  func testActivationDefinitionCapturesCurrentWireBehavior() {
+    let definition = ActivationStrategyDefinition.currentWireBaseline
+
+    XCTAssertEqual(
+      definition.writeSteps,
+      [
+        ActivationWriteStepDefinition(
+          role: .imageTransferSetting,
+          characteristicUUIDString:
+            CameraVendorReferenceAppTransferActivationPlan
+              .imageTransferSettingCharacteristicUUIDString,
+          payload: Data([0x00])
+        ),
+        ActivationWriteStepDefinition(
+          role: .imageTransferSettingExtended,
+          characteristicUUIDString:
+            CameraVendorReferenceAppTransferActivationPlan
+              .imageTransferSettingExCharacteristicUUIDString,
+          payload: Data([0x01])
+        ),
+        ActivationWriteStepDefinition(
+          role: .imageResizeSetting,
+          characteristicUUIDString:
+            CameraVendorReferenceAppTransferActivationPlan
+              .imageResizeSettingCharacteristicUUIDString,
+          payload: Data([0x00])
+        ),
+        ActivationWriteStepDefinition(
+          role: .launchRequest,
+          characteristicUUIDString:
+            CameraVendorReferenceAppTransferActivationPlan
+              .launchRequestCharacteristicUUIDString,
+          payload: Data([0x03, 0x00])
+        ),
+      ]
+    )
+    XCTAssertEqual(
+      definition.trackedStatusCharacteristicUUIDStrings,
+      [
+        CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString,
+        CameraVendorReferenceAppTransferActivationPlan.transferStateCharacteristicUUIDString,
+      ]
+    )
+    XCTAssertEqual(definition.completionPredicate, .apStateReadyToJoinWifi)
+    XCTAssertEqual(
+      definition.retryTiming,
+      ActivationRetryTimingPolicy(
+        acknowledgementTimeoutSeconds: 12,
+        responseProgressTimeoutSeconds: 15,
+        maxAttempts: 1,
+        retryOwner: .activationStrategy
+      )
+    )
+    XCTAssertEqual(definition.wifiHandoffPolicy, .requireVerifiedAssociation)
+    XCTAssertFalse(definition.allowsUnverifiedWifiHandoffAfterRecoverableError)
+  }
+
+  func testActivationExecutorEmitsDefinitionStepOrderAndPayload() {
+    let custom = ActivationStrategyDefinition(
+      id: ActivationStrategyID(rawValue: "test-activation-order"),
+      writeSteps: [
+        ActivationWriteStepDefinition(
+          role: .launchRequest,
+          characteristicUUIDString: "BBBB",
+          payload: Data([0xB2, 0xB3])
+        ),
+        ActivationWriteStepDefinition(
+          role: .imageTransferSetting,
+          characteristicUUIDString: "AAAA",
+          payload: Data([0xA1])
+        ),
+      ],
+      trackedStatusCharacteristicUUIDStrings: ["STATUS-B", "STATUS-A"],
+      completionPredicate: .apStateReadyToJoinWifi,
+      retryTiming: ActivationRetryTimingPolicy(
+        acknowledgementTimeoutSeconds: 3,
+        responseProgressTimeoutSeconds: 5,
+        maxAttempts: 1,
+        retryOwner: .activationStrategy
+      ),
+      wifiHandoffPolicy: .allowUnverifiedAssociationAfterRecoverableError
+    )
+    var emitted: [CameraVendorBleWriteRequest] = []
+
+    CameraVendorActivationStrategyExecutor.execute(definition: custom) {
+      emitted.append($0)
+    }
+
+    XCTAssertEqual(
+      emitted,
+      [
+        CameraVendorBleWriteRequest(
+          characteristicUUIDString: "BBBB",
+          payload: Data([0xB2, 0xB3])
+        ),
+        CameraVendorBleWriteRequest(
+          characteristicUUIDString: "AAAA",
+          payload: Data([0xA1])
+        ),
+      ]
+    )
+  }
+
+  func testActivationStepDriverAdvancesOnlyAfterAcknowledgingDefinitionStep() {
+    let definition = ActivationStrategyDefinition(
+      id: ActivationStrategyID(rawValue: "test-activation-driver"),
+      writeSteps: [
+        ActivationWriteStepDefinition(
+          role: .imageResizeSetting,
+          characteristicUUIDString: "RESIZE",
+          payload: Data([0x00])
+        ),
+        ActivationWriteStepDefinition(
+          role: .launchRequest,
+          characteristicUUIDString: "LAUNCH",
+          payload: Data([0x03, 0x00])
+        ),
+      ],
+      trackedStatusCharacteristicUUIDStrings: [
+        CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString,
+      ],
+      completionPredicate: .apStateReadyToJoinWifi,
+      retryTiming: ActivationRetryTimingPolicy(
+        acknowledgementTimeoutSeconds: 12,
+        responseProgressTimeoutSeconds: 15,
+        maxAttempts: 2,
+        retryOwner: .activationStrategy
+      ),
+      wifiHandoffPolicy: .requireVerifiedAssociation
+    )
+
+    var driver = CameraVendorActivationStepDriver(definition: definition)
+    XCTAssertEqual(
+      driver.currentWriteRequest,
+      CameraVendorBleWriteRequest(
+        characteristicUUIDString: "RESIZE",
+        payload: Data([0x00])
+      )
+    )
+    XCTAssertEqual(driver.acknowledgementTimeoutSeconds, 12)
+    XCTAssertEqual(driver.responseProgressTimeoutSeconds, 15)
+    XCTAssertEqual(driver.maxAttempts, 2)
+    XCTAssertEqual(
+      driver.acknowledgeCurrentWrite(characteristicUUIDString: "WRONG")?.role,
+      nil
+    )
+    XCTAssertEqual(
+      driver.acknowledgeCurrentWrite(characteristicUUIDString: "RESIZE"),
+      CameraVendorActivationStepAcknowledgement(
+        role: .imageResizeSetting,
+        postWriteDelaySeconds: CameraVendorTransferActivationResizePolicy.postWriteDelaySeconds
+      )
+    )
+    XCTAssertEqual(
+      driver.currentWriteRequest,
+      CameraVendorBleWriteRequest(
+        characteristicUUIDString: "LAUNCH",
+        payload: Data([0x03, 0x00])
+      )
+    )
+    XCTAssertEqual(
+      driver.acknowledgeCurrentWrite(characteristicUUIDString: "LAUNCH"),
+      CameraVendorActivationStepAcknowledgement(
+        role: .launchRequest,
+        postWriteDelaySeconds: 0
+      )
+    )
+    XCTAssertTrue(driver.isComplete)
+    XCTAssertTrue(
+      CameraVendorActivationStrategyExecutor.isComplete(
+        definition: definition,
+        uuidString: CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString,
+        value: Data([0x01, 0x80])
+      )
+    )
+  }
+
+  func testActivationRetryDecisionRequiresActivationStrategyOwner() {
+    let baseline = ActivationStrategyDefinition.currentWireBaseline
+    let externallyOwned = ActivationStrategyDefinition(
+      id: ActivationStrategyID(rawValue: "test-activation-external-retry-owner"),
+      writeSteps: baseline.writeSteps,
+      trackedStatusCharacteristicUUIDStrings: baseline.trackedStatusCharacteristicUUIDStrings,
+      completionPredicate: baseline.completionPredicate,
+      retryTiming: ActivationRetryTimingPolicy(
+        acknowledgementTimeoutSeconds: 12,
+        responseProgressTimeoutSeconds: 15,
+        maxAttempts: 2,
+        retryOwner: .protocolEngine
+      ),
+      wifiHandoffPolicy: baseline.wifiHandoffPolicy
+    )
+
+    XCTAssertEqual(
+      CameraVendorActivationRetryExecutor.decision(
+        retryTiming: externallyOwned.retryTiming,
+        completedAttempts: 1
+      ),
+      .failClosed(owner: .protocolEngine)
+    )
+    XCTAssertEqual(
+      CameraVendorActivationRetryExecutor.decision(
+        retryTiming: ActivationRetryTimingPolicy(
+          acknowledgementTimeoutSeconds: 12,
+          responseProgressTimeoutSeconds: 15,
+          maxAttempts: 2,
+          retryOwner: .activationStrategy
+        ),
+        completedAttempts: 1
+      ),
+      .retryInternally(nextAttempt: 2)
+    )
+  }
+
+  func testActivationAttemptDecisionTerminatesWhenRetryBudgetIsExhausted() {
+    XCTAssertEqual(
+      CameraVendorActivationAttemptExecutor.decision(
+        observedChange: false,
+        cameraResponded: true,
+        retryDecision: .attemptBudgetExhausted
+      ),
+      .terminateNotReady(response: .responded)
+    )
+    XCTAssertEqual(
+      CameraVendorActivationAttemptExecutor.decision(
+        observedChange: false,
+        cameraResponded: false,
+        retryDecision: .attemptBudgetExhausted
+      ),
+      .terminateNotReady(response: .noResponse)
+    )
+  }
+
+  func testActivationAttemptCallbackGateRejectsStaleSuccessAndError() {
+    let peripheralID = UUID()
+    let callbackCharacteristic = NSObject()
+    let otherCharacteristic = NSObject()
+    let currentAttemptToken = CameraVendorActivationAttemptToken(
+      peripheralID: peripheralID,
+      generation: 2
+    )
+    let staleToken = CameraVendorActivationWriteToken(
+      attempt: CameraVendorActivationAttemptToken(
+        peripheralID: peripheralID,
+        generation: 1
+      ),
+      characteristicIdentity: ObjectIdentifier(callbackCharacteristic)
+    )
+    let mismatchedCharacteristicToken = CameraVendorActivationWriteToken(
+      attempt: currentAttemptToken,
+      characteristicIdentity: ObjectIdentifier(otherCharacteristic)
+    )
+    let currentToken = CameraVendorActivationWriteToken(
+      attempt: currentAttemptToken,
+      characteristicIdentity: ObjectIdentifier(callbackCharacteristic)
+    )
+    let definition = ActivationStrategyDefinition(
+      id: ActivationStrategyID(rawValue: "test-activation-callback-gate"),
+      writeSteps: [
+        ActivationWriteStepDefinition(
+          role: .imageTransferSetting,
+          characteristicUUIDString: "CURRENT",
+          payload: Data([0x00])
+        ),
+        ActivationWriteStepDefinition(
+          role: .launchRequest,
+          characteristicUUIDString: "NEXT",
+          payload: Data([0x03, 0x00])
+        ),
+      ],
+      trackedStatusCharacteristicUUIDStrings: [
+        CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString,
+      ],
+      completionPredicate: .apStateReadyToJoinWifi,
+      retryTiming: ActivationRetryTimingPolicy(
+        acknowledgementTimeoutSeconds: 12,
+        responseProgressTimeoutSeconds: 15,
+        maxAttempts: 2,
+        retryOwner: .activationStrategy
+      ),
+      wifiHandoffPolicy: .requireVerifiedAssociation
+    )
+    var driver = CameraVendorActivationStepDriver(definition: definition)
+    var retryCount = 0
+
+    func handle(
+      token: CameraVendorActivationWriteToken?,
+      error: Bool
+    ) {
+      guard CameraVendorActivationAttemptCallbackGate.decision(
+        callbackToken: token,
+        activeToken: currentAttemptToken,
+        callbackCharacteristicIdentity: ObjectIdentifier(callbackCharacteristic)
+      ) == .accept else {
+        return
+      }
+      if error {
+        retryCount += 1
+      } else {
+        _ = driver.acknowledgeCurrentWrite(characteristicUUIDString: "CURRENT")
+      }
+    }
+
+    handle(token: staleToken, error: false)
+    handle(token: staleToken, error: true)
+    handle(token: mismatchedCharacteristicToken, error: false)
+    handle(token: mismatchedCharacteristicToken, error: true)
+    XCTAssertEqual(driver.currentWriteRequest?.characteristicUUIDString, "CURRENT")
+    XCTAssertEqual(retryCount, 0)
+
+    handle(token: currentToken, error: false)
+    XCTAssertEqual(driver.currentWriteRequest?.characteristicUUIDString, "NEXT")
+    handle(token: currentToken, error: true)
+    XCTAssertEqual(retryCount, 1)
+  }
+
+  func testActivationAttemptCallbackGateRejectsMissingTokenSuccessAndError() {
+    let callbackCharacteristic = NSObject()
+    let activeToken = CameraVendorActivationAttemptToken(
+      peripheralID: UUID(),
+      generation: 1
+    )
+    var advanceCount = 0
+    var retryCount = 0
+
+    func handle(error: Bool) {
+      guard CameraVendorActivationAttemptCallbackGate.decision(
+        callbackToken: nil,
+        activeToken: activeToken,
+        callbackCharacteristicIdentity: ObjectIdentifier(callbackCharacteristic)
+      ) == .accept else {
+        return
+      }
+      if error {
+        retryCount += 1
+      } else {
+        advanceCount += 1
+      }
+    }
+
+    handle(error: false)
+    handle(error: true)
+    XCTAssertEqual(advanceCount, 0)
+    XCTAssertEqual(retryCount, 0)
+  }
+
+  func testProductionActivationTerminalAndCallbackBoundaries() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+    let terminalStart = try XCTUnwrap(
+      source.range(of: "private func terminateCurrentTransferActivationNotReady")?.lowerBound
+    )
+    let completionStart = try XCTUnwrap(
+      source.range(of: "private func completeCurrentTransferActivationAttempt")?.lowerBound
+    )
+    let terminalBody = String(source[terminalStart..<completionStart])
+
+    XCTAssertEqual(
+      terminalBody.components(separatedBy: "terminateRememberedGallery(.activationNotReady)").count - 1,
+      1
+    )
+    for cleanup in [
+      "transferActivationStepDriver = nil",
+      "currentTransferActivationStrategy = nil",
+      "activeActivationAttemptToken = nil",
+      "transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()",
+      "isRunningTransferActivation = false",
+      "transferActivationAttemptCount = 0",
+      "transferActivationWritePayloadsByUUID.removeAll()",
+      "awaitingTransferActivationStateChange = false",
+      "awaitingTransferActivationStateChangeSince = nil",
+    ] {
+      XCTAssertTrue(terminalBody.contains(cleanup), cleanup)
+    }
+
+    let completionEnd = try XCTUnwrap(
+      source.range(
+        of: "\n}\n\nextension CameraVendorBluetoothService: CBCentralManagerDelegate",
+        range: completionStart..<source.endIndex
+      )?.lowerBound
+    )
+    let completionBody = String(source[completionStart..<completionEnd])
+    XCTAssertTrue(completionBody.contains("CameraVendorActivationAttemptExecutor.decision("))
+    XCTAssertTrue(completionBody.contains("terminateCurrentTransferActivationNotReady("))
+
+    XCTAssertTrue(source.contains("private var activationAttemptGeneration: UInt64 = 0"))
+    XCTAssertTrue(source.contains("private var activeActivationAttemptToken: CameraVendorActivationAttemptToken?"))
+    XCTAssertTrue(
+      source.contains(
+        "private var transferActivationWriteAttemptTokensByCharacteristicIdentity: " +
+        "[ObjectIdentifier: CameraVendorActivationWriteToken] = [:]"
+      )
+    )
+    XCTAssertTrue(
+      source.contains(
+        "transferActivationWriteAttemptTokensByCharacteristicIdentity[ObjectIdentifier(characteristic)] = " +
+        "CameraVendorActivationWriteToken("
+      )
+    )
+
+    let resetStart = try XCTUnwrap(
+      source.range(of: "func resetForNewConnectionAttempt(force: Bool = false)")?.lowerBound
+    )
+    let resetEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  func forgetLastPairedCamera()",
+        range: resetStart..<source.endIndex
+      )?.lowerBound
+    )
+    XCTAssertTrue(
+      source[resetStart..<resetEnd].contains(
+        "transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()"
+      )
+    )
+
+    let callbackStart = try XCTUnwrap(
+      source.range(
+        of: "func peripheral(\n    _ peripheral: CBPeripheral,\n    didWriteValueFor characteristic: CBCharacteristic,"
+      )?.lowerBound
+    )
+    let callbackBody = String(source[callbackStart..<source.endIndex])
+    let gateIndex = try XCTUnwrap(
+      callbackBody.range(of: "CameraVendorActivationAttemptCallbackGate.decision(")?.lowerBound
+    )
+    let missingTokenIndex = try XCTUnwrap(
+      callbackBody.range(of: "case .ignoreMissingToken:")?.lowerBound
+    )
+    let errorIndex = try XCTUnwrap(callbackBody.range(of: "if let error = error as NSError?")?.lowerBound)
+    XCTAssertLessThan(gateIndex, errorIndex)
+    XCTAssertLessThan(missingTokenIndex, errorIndex)
+  }
+
+  func testProductionActivationPathDoesNotRouteByObservedIdentityOrProfile() throws {
+    let bluetoothSource = try runnerSource("CameraVendorBluetoothService.swift")
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let resolutionStart = try XCTUnwrap(
+      bluetoothSource.range(of: "private func finishHandshakeIfPossible()")?.lowerBound
+    )
+    let resolutionEnd = try XCTUnwrap(
+      bluetoothSource.range(
+        of: "\n  private func refreshPendingHandshakeSummary",
+        range: resolutionStart..<bluetoothSource.endIndex
+      )?.lowerBound
+    )
+    let executionStart = try XCTUnwrap(
+      bluetoothSource.range(of: "private func beginNextTransferActivationAttempt")?.lowerBound
+    )
+    let executionEnd = try XCTUnwrap(
+      bluetoothSource.range(
+        of: "\n  private func scheduleBleStateSampling",
+        range: executionStart..<bluetoothSource.endIndex
+      )?.lowerBound
+    )
+    let engineStart = try XCTUnwrap(
+      engineSource.range(of: "func executeReconnectPairedBleStep(")?.lowerBound
+    )
+    let engineEnd = try XCTUnwrap(
+      engineSource.range(
+        of: "\n  func executeTransferAuthorizationStep",
+        range: engineStart..<engineSource.endIndex
+      )?.lowerBound
+    )
+    let activationPath = String(bluetoothSource[resolutionStart..<resolutionEnd])
+      + String(bluetoothSource[executionStart..<executionEnd])
+      + String(engineSource[engineStart..<engineEnd])
+
+    XCTAssertFalse(activationPath.contains("modelName"))
+    XCTAssertFalse(activationPath.contains("firmwareVersion"))
+    XCTAssertFalse(activationPath.contains("FujifilmXSeriesProfile"))
+    XCTAssertFalse(activationPath.contains("switch observedIdentity"))
+  }
+
   func testOfficialImportImageActivationIgnoresDownloadCompressionPreference() {
     let previousPreference = CameraVendorTransferActivationResizePolicy.preferCompressedDownloads
     defer {
@@ -16375,10 +18196,16 @@ final class RunnerTests: XCTestCase {
     }
 
     CameraVendorTransferActivationResizePolicy.preferCompressedDownloads = false
-    let originalModeWrites = CameraVendorReferenceAppTransferActivationPlan.writes(for: .officialImportImage)
+    let originalModeWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+      for: .officialImportImage,
+      activationDefinition: .currentWireBaseline
+    )
 
     CameraVendorTransferActivationResizePolicy.preferCompressedDownloads = true
-    let compressedModeWrites = CameraVendorReferenceAppTransferActivationPlan.writes(for: .officialImportImage)
+    let compressedModeWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+      for: .officialImportImage,
+      activationDefinition: .currentWireBaseline
+    )
 
     XCTAssertEqual(originalModeWrites, compressedModeWrites)
     XCTAssertTrue(
@@ -16390,7 +18217,10 @@ final class RunnerTests: XCTestCase {
   }
 
   func testOfficialImportImageActivationIncludesReferenceAppSettings() {
-    let writes = CameraVendorReferenceAppTransferActivationPlan.writes(for: .officialImportImage)
+    let writes = CameraVendorReferenceAppTransferActivationPlan.writes(
+      for: .officialImportImage,
+      activationDefinition: .currentWireBaseline
+    )
     let writtenUUIDs = Set(writes.map(\.characteristicUUIDString))
 
     XCTAssertTrue(
@@ -16493,8 +18323,8 @@ final class RunnerTests: XCTestCase {
       preferCompressedDownloads: false
     )
 
-    XCTAssertTrue(defaultSummary.preferCompressedDownloads)
-    XCTAssertEqual(defaultSummary.activeTransferDownloadMode, .compressed)
+    XCTAssertFalse(defaultSummary.preferCompressedDownloads)
+    XCTAssertEqual(defaultSummary.activeTransferDownloadMode, .original)
     XCTAssertFalse(originalSummary.preferCompressedDownloads)
     XCTAssertEqual(originalSummary.activeTransferDownloadMode, .original)
   }
@@ -16578,7 +18408,8 @@ final class RunnerTests: XCTestCase {
 
   func testPreferredImageTransferPlanUsesReferenceAppRemoteImageViewModeFallback() {
     let writes = CameraVendorReferenceAppTransferActivationPlan.writes(
-      for: .preferredRemoteImageView
+      for: .preferredRemoteImageView,
+      activationDefinition: .currentWireBaseline
     )
 
     XCTAssertEqual(
@@ -16598,7 +18429,8 @@ final class RunnerTests: XCTestCase {
 
   func testCompatibleImageTransferPlanUsesLegacyRemoteImageViewMode() {
     let writes = CameraVendorReferenceAppTransferActivationPlan.writes(
-      for: .compatibleRemoteImageView
+      for: .compatibleRemoteImageView,
+      activationDefinition: .currentWireBaseline
     )
 
     XCTAssertEqual(
@@ -16920,7 +18752,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+      .appendingPathComponent("Runner/CameraVendorRealtimeGalleryService.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
     let handoffResult = try XCTUnwrap(source.range(of: "let didCompleteWifiHandoff = CameraVendorWifiHandoffCompletionPolicy.didCompleteWifiHandoff")?.lowerBound)
     let connectPtpStart = try XCTUnwrap(source.range(of: "func connectGalleryPtp(", range: handoffResult..<source.endIndex)?.lowerBound)
@@ -17054,7 +18886,7 @@ final class RunnerTests: XCTestCase {
     let sourceURL = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-      .appendingPathComponent("Runner/NativeConnectViewController.swift")
+      .appendingPathComponent("Runner/NativeGalleryViewController.swift")
     let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
     let selectionStart = try XCTUnwrap(
@@ -17121,7 +18953,9 @@ final class RunnerTests: XCTestCase {
 
   func testIOSGalleryConnectionCoordinatorRunsAndroidStepOrder() async throws {
     var executedSteps: [IOSCameraConnectionStep] = []
-    let coordinator = IOSCameraGalleryConnectionCoordinator(
+    let plan = makeTestCameraConnectionPlan()
+    let coordinator = CameraConnectionOrchestrator(
+      executionState: CameraConnectionExecutionState(plan: plan),
       runners: IOSCameraConnectionStep.officialGalleryOrder.map { step in
         IOSCameraConnectionStepRunner(step: step) { context in
           executedSteps.append(step)
@@ -17143,12 +18977,26 @@ final class RunnerTests: XCTestCase {
             evidence = .cameraWifiReady
           case .joinCameraWifi:
             evidence = .joinedCameraWifi(ssid: "FUJIFILM-X-T5-003B")
-          case .connectPtp:
-            evidence = .ptpConnected(IOSCameraPtpSessionEvidence(sessionID: "ptp"))
-          case .confirmGalleryMode:
-            evidence = .galleryModeConfirmed
-          case .loadGallery:
-            evidence = .galleryLoaded(IOSCameraGalleryReadyEvidence(ptpSessionID: "ptp"))
+          case .ptpTransportConnected:
+            evidence = .ptpTransportConnected(host: "192.168.0.1", port: 55740)
+          case .ptpInitAcknowledged:
+            evidence = .ptpInitAcknowledged(
+              strategy: plan.ptpInitStrategy,
+              connectionNumber: 1,
+              transport: .cameraVendorLegacy
+            )
+          case .ptpSessionOpened:
+            evidence = .ptpSessionOpened(sessionID: "ptp")
+          case .functionNegotiated:
+            evidence = .functionNegotiated(
+              planID: plan.id,
+              strategy: plan.negotiationStrategy
+            )
+          case .gallerySessionPrepared:
+            evidence = .gallerySessionPrepared(
+              planID: plan.id,
+              strategy: plan.galleryBootstrapStrategy
+            )
           default:
             fatalError("Unexpected gallery step \(step)")
           }
@@ -17170,7 +19018,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(result.cameraID, "12345678_X-T5")
   }
 
-  func testIOSGalleryConnectionStepOrderIncludesConfirmGalleryModeBeforeLoadGallery() {
+  func testIOSGalleryConnectionStepOrderUsesTerminalProtocolBarriers() {
     XCTAssertEqual(
       IOSCameraConnectionStep.officialGalleryOrder,
       [
@@ -17179,17 +19027,20 @@ final class RunnerTests: XCTestCase {
         .activateCameraWifi,
         .waitCameraWifiReady,
         .joinCameraWifi,
-        .connectPtp,
-        .confirmGalleryMode,
-        .loadGallery,
+        .ptpTransportConnected,
+        .ptpInitAcknowledged,
+        .ptpSessionOpened,
+        .functionNegotiated,
+        .gallerySessionPrepared,
       ]
     )
-    XCTAssertEqual(IOSCameraConnectionStep.confirmGalleryMode.androidDisplayName, "ConfirmGalleryMode")
+    XCTAssertEqual(IOSCameraConnectionStep.gallerySessionPrepared.androidDisplayName, "GallerySessionPrepared")
   }
 
   func testIOSGalleryConnectionCoordinatorStopsAtFailedStep() async {
     var executedSteps: [IOSCameraConnectionStep] = []
-    let coordinator = IOSCameraGalleryConnectionCoordinator(
+    let coordinator = CameraConnectionOrchestrator(
+      executionState: CameraConnectionExecutionState(plan: makeTestCameraConnectionPlan()),
       runners: [
         IOSCameraConnectionStepRunner(step: .reconnectPairedBle) { context in
           executedSteps.append(.reconnectPairedBle)
@@ -17233,13 +19084,14 @@ final class RunnerTests: XCTestCase {
 
   func testIOSGalleryConnectionCoordinatorRejectsOutOfOrderRunnersBeforeRunningThem() async {
     var didRun = false
-    let coordinator = IOSCameraGalleryConnectionCoordinator(
+    let coordinator = CameraConnectionOrchestrator(
+      executionState: CameraConnectionExecutionState(plan: makeTestCameraConnectionPlan()),
       runners: [
-        IOSCameraConnectionStepRunner(step: .connectPtp) { context in
+        IOSCameraConnectionStepRunner(step: .ptpTransportConnected) { context in
           didRun = true
           return IOSCameraConnectionStepExecution(
             context: context,
-            evidence: .ptpConnected(IOSCameraPtpSessionEvidence(sessionID: "ptp"))
+            evidence: .ptpTransportConnected(host: "192.168.0.1", port: 55740)
           )
         }
       ]
@@ -17257,7 +19109,7 @@ final class RunnerTests: XCTestCase {
       XCTFail("Expected reconnectPairedBle ordering failure")
     } catch let issue as IOSCameraConnectionIssue {
       XCTAssertEqual(issue.step, .reconnectPairedBle)
-      XCTAssertTrue(issue.reason.contains("Cannot run ConnectPtp before ReconnectPairedBle"))
+      XCTAssertTrue(issue.reason.contains("Cannot run PtpTransportConnected before ReconnectPairedBle"))
       XCTAssertFalse(didRun)
       XCTAssertTrue(coordinator.confirmedSteps().isEmpty)
     } catch {
@@ -17266,7 +19118,8 @@ final class RunnerTests: XCTestCase {
   }
 
   func testIOSGalleryConnectionCoordinatorRequiresStateMachineEvidenceBeforeConfirmingStep() async {
-    let coordinator = IOSCameraGalleryConnectionCoordinator(
+    let coordinator = CameraConnectionOrchestrator(
+      executionState: CameraConnectionExecutionState(plan: makeTestCameraConnectionPlan()),
       runners: [
         IOSCameraConnectionStepRunner(step: .reconnectPairedBle) { context in
           IOSCameraConnectionStepExecution(
@@ -17410,7 +19263,7 @@ final class RunnerTests: XCTestCase {
       )
     )
     let issue = IOSCameraConnectionIssue(
-      step: .loadGallery,
+      step: .gallerySessionPrepared,
       reason: "gallery load failed"
     )
     let coordinator = IOSCameraConnectFlowCoordinator(
@@ -17444,7 +19297,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(coordinator.navigationEvent)
   }
 
-  func testIOSConnectFlowCoordinatorStartsAtReconnectStepBeforeConnectionContextArrives() async throws {
+  func testIOSConnectFlowCoordinatorWaitsForCompatibilityContextBeforeReconnectStep() async throws {
     let record = IOSCameraPairingRecord(
       identity: IOSCameraIdentity(
         cameraID: "12345678_X-T5",
@@ -17462,6 +19315,7 @@ final class RunnerTests: XCTestCase {
       )
     )
     let connectorStarted = expectation(description: "connector started")
+    let reconnectPublished = expectation(description: "reconnect published")
     let expectedSession = IOSCameraGallerySession(cameraID: record.identity.cameraID, ptpSessionID: "ptp")
     let coordinator = IOSCameraConnectFlowCoordinator(
       appFlow: IOSCameraAppFlowCoordinator(
@@ -17484,8 +19338,11 @@ final class RunnerTests: XCTestCase {
           )
         }
       ),
-      gallerySessionLoader: { _, _ in
-        expectedSession
+      gallerySessionLoader: { _, publishStep in
+        publishStep(.reconnectPairedBle)
+        reconnectPublished.fulfill()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        return expectedSession
       }
     )
 
@@ -17494,10 +19351,13 @@ final class RunnerTests: XCTestCase {
     }
 
     await fulfillment(of: [connectorStarted], timeout: 1.0)
+    XCTAssertEqual(coordinator.state, .idle)
+
+    await fulfillment(of: [reconnectPublished], timeout: 1.0)
     XCTAssertEqual(coordinator.state, .connecting(.reconnectPairedBle))
 
     try await task.value
-    XCTAssertEqual(coordinator.state, .galleryReady(expectedSession))
+    XCTAssertEqual(coordinator.state, .gallerySessionPrepared(expectedSession))
   }
 
   func testIOSConnectFlowCoordinatorPublishesIntermediateConnectionSteps() async throws {
@@ -17542,7 +19402,7 @@ final class RunnerTests: XCTestCase {
         publishStep(.transferAuthorization)
         sawTransferAuthorization.fulfill()
         try await Task.sleep(nanoseconds: 100_000_000)
-        publishStep(.connectPtp)
+        publishStep(.ptpTransportConnected)
         return expectedSession
       }
     )
@@ -17555,10 +19415,10 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(coordinator.state, .connecting(.transferAuthorization))
 
     try await task.value
-    XCTAssertEqual(coordinator.state, .galleryReady(expectedSession))
+    XCTAssertEqual(coordinator.state, .gallerySessionPrepared(expectedSession))
   }
 
-  func testIOSConnectFlowCoordinatorMapsLoaderFailureToStructuredLoadGalleryIssue() async throws {
+  func testIOSConnectFlowCoordinatorMapsPreBarrierLoaderFailureToReconnectIssue() async throws {
     let record = IOSCameraPairingRecord(
       identity: IOSCameraIdentity(
         cameraID: "12345678_X-T5",
@@ -17610,7 +19470,7 @@ final class RunnerTests: XCTestCase {
     }
 
     let expectedIssue = IOSCameraConnectionIssue(
-      step: .loadGallery,
+      step: .reconnectPairedBle,
       reason: "gallery load failed"
     )
     XCTAssertEqual(coordinator.state, .failed(expectedIssue))
@@ -17710,7 +19570,7 @@ final class RunnerTests: XCTestCase {
     )
 
     try await coordinator.enterRememberedGallery(cameraID: record.identity.cameraID)
-    XCTAssertEqual(coordinator.state, .galleryReady(expectedSession))
+    XCTAssertEqual(coordinator.state, .gallerySessionPrepared(expectedSession))
     XCTAssertEqual(coordinator.navigationEvent, .enterGallery(expectedSession))
   }
 
@@ -17723,9 +19583,11 @@ final class RunnerTests: XCTestCase {
         .activateCameraWifi,
         .waitCameraWifiReady,
         .joinCameraWifi,
-        .connectPtp,
-        .confirmGalleryMode,
-        .loadGallery,
+        .ptpTransportConnected,
+        .ptpInitAcknowledged,
+        .ptpSessionOpened,
+        .functionNegotiated,
+        .gallerySessionPrepared,
       ]
     )
   }
@@ -17740,11 +19602,11 @@ final class RunnerTests: XCTestCase {
       .wifiHandoffWithoutBle
     )
     XCTAssertEqual(
-      IOSCameraConnectionRetryPolicy.target(for: .connectPtp),
+      IOSCameraConnectionRetryPolicy.target(for: .ptpInitAcknowledged),
       .resetConnection
     )
     XCTAssertEqual(
-      IOSCameraConnectionRetryPolicy.target(for: .loadGallery),
+      IOSCameraConnectionRetryPolicy.target(for: .gallerySessionPrepared),
       .galleryEntryWithBle
     )
     XCTAssertEqual(
@@ -17754,7 +19616,8 @@ final class RunnerTests: XCTestCase {
   }
 
   func testIOSConnectionStateMachineRequiresEvidenceBeforeAdvancing() throws {
-    let machine = IOSCameraConnectionStateMachine()
+    let plan = makeTestCameraConnectionPlan()
+    let machine = CameraConnectionExecutionState(plan: plan)
     let wifiCredential = try XCTUnwrap(
       IOSCameraWifiCredential.official(
         ssid: "FUJIFILM-X-T5-003B",
@@ -17765,80 +19628,100 @@ final class RunnerTests: XCTestCase {
     )
 
     XCTAssertEqual(
-      try machine.advance(
-        from: .reconnectPairedBle,
-        with: .bleIdentityVerified(cameraID: "12345678_X-T5")
+      try machine.record(
+        step: .reconnectPairedBle,
+        evidence: .bleIdentityVerified(cameraID: "12345678_X-T5")
       ),
       .transferAuthorization
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .transferAuthorization,
-        with: .officialWifiCredential(wifiCredential)
+      try machine.record(
+        step: .transferAuthorization,
+        evidence: .officialWifiCredential(wifiCredential)
       ),
       .activateCameraWifi
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .activateCameraWifi,
-        with: .cameraWifiActivationAcknowledged
+      try machine.record(
+        step: .activateCameraWifi,
+        evidence: .cameraWifiActivationAcknowledged
       ),
       .waitCameraWifiReady
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .waitCameraWifiReady,
-        with: .cameraWifiReady
+      try machine.record(
+        step: .waitCameraWifiReady,
+        evidence: .cameraWifiReady
       ),
       .joinCameraWifi
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .joinCameraWifi,
-        with: .joinedCameraWifi(ssid: wifiCredential.ssid)
+      try machine.record(
+        step: .joinCameraWifi,
+        evidence: .joinedCameraWifi(ssid: wifiCredential.ssid)
       ),
-      .connectPtp
+      .ptpTransportConnected
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .connectPtp,
-        with: .ptpConnected(IOSCameraPtpSessionEvidence(sessionID: "ptp-session"))
+      try machine.record(
+        step: .ptpTransportConnected,
+        evidence: .ptpTransportConnected(host: "192.168.0.1", port: 55740)
       ),
-      .confirmGalleryMode
+      .ptpInitAcknowledged
     )
     XCTAssertEqual(
-      try machine.advance(
-        from: .confirmGalleryMode,
-        with: .galleryModeConfirmed
+      try machine.record(
+        step: .ptpInitAcknowledged,
+        evidence: .ptpInitAcknowledged(
+          strategy: plan.ptpInitStrategy,
+          connectionNumber: 1,
+          transport: .cameraVendorLegacy
+        )
       ),
-      .loadGallery
+      .ptpSessionOpened
     )
-    XCTAssertFalse(machine.hasGalleryReadyEvidence)
+    XCTAssertEqual(
+      try machine.record(
+        step: .ptpSessionOpened,
+        evidence: .ptpSessionOpened(sessionID: "ptp-session")
+      ),
+      .functionNegotiated
+    )
+    XCTAssertEqual(
+      try machine.record(
+        step: .functionNegotiated,
+        evidence: .functionNegotiated(planID: plan.id, strategy: plan.negotiationStrategy)
+      ),
+      .gallerySessionPrepared
+    )
     XCTAssertNil(
-      try machine.advance(
-        from: .loadGallery,
-        with: .galleryLoaded(IOSCameraGalleryReadyEvidence(ptpSessionID: "ptp-session"))
+      try machine.record(
+        step: .gallerySessionPrepared,
+        evidence: .gallerySessionPrepared(
+          planID: plan.id,
+          strategy: plan.galleryBootstrapStrategy
+        )
       )
     )
-    XCTAssertTrue(machine.hasGalleryReadyEvidence)
+    XCTAssertEqual(machine.completedSteps.last, .gallerySessionPrepared)
   }
 
   func testIOSConnectionStateMachineStopsOnFailedEvidenceCheck() throws {
-    let machine = IOSCameraConnectionStateMachine()
+    let machine = CameraConnectionExecutionState(plan: makeTestCameraConnectionPlan())
 
     XCTAssertThrowsError(
-      try machine.advance(
-        from: .transferAuthorization,
-        with: .bleIdentityVerified(cameraID: "12345678_X-T5")
+      try machine.record(
+        step: .transferAuthorization,
+        evidence: .bleIdentityVerified(cameraID: "12345678_X-T5")
       )
     ) { error in
       guard let issue = error as? IOSCameraConnectionIssue else {
         return XCTFail("Expected IOSCameraConnectionIssue, got \(error)")
       }
-      XCTAssertEqual(issue.step, .transferAuthorization)
+      XCTAssertEqual(issue.step, .reconnectPairedBle)
       XCTAssertEqual(issue.action, .retryStep)
       XCTAssertEqual(issue.retryTarget, .galleryEntryWithBle)
-      XCTAssertFalse(machine.hasGalleryReadyEvidence)
+      XCTAssertTrue(machine.completedSteps.isEmpty)
     }
 
   }
@@ -17938,7 +19821,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(NativeGalleryTopChromePolicy.horizontalInset, 18)
     XCTAssertEqual(NativeGalleryTopChromePolicy.topInset, 0)
     XCTAssertEqual(NativeGalleryTopChromePolicy.bottomInset, 0)
-    XCTAssertEqual(NativeGalleryTopChromePolicy.actionRowHeight, 44)
+    XCTAssertEqual(NativeGalleryTopChromePolicy.actionRowHeight, 36)
     XCTAssertEqual(NativeGalleryTopChromePolicy.actionSpacing, 8)
     XCTAssertEqual(NativeGalleryTopChromePolicy.statusSpacing, 0)
   }
@@ -17946,8 +19829,8 @@ final class RunnerTests: XCTestCase {
   func testNativeGalleryAndroidParityLayoutKeepsGridTightUnderFilter() {
     XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.filterToGridSpacing, 2)
     XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.filterHeaderHeight, 42)
-    XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.filterTopSpacing, 8)
-    XCTAssertFalse(NativeGalleryAndroidParityLayoutPolicy.shouldShowPinchHintBubble)
+    XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.filterTopSpacing, 0)
+    XCTAssertTrue(NativeGalleryAndroidParityLayoutPolicy.shouldShowPinchHintBubble)
     XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.bottomBarHeight, 52)
     XCTAssertEqual(NativeGalleryAndroidParityLayoutPolicy.bottomBarBottomInset, 10)
   }
@@ -18017,6 +19900,419 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(CameraVendorPtpDiagnosticLogPolicy.shouldEmit("[OBS] PTP_THUMB_DATA source=standardGetThumb handle=0x00000001 rawBytes=123 normalizedBytes=123 rawHead=ffd8 normalizedHead=ffd8"))
     XCTAssertFalse(CameraVendorPtpDiagnosticLogPolicy.shouldEmit("[OBS] THUMBNAIL_TIMING_OK handle=0x00000001 bytes=123 ptpMs=8 decodeMs=3 totalMs=11"))
     XCTAssertTrue(CameraVendorPtpDiagnosticLogPolicy.shouldEmit("[OBS] THUMBNAIL_TIMING_FAILED handle=0x00000001 totalMs=80 error=boom"))
+  }
+
+  func testDiagnosticRetentionKeepsControlSignalsAndRejectsMediaPayload() {
+    XCTAssertTrue(
+      CameraDiagnosticRetentionPolicy.shouldPersist(
+        dataClass: .controlSignal,
+        level: .operational
+      )
+    )
+    XCTAssertTrue(
+      CameraDiagnosticRetentionPolicy.shouldPersist(
+        dataClass: .catalogMetadata,
+        level: .error
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticRetentionPolicy.shouldPersist(
+        dataClass: .mediaPayload,
+        level: .error
+      )
+    )
+  }
+
+  func testSpecifiedHandlesDiagnosticSummaryIsBounded() {
+    let handles = (1...1_136).map(UInt32.init)
+    var rawData = Data()
+    for handle in handles {
+      var littleEndian = handle.littleEndian
+      withUnsafeBytes(of: &littleEndian) { rawData.append(contentsOf: $0) }
+    }
+
+    let message = CameraDiagnosticPayloadSummary.specifiedHandles(
+      stage: "camera-catalog-format-jpg",
+      rawData: rawData,
+      handles: handles
+    )
+
+    XCTAssertTrue(message.contains("stage=camera-catalog-format-jpg"))
+    XCTAssertTrue(message.contains("bytes=4544"))
+    XCTAssertTrue(message.contains("count=1136"))
+    XCTAssertTrue(message.contains("first=0x00000001,0x00000002,0x00000003"))
+    XCTAssertTrue(message.contains("last=0x0000046E,0x0000046F,0x00000470"))
+    XCTAssertTrue(message.contains("hash="))
+    XCTAssertLessThanOrEqual(message.utf8.count, 512)
+    XCTAssertFalse(message.contains("0x00000004,0x00000005,0x00000006"))
+  }
+
+  func testControlSignalDiagnosticSummaryPreservesDirectionAndSmallPayload() {
+    let appToCamera = CameraDiagnosticPayloadSummary.controlSignal(
+      name: "BLE_GATT_WRITE",
+      direction: .appToCamera,
+      data: Data([0x01, 0x02, 0xA0, 0xFF])
+    )
+    let cameraToApp = CameraDiagnosticPayloadSummary.controlSignal(
+      name: "PTP_INIT_ACK",
+      direction: .cameraToApp,
+      data: Data([0x05, 0x00, 0x00, 0x00])
+    )
+
+    XCTAssertTrue(appToCamera.contains("direction=appToCamera"))
+    XCTAssertTrue(appToCamera.contains("bytes=4"))
+    XCTAssertTrue(appToCamera.contains("hex=0102a0ff"))
+    XCTAssertTrue(cameraToApp.contains("direction=cameraToApp"))
+    XCTAssertTrue(cameraToApp.contains("hex=05000000"))
+  }
+
+  func testSensitiveBleControlSummaryKeepsCorrelationWithoutCredentialBytes() {
+    let credential = Data([0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38])
+    let differentCredential = Data([0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31])
+    let message = CameraDiagnosticPayloadSummary.sensitiveControlSignal(
+      name: "payload",
+      direction: .cameraToApp,
+      data: credential
+    )
+    let differentMessage = CameraDiagnosticPayloadSummary.sensitiveControlSignal(
+      name: "payload",
+      direction: .cameraToApp,
+      data: differentCredential
+    )
+
+    XCTAssertTrue(message.contains("direction=cameraToApp"))
+    XCTAssertTrue(message.contains("bytes=8"))
+    XCTAssertTrue(message.contains("redacted=true"))
+    XCTAssertEqual(message, differentMessage)
+    XCTAssertFalse(message.contains("hash="))
+    XCTAssertFalse(message.contains("3132333435363738"))
+    XCTAssertFalse(message.contains("hex="))
+  }
+
+  func testSensitiveBleSummaryNeverContainsPayloadDerivedDeterministicValue() {
+    let pairingToken = Data([0x11, 0x22, 0x33, 0x44])
+    let credential = Data([0xAA, 0xBB, 0xCC, 0xDD])
+    let pairingSummary = CameraDiagnosticPayloadSummary.sensitiveControlSignal(
+      name: "pairing-token",
+      direction: .appToCamera,
+      data: pairingToken
+    )
+    let credentialSummary = CameraDiagnosticPayloadSummary.sensitiveControlSignal(
+      name: "pairing-token",
+      direction: .appToCamera,
+      data: credential
+    )
+
+    XCTAssertEqual(pairingSummary, credentialSummary)
+    XCTAssertEqual(
+      pairingSummary,
+      "pairing-token direction=appToCamera bytes=4 redacted=true"
+    )
+    XCTAssertFalse(pairingSummary.contains("hash="))
+    XCTAssertFalse(pairingSummary.contains("hex="))
+    XCTAssertFalse(pairingSummary.contains("11223344"))
+    XCTAssertFalse(pairingSummary.contains("aabbccdd"))
+  }
+
+  func testSensitiveBlePolicyCoversPairingAndWifiCredentials() {
+    XCTAssertTrue(
+      CameraDiagnosticSensitivityPolicy.isSensitiveBLEControl(
+        kind: "pairing-token",
+        characteristicUUID: "ABA356EB-9633-4E60-B73F-F52516DBD671"
+      )
+    )
+    XCTAssertTrue(
+      CameraDiagnosticSensitivityPolicy.isSensitiveBLEControl(
+        kind: nil,
+        characteristicUUID: "E809256A-915C-4967-92E8-53B7D4CAD213"
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticSensitivityPolicy.isSensitiveBLEControl(
+        kind: "transfer-activation",
+        characteristicUUID: "00000000-0000-0000-0000-000000000000"
+      )
+    )
+  }
+
+  func testDiagnosticPipelinePersistsOnceAndObservesMemoryOnce() {
+    var persisted: [String] = []
+    var observed: [String] = []
+    let pipeline = CameraDiagnosticPipeline(
+      persist: { persisted.append($0) },
+      observe: { observed.append($0) }
+    )
+
+    pipeline.emit(
+      CameraDiagnosticEvent(
+        source: "PTP",
+        name: "PTP_INIT_ACK",
+        level: .operational,
+        dataClass: .controlSignal,
+        direction: .cameraToApp,
+        message: "ackType=5 bytes=68"
+      )
+    )
+
+    XCTAssertEqual(persisted, ["[PTP] PTP_INIT_ACK direction=cameraToApp ackType=5 bytes=68"])
+    XCTAssertEqual(observed, persisted)
+  }
+
+  func testDiagnosticPipelineDoesNotPersistOrObserveMediaPayload() {
+    var persisted: [String] = []
+    var observed: [String] = []
+    let pipeline = CameraDiagnosticPipeline(
+      persist: { persisted.append($0) },
+      observe: { observed.append($0) }
+    )
+
+    pipeline.emit(
+      CameraDiagnosticEvent(
+        source: "Preview",
+        name: "JPEG_PAYLOAD",
+        level: .error,
+        dataClass: .mediaPayload,
+        direction: .cameraToApp,
+        message: "head=ffd8ffe0"
+      )
+    )
+    pipeline.emitLegacy(
+      "对象 1: DSCF0001.JPG JPEG size=4096 thumbSize=512 captureDate=20260809T120000"
+    )
+
+    XCTAssertTrue(persisted.isEmpty)
+    XCTAssertTrue(observed.isEmpty)
+  }
+
+  func testLegacyDiagnosticClassificationDropsPhotoDetailsButKeepsConnectionSignals() {
+    XCTAssertTrue(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[OBS] PTP_INIT_ACK direction=cameraToApp type=5 bytes=68"
+      )
+    )
+    XCTAssertTrue(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[OBS] PTP_COMMAND direction=appToCamera operation=0x1002 transaction=1"
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[OBS] PTP_THUMB_DATA handle=0x00000001 rawHead=ffd8ffe0"
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "对象 1: DSCF0001.JPG JPEG size=4096 thumbSize=512 captureDate=20260809T120000"
+      )
+    )
+    XCTAssertTrue(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[OBS] PTP_DOWNLOAD_DATA_TIMING handle=0x00000001 bytes=4096 totalMs=120"
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[OBS] PTP_RAW_PREVIEW_COMPANION_SELECTED rawHandle=1 rawFilename=DSCF0001.RAF"
+      )
+    )
+    XCTAssertFalse(
+      CameraDiagnosticRetentionPolicy.shouldPersistLegacy(
+        "[PHOTO_LIB_THUMB] requesting handle=1 filename=DSCF0001.JPG"
+      )
+    )
+  }
+
+  func testBleCredentialDiagnosticsNeverLogRawPairingToken() throws {
+    let source = try runnerSource(
+      "CameraVendorBluetoothService.swift"
+    )
+
+    XCTAssertTrue(source.contains("CameraDiagnosticSensitivityPolicy.isSensitiveBLEControl"))
+    XCTAssertTrue(source.contains("CameraDiagnosticPayloadSummary.sensitiveControlSignal"))
+    XCTAssertGreaterThanOrEqual(
+      source.components(
+        separatedBy: "CameraDiagnosticPayloadSummary.sensitiveControlSignal"
+      ).count - 1,
+      2
+    )
+    XCTAssertFalse(source.contains("写入配对 token: \\(hexString(payload))"))
+  }
+
+  func testDataAndFileCommandsEmitCorrelatedRequestAndResponseDiagnostics() throws {
+    let source = try runnerSource("CameraVendorPtpSession.swift")
+    let dataStart = try XCTUnwrap(source.range(of: "private func sendCommandForData(")?.lowerBound)
+    let dataEnd = try XCTUnwrap(
+      source.range(of: "\n  private func sendCommandForDataWithTiming", range: dataStart..<source.endIndex)?.lowerBound
+    )
+    let dataBody = String(source[dataStart..<dataEnd])
+    let dataSend = try XCTUnwrap(dataBody.range(of: "reportPtpCommandSend")?.lowerBound)
+    let dataWrite = try XCTUnwrap(dataBody.range(of: "try commandSocket.write(request)")?.lowerBound)
+    XCTAssertLessThan(dataSend, dataWrite)
+    XCTAssertTrue(dataBody.contains("reportPtpCommandResponse"))
+
+    let fileStart = try XCTUnwrap(source.range(of: "private func sendCommandForFileData(")?.lowerBound)
+    let fileEnd = try XCTUnwrap(
+      source.range(of: "\n  private func sendCommandForData(", range: fileStart..<source.endIndex)?.lowerBound
+    )
+    let fileBody = String(source[fileStart..<fileEnd])
+    XCTAssertGreaterThanOrEqual(
+      fileBody.components(separatedBy: "reportPtpCommandResponse").count - 1,
+      2
+    )
+  }
+
+  func testPtpAndGalleryDiagnosticReportsHaveOnePersistenceOwner() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let ptpSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+    let gallerySource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorRealtimeGalleryService.swift"),
+      encoding: .utf8
+    )
+    XCTAssertTrue(ptpSource.contains("if let diagnosticHandler"))
+    XCTAssertTrue(gallerySource.contains("if let diagnosticHandler"))
+    XCTAssertFalse(
+      ptpSource.contains("CameraVendorGalleryDiagnostics.log(message)\n    diagnosticHandler?(message)")
+    )
+    XCTAssertFalse(
+      gallerySource.contains("CameraVendorGalleryDiagnostics.log(message)\n    diagnosticHandler?(message)")
+    )
+  }
+
+  func testWifiJoinDiagnosticsUseCallbackOrFallbackAndDoNotRepeatAssociationEvidence() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      encoding: .utf8
+    )
+    let start = try XCTUnwrap(
+      source.range(of: "enum CameraVendorCameraWifiConnector")?.lowerBound
+    )
+    let end = try XCTUnwrap(
+      source.range(of: "enum CameraVendorCameraPtpReachabilityProbe", range: start..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[start..<end])
+
+    XCTAssertTrue(body.contains("if let diagnosticHandler"))
+    XCTAssertFalse(
+      body.contains("CameraVendorGalleryDiagnostics.log(message)\n      diagnosticHandler?(message)")
+    )
+    XCTAssertEqual(
+      body.components(separatedBy: "[OBS] WIFI_ASSOCIATION_UNVERIFIED_ALLOWED").count - 1,
+      1
+    )
+  }
+
+  func testGalleryExternalObserverIsMemoryOnly() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      encoding: .utf8
+    )
+    XCTAssertTrue(source.contains("appendObservedGalleryLog(message)"))
+    XCTAssertFalse(source.contains("appendLog(\"图库: \\(message)\")"))
+  }
+
+  func testD621ProductionLogUsesBoundedSummaryWithoutChangingReturnedHandles() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+    let start = try XCTUnwrap(
+      source.range(of: "private func requestCameraVendorSpecifiedObjectHandles")?.lowerBound
+    )
+    let end = try XCTUnwrap(
+      source.range(of: "\n  private func readCameraVendorDeviceProperty", range: start..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[start..<end])
+
+    XCTAssertTrue(body.contains("CameraDiagnosticPayloadSummary.specifiedHandles"))
+    XCTAssertFalse(body.contains("handles.map"))
+    XCTAssertFalse(body.contains(" hex=\\(hex)"))
+    XCTAssertTrue(body.contains("return handles"))
+    XCTAssertTrue(
+      source.contains("if code != CameraVendorDevicePropCode.specifiedObjectHandles")
+    )
+  }
+
+  func testConnectionWireDiagnosticsPreserveDirectionAndCorrelation() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let ptpSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorPtpSession.swift"),
+      encoding: .utf8
+    )
+    let bleSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorBluetoothService.swift"),
+      encoding: .utf8
+    )
+
+    XCTAssertTrue(ptpSource.contains("PTP_INIT_REQUEST direction=appToCamera"))
+    XCTAssertTrue(ptpSource.contains("PTP_INIT_ACK_PACKET direction=cameraToApp"))
+    XCTAssertTrue(ptpSource.contains("PTP_COMMAND_SEND direction=appToCamera"))
+    XCTAssertTrue(ptpSource.contains("PTP_COMMAND_RESPONSE direction=cameraToApp"))
+    XCTAssertTrue(ptpSource.contains("operation=0x"))
+    XCTAssertTrue(ptpSource.contains("transaction=\\(transactionID)"))
+    XCTAssertTrue(bleSource.contains("BLE_WRITE_REQUEST direction=appToCamera"))
+    XCTAssertTrue(bleSource.contains("BLE_VALUE_UPDATE direction=cameraToApp"))
+  }
+
+  func testFileLoggerPublicEntryRoutesThroughDiagnosticPipeline() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let diagnosticsSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraVendorDiagnostics.swift"),
+      encoding: .utf8
+    )
+    let pipelineSource = try String(
+      contentsOf: root.appendingPathComponent("Runner/CameraDiagnosticPipeline.swift"),
+      encoding: .utf8
+    )
+
+    XCTAssertTrue(
+      diagnosticsSource.contains(
+        "static func log(_ message: String) {\n    CameraDiagnosticPipeline.shared.emitLegacy(message)"
+      )
+    )
+    XCTAssertTrue(diagnosticsSource.contains("static func persist(_ message: String)"))
+    XCTAssertTrue(pipelineSource.contains("CameraVendorFileLogger.persist($0)"))
+    XCTAssertFalse(pipelineSource.contains("CameraVendorFileLogger.log($0)"))
+  }
+
+  func testFileLoggerRecreatesDeletedPrimaryLogBeforePersistingRedactedLine() throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true
+    )
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let fileURL = directory.appendingPathComponent("camtransfer_debug.log")
+    let logger = CameraVendorFileLogger(fileURL: fileURL)
+    try FileManager.default.removeItem(at: fileURL)
+
+    logger.persist("[OBS] WIFI_HANDOFF password=secret firstMissingBarrier=joinCameraWifi")
+    logger.flushForTesting()
+
+    let persisted = try String(contentsOf: fileURL, encoding: .utf8)
+    XCTAssertTrue(persisted.contains("[OBS] WIFI_HANDOFF"))
+    XCTAssertTrue(persisted.contains("firstMissingBarrier=joinCameraWifi"))
+    XCTAssertTrue(persisted.contains("password=********"))
+    XCTAssertFalse(persisted.contains("password=secret"))
   }
 
   func testPtpPacketLevelDiagnosticsAreSuppressedDuringDownloads() {
@@ -18104,10 +20400,8 @@ final class RunnerTests: XCTestCase {
       range: confirmation..<source.endIndex
     )?.lowerBound)
     let confirmationBody = String(source[confirmation..<confirmationEnd])
-    let stop = try XCTUnwrap(confirmationBody.range(of: "await runtime.stopDownloadAndWait()"))
-    let pop = try XCTUnwrap(confirmationBody.range(of: "navigationController?.popViewController(animated: true)"))
-
-    XCTAssertLessThan(stop.lowerBound, pop.lowerBound)
+    XCTAssertNotNil(confirmationBody.range(of: "await runtime.stopDownloadAndWait()"))
+    XCTAssertFalse(confirmationBody.contains("navigationController?.popViewController"))
     XCTAssertFalse(confirmationBody.contains("disconnectCamera"))
   }
 
@@ -18128,10 +20422,7 @@ final class RunnerTests: XCTestCase {
     )?.lowerBound)
     let confirmationBody = String(source[confirmation..<confirmationEnd])
     XCTAssertTrue(confirmationBody.contains("!self.isStoppingForExit"))
-    XCTAssertEqual(
-      confirmationBody.components(separatedBy: "navigationController?.popViewController").count - 1,
-      1
-    )
+    XCTAssertFalse(confirmationBody.contains("navigationController?.popViewController"))
 
     let handlerStart = try XCTUnwrap(source.range(
       of: "@objc private func downloadStateDidChange()",
@@ -18347,6 +20638,46 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testGallerySessionRoutesPersistedJpgFirstCatalogThroughInitialStrategy() async throws {
+    let suiteName = "RunnerTests.CameraGallerySession.InitialJpg.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let identity = CameraSessionIdentity(cameraName: "camera", historyKey: "initial-jpg")
+    let store = CameraGalleryFilterStateStore(defaults: defaults)
+    store.save(
+      CameraGalleryFilterIntent(
+        date: .all,
+        format: .jpg,
+        sort: .newest,
+        downloadStatus: .all
+      ),
+      for: identity
+    )
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    let sessionEpoch = UUID()
+    let session = CameraGallerySession(
+      identity: identity,
+      source: source,
+      sessionEpoch: sessionEpoch,
+      queryEngine: CameraCatalogQueryEngine(source: source, sessionEpoch: sessionEpoch),
+      filterStore: store,
+      downloadedHandles: { [] },
+      fetchPreview: { _ in throw CancellationError() }
+    )
+
+    await session.enter()
+    for _ in 0..<1_000 where session.catalogIdentity == nil {
+      await Task.yield()
+    }
+
+    XCTAssertEqual(source.initialCatalogRequestCount, 1)
+    XCTAssertEqual(source.initialCatalogFormats, [.jpg])
+    XCTAssertTrue(source.catalogIntents.isEmpty)
+    await session.invalidate()
+  }
+
+  @MainActor
   func testGallerySessionExplicitReloadClearsSessionMembershipCache() async throws {
     let suiteName = "RunnerTests.CameraGallerySession.Reload.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -18370,11 +20701,12 @@ final class RunnerTests: XCTestCase {
     }
     XCTAssertEqual(source.initialCatalogRequestCount, 1)
     await session.reload()
-    for _ in 0..<1_000 where source.initialCatalogRequestCount < 2 {
+    for _ in 0..<1_000 where source.expandedCatalogRequestCount < 1 {
       await Task.yield()
     }
 
-    XCTAssertEqual(source.initialCatalogRequestCount, 2)
+    XCTAssertEqual(source.initialCatalogRequestCount, 1)
+    XCTAssertEqual(source.expandedCatalogRequestCount, 1)
     await session.invalidate()
   }
 
@@ -18651,8 +20983,8 @@ final class RunnerTests: XCTestCase {
       runtime.startRememberedGalleryConnection(
         record: CameraSessionRuntimeConnectionFlowSpy.record
       ) { state in
-        guard case .galleryReady = state else {
-          XCTFail("Expected GalleryReady before Quick query failure")
+        guard case .gallerySessionPrepared = state else {
+          XCTFail("Expected GallerySessionPrepared before Quick query failure")
           return
         }
         connected.fulfill()
@@ -18897,12 +21229,11 @@ final class RunnerTests: XCTestCase {
       completionPolicy: .disconnectToHome
     ))
 
-    runtime.send(.cancelDownloadByUser)
-    runtime.send(.transferCancelled(handle: 101))
-    for _ in 0..<1_000 where !routedHome { await Task.yield() }
+    await runtime.stopDownloadAndWait()
 
-    XCTAssertEqual(runtime.presentation.phase, .idle)
-    XCTAssertTrue(routedHome)
+    // User-initiated stop always returns to gallery, even for quick download
+    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertFalse(routedHome)
   }
 
   @MainActor
@@ -19451,11 +21782,13 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
-  func testCameraSessionRuntimeQuickCancellationDuringTransportFailureCleanupDisconnectsToHome() async throws {
+  func testCameraSessionRuntimeQuickCancellationDuringTransportFailureCleanupReturnsToGallery() async throws {
     let transport = CameraSessionRuntimeSpy()
+    let recoveryConnector = CameraSessionRuntimeRecoveryConnectorSpy()
     let runtime = CameraSessionRuntime(
       transport: transport,
-      recoveryStore: CameraSessionRuntimeRecoveryStoreSpy()
+      recoveryStore: CameraSessionRuntimeRecoveryStoreSpy(),
+      recoveryConnector: recoveryConnector
     )
     var routedHome = false
     runtime.onPresentationDestinationReady = { destination in
@@ -19475,14 +21808,41 @@ final class RunnerTests: XCTestCase {
     await waitForStartedHandleCount(1, transport: transport)
 
     runtime.send(.transportFailed(CameraSessionRuntimeTestError.socketClosed))
-    runtime.send(.cancelDownloadByUser)
-    for _ in 0..<1_000 where runtime.presentation.phase == .cancelling {
-      await Task.yield()
-    }
+    await runtime.stopDownloadAndWait()
 
-    XCTAssertEqual(runtime.presentation.phase, .idle)
-    XCTAssertTrue(routedHome)
+    // User-initiated stop returns to the gallery UI, but a transport-failed
+    // session must reconnect before catalog/preview commands are admitted.
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
+    XCTAssertFalse(routedHome)
+    XCTAssertEqual(recoveryConnector.requestedIdentities.map(\.cameraName), ["X-T5"])
+  }
+
+  @MainActor
+  func testCameraSessionRuntimeStopDownloadForcesTransportShutdownAfterSoftCancelGracePeriod() async throws {
+    let transport = CameraSessionRuntimeSpy()
+    let recoveryConnector = CameraSessionRuntimeRecoveryConnectorSpy()
+    let runtime = CameraSessionRuntime(
+      transport: transport,
+      recoveryStore: CameraSessionRuntimeRecoveryStoreSpy(),
+      recoveryConnector: recoveryConnector,
+      userCancellationHardInterruptDelayNanoseconds: 1_000_000
+    )
+    runtime.send(.enterGallery(CameraSessionIdentity(cameraName: "X-T5")))
+    await waitForRuntimeGalleryReady(runtime)
+    runtime.send(.startDownload(handles: [101], mode: .original))
+    await waitForStartedHandleCount(1, transport: transport)
+
+    await runtime.stopDownloadAndWait()
+
+    XCTAssertEqual(
+      transport.cancelActiveTransferReasons,
+      ["user-cancelled-download", "user-cancelled-download-timeout"]
+    )
     XCTAssertEqual(transport.terminateCount, 1)
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
+    XCTAssertEqual(recoveryConnector.requestedIdentities.map(\.cameraName), ["X-T5"])
   }
 
   @MainActor
@@ -19557,7 +21917,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(transport.beginDownloadLeaseCount, 0)
     XCTAssertEqual(transport.endDownloadLeaseCount, 0)
     XCTAssertEqual(transport.startedHandles, [])
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
   }
 
   @MainActor
@@ -19587,7 +21948,8 @@ final class RunnerTests: XCTestCase {
     }
     for _ in 0..<100 where !didReturn { await Task.yield() }
     XCTAssertTrue(didReturn)
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
 
     transport.releaseThumbnailRequests()
     XCTAssertEqual(transport.beginDownloadLeaseCount, 0)
@@ -19804,7 +22166,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(messages.count, 1)
     XCTAssertTrue(messages[0].hasPrefix("[OBS] ORIGINAL_DOWNLOAD_TIMING"))
     XCTAssertTrue(messages[0].contains("handle=0x00000065"))
-    XCTAssertTrue(messages[0].contains("filename=DSCF101.RAF"))
+    XCTAssertFalse(messages[0].contains("filename="))
     XCTAssertTrue(messages[0].contains("bytes=86801408"))
     XCTAssertTrue(messages[0].contains("prepareMs=310"))
     XCTAssertTrue(messages[0].contains("photoSaveMs="))
@@ -19934,6 +22296,36 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertEqual(galleryService.softCancellationCount, 1)
     XCTAssertEqual(galleryService.interruptCount, 0)
+  }
+
+  @MainActor
+  func testRuntimeLeavesCancellingWhenPtpCancellationUnblocksActiveTransfer() async throws {
+    let galleryService = CameraSessionRuntimeGalleryServiceSpy()
+    galleryService.blocksDownloadUntilCancellation = true
+    let fileSaver = CameraSessionRuntimeFileSaverSpy()
+    let transport = CameraVendorGallerySessionRuntimeTransport(
+      galleryService: galleryService,
+      fileSaver: fileSaver
+    )
+    let runtime = CameraSessionRuntime(transport: transport)
+    transport.bind(to: runtime)
+
+    runtime.send(.enterGallery(CameraSessionIdentity(cameraName: "X-T5")))
+    await waitForRuntimeGalleryReady(runtime)
+    runtime.send(.startDownload(handles: [101], mode: .original))
+    for _ in 0..<1_000 where galleryService.requestedHandles.isEmpty {
+      await Task.yield()
+    }
+
+    runtime.send(.cancelDownloadByUser)
+    for _ in 0..<1_000 where runtime.presentation.phase == .cancelling {
+      await Task.yield()
+    }
+
+    XCTAssertEqual(galleryService.softCancellationCount, 1)
+    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.queuedHandles, [])
+    XCTAssertEqual(fileSaver.savedFilenames, [])
   }
 
   @MainActor
@@ -20261,12 +22653,13 @@ final class RunnerTests: XCTestCase {
     runtime.send(.restorePersistedDownload)
 
     XCTAssertEqual(recoveryStore.clearCount, 1)
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
     XCTAssertEqual(runtime.presentation.queuedHandles, [])
   }
 
   @MainActor
-  func testCameraSessionRuntimeRestartedQuickRecoveryCancellationDisconnectsToHome() throws {
+  func testCameraSessionRuntimeRestartedQuickRecoveryCancellationReturnsToGallery() throws {
     let recoveryStore = CameraSessionRuntimeRecoveryStoreSpy(
       snapshot: CameraDownloadSessionSnapshot(
         sessionID: UUID(),
@@ -20299,9 +22692,11 @@ final class RunnerTests: XCTestCase {
     runtime.send(.restorePersistedDownload)
     runtime.send(.cancelDownloadByUser)
 
-    XCTAssertEqual(runtime.presentation.phase, .idle)
-    XCTAssertTrue(routedHome)
-    XCTAssertEqual(transport.terminateCount, 1)
+    // The gallery surface remains selected, but a restarted recovery has no
+    // usable PTP catalog session until reconnection completes.
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
+    XCTAssertFalse(routedHome)
     XCTAssertEqual(recoveryStore.clearCount, 1)
   }
 
@@ -20486,6 +22881,34 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testCameraSessionRuntimeSameProcessRecoveryReopensCatalogAfterRecoveredDownloadCompletes() async throws {
+    let peripheralID = UUID()
+    let identity = CameraSessionIdentity(cameraName: "X-T5", peripheralID: peripheralID)
+    let transport = CameraSessionRuntimeSpy()
+    transport.catalogItems = [galleryItem(handle: 101, formatLabel: "JPG")]
+    let runtime = CameraSessionRuntime(
+      transport: transport,
+      recoveryStore: CameraSessionRuntimeRecoveryStoreSpy()
+    )
+
+    runtime.send(.enterGallery(identity))
+    await waitForRuntimeGalleryReady(runtime)
+    runtime.send(.startDownload(handles: [101], mode: .original))
+    await waitForStartedHandleCount(1, transport: transport)
+
+    runtime.send(.transportFailed(CameraSessionRuntimeTestError.socketClosed))
+    await waitForRuntimePhase(runtime, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
+
+    runtime.send(.enterGallery(identity))
+    await waitForStartedHandleCount(2, transport: transport)
+    runtime.send(.transferFinished(handle: 101))
+
+    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertTrue(runtime.canAcceptCatalogCommands)
+  }
+
+  @MainActor
   func testCameraSessionRuntimeTerminalGalleryExitClearsDurableQuickRecovery() throws {
     let recoveryStore = CameraSessionRuntimeRecoveryStoreSpy(
       snapshot: CameraDownloadSessionSnapshot(
@@ -20547,7 +22970,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(runtime.cancelRecoveredDownloadFromConnectionOverlay())
     XCTAssertEqual(recoveryStore.clearCount, 1)
     XCTAssertEqual(connector.cancelledReasons, ["user-cancelled-download-recovery"])
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
   }
 
   @MainActor
@@ -20653,8 +23077,8 @@ final class RunnerTests: XCTestCase {
     let completion = expectation(description: "remembered gallery connected")
 
     runtime.startRememberedGalleryConnection(record: CameraSessionRuntimeConnectionFlowSpy.record) { state in
-      guard case .galleryReady = state else {
-        XCTFail("Expected gallery-ready connection state, got \(state)")
+      guard case .gallerySessionPrepared = state else {
+        XCTFail("Expected gallery-session-prepared connection state, got \(state)")
         return
       }
       completion.fulfill()
@@ -20687,7 +23111,7 @@ final class RunnerTests: XCTestCase {
     runtime.startRememberedQuickDownloadConnection(
       record: CameraSessionRuntimeConnectionFlowSpy.record
     ) { state in
-      guard case .galleryReady = state else {
+      guard case .gallerySessionPrepared = state else {
         XCTFail("Expected transport-ready state, got \(state)")
         return
       }
@@ -20699,7 +23123,7 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertEqual(activator.activatedCameraIDs, ["X-T5"])
     XCTAssertEqual(transport.initialCatalogRequestCount, 0)
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertEqual(runtime.presentation.phase, .sessionPrepared)
     XCTAssertEqual(runtime.presentation.catalog, .unavailable)
 
     _ = try await runtime.resolveCatalog(
@@ -20735,7 +23159,7 @@ final class RunnerTests: XCTestCase {
     runtime.startRememberedQuickDownloadConnection(
       record: CameraSessionRuntimeConnectionFlowSpy.record
     ) { state in
-      guard case .galleryReady = state else {
+      guard case .gallerySessionPrepared = state else {
         XCTFail("Expected transport-ready state, got \(state)")
         return
       }
@@ -20825,8 +23249,8 @@ final class RunnerTests: XCTestCase {
     }
 
     runtime.startRememberedGalleryConnection(record: CameraSessionRuntimeConnectionFlowSpy.record) { state in
-      guard case .galleryReady = state else {
-        XCTFail("Expected aggregate gallery-ready result, got (state)")
+      guard case .gallerySessionPrepared = state else {
+        XCTFail("Expected aggregate gallery-session-prepared result, got (state)")
         return
       }
       didCompleteConnection = true
@@ -20983,11 +23407,12 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
-  func testCameraSessionRuntimeMarksUnavailableRecoveredHandleAsFailed() throws {
+  func testCameraSessionRuntimeMarksUnavailableRecoveredHandleAsFailed() async throws {
+    let peripheralID = UUID()
     let recoveryStore = CameraSessionRuntimeRecoveryStoreSpy(
       snapshot: CameraDownloadSessionSnapshot(
         sessionID: UUID(),
-        peripheralID: UUID(),
+        peripheralID: peripheralID,
         cameraName: "X-T5",
         state: .interruptedRecoverable,
         recoveryIntent: "background-execution-expired",
@@ -20999,18 +23424,24 @@ final class RunnerTests: XCTestCase {
         updatedAt: Date()
       )
     )
+    let transport = CameraSessionRuntimeSpy()
     let runtime = CameraSessionRuntime(
-      transport: CameraSessionRuntimeSpy(),
+      transport: transport,
       recoveryStore: recoveryStore
     )
 
     runtime.send(.restorePersistedDownload)
-    runtime.send(.resumeRecoveredDownload(availableHandles: []))
+    runtime.send(.enterGallery(CameraSessionIdentity(
+      cameraName: "X-T5",
+      peripheralID: peripheralID
+    )))
+    await waitForRuntimeGalleryReady(runtime)
 
     guard case .failed = runtime.downloadState(for: 101) else {
       return XCTFail("Unavailable recovery item must remain visible as failed")
     }
     XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertTrue(runtime.canAcceptCatalogCommands)
   }
 
   @MainActor
@@ -21347,7 +23778,7 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
-  func testCancellingInterruptedAdmissionResumesGalleryThumbnailWork() async throws {
+  func testCancellingInterruptedAdmissionRequiresReconnectBeforeGalleryThumbnailWork() async throws {
     let transport = CameraSessionRuntimeSpy()
     transport.catalogItems = [galleryItem(handle: 3, formatLabel: "JPG")]
     let runtime = CameraSessionRuntime(
@@ -21365,16 +23796,14 @@ final class RunnerTests: XCTestCase {
     runtime.send(.cancelDownloadByUser)
     runtime.send(.applicationBecameActive)
     runtime.requestVisibleGalleryThumbnails(handles: [3])
-    for _ in 0..<1_000 where transport.thumbnailHandles.isEmpty {
-      await Task.yield()
-    }
 
-    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
-    XCTAssertEqual(transport.thumbnailHandles, [3])
+    XCTAssertEqual(runtime.presentation.phase, .recovering)
+    XCTAssertFalse(runtime.canAcceptCatalogCommands)
+    XCTAssertEqual(transport.thumbnailHandles, [])
   }
 
   @MainActor
-  func testCancellingRecoveringQuickDownloadHonorsDisconnectPolicy() async throws {
+  func testCancellingRecoveringQuickDownloadReturnsToGallery() async throws {
     let transport = CameraSessionRuntimeSpy()
     let recoveryStore = CameraSessionRuntimeRecoveryStoreSpy()
     let runtime = CameraSessionRuntime(
@@ -21405,9 +23834,9 @@ final class RunnerTests: XCTestCase {
     runtime.send(.applicationBecameActive)
     runtime.send(.cancelDownloadByUser)
 
-    XCTAssertEqual(runtime.presentation.phase, .idle)
-    XCTAssertTrue(routedHome)
-    XCTAssertEqual(transport.terminateCount, 1)
+    // User-initiated cancel always returns to gallery
+    XCTAssertEqual(runtime.presentation.phase, .galleryReady)
+    XCTAssertFalse(routedHome)
   }
 
   @MainActor
@@ -21881,6 +24310,7 @@ private final class CameraSessionRuntimeSpy: CameraSessionRuntimeTransport {
   private(set) var beginDownloadLeaseCount = 0
   private(set) var endDownloadLeaseCount = 0
   private(set) var cancelActiveTransferCount = 0
+  private(set) var cancelActiveTransferReasons: [String] = []
   private(set) var retireForSessionSupersessionCount = 0
   private(set) var terminateCount = 0
   private(set) var startedHandles: [UInt32] = []
@@ -21888,6 +24318,7 @@ private final class CameraSessionRuntimeSpy: CameraSessionRuntimeTransport {
   private(set) var finishedThumbnailBatchHandles: [[Int]] = []
   private(set) var requestedCatalogLabels: [String] = []
   private(set) var initialCatalogRequestCount = 0
+  private(set) var expandedCatalogRequestCount = 0
   private(set) var capturedCatalogQueries: [CameraVendorCatalogQuery] = []
   var suspendsCatalogRequests = false
   var suspendsThumbnailRequestsUntilReleased = false
@@ -21955,6 +24386,26 @@ private final class CameraSessionRuntimeSpy: CameraSessionRuntimeTransport {
     return try await withCheckedThrowingContinuation { continuation in
       initialCatalogContinuations.append(continuation)
     }
+  }
+
+  func fetchExpandedCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
+    expandedCatalogRequestCount += 1
+    resumeCatalogCountWaitersIfNeeded()
+    if let catalogError { throw catalogError }
+    guard suspendsCatalogRequests else { return catalogSnapshot(items: catalogItems) }
+    return try await withCheckedThrowingContinuation { continuation in
+      catalogContinuations.append(continuation)
+    }
+  }
+
+  func fetchInitialCameraCatalog(
+    query: CameraVendorCatalogQuery?
+  ) async throws -> CameraVendorCatalogSnapshot {
+    if let query {
+      requestedCatalogLabels.append(query.label)
+      capturedCatalogQueries.append(query)
+    }
+    return try await fetchInitialCameraCatalog()
   }
 
   func waitForInitialCatalogRequestCount(_ count: Int) async {
@@ -22040,6 +24491,7 @@ private final class CameraSessionRuntimeSpy: CameraSessionRuntimeTransport {
 
   func cancelActiveTransfer(reason: String) {
     cancelActiveTransferCount += 1
+    cancelActiveTransferReasons.append(reason)
   }
 
   func retireForSessionSupersession() {
@@ -22140,9 +24592,11 @@ private final class CameraSessionRuntimeGalleryServiceSpy: CameraVendorGallerySe
   private(set) var interruptCount = 0
   private(set) var softCancellationCount = 0
   var ignoresTaskCancellation = false
+  var blocksDownloadUntilCancellation = false
   var previewItem: CameraVendorGalleryItem?
   var downloadedFileTransferTiming: CameraVendorOriginalFileTransferTiming?
   var downloadedFileURL: URL?
+  private var blockedDownloadContinuation: CheckedContinuation<Void, Error>?
 
   func fetchInitialCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
     CameraVendorCatalogSnapshot(
@@ -22182,6 +24636,11 @@ private final class CameraSessionRuntimeGalleryServiceSpy: CameraVendorGallerySe
     mode: CameraVendorTransferDownloadMode
   ) async throws -> CameraVendorDownloadedFile {
     requestedHandles.append(handle)
+    if blocksDownloadUntilCancellation {
+      try await withCheckedThrowingContinuation { continuation in
+        blockedDownloadContinuation = continuation
+      }
+    }
     if ignoresTaskCancellation {
       try? await Task.sleep(nanoseconds: 50_000_000)
     }
@@ -22200,6 +24659,12 @@ private final class CameraSessionRuntimeGalleryServiceSpy: CameraVendorGallerySe
 
   func requestActiveDownloadCancellation(reason: String) {
     softCancellationCount += 1
+    blockedDownloadContinuation?.resume(throwing: NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorCancelled,
+      userInfo: [NSLocalizedDescriptionKey: reason]
+    ))
+    blockedDownloadContinuation = nil
   }
 }
 
@@ -22478,7 +24943,7 @@ private final class CameraSessionRuntimeConnectionFlowSpy: CameraSessionRuntimeC
         preferCompressedDownloads: false
       )
     )
-    state = .galleryReady(session)
+    state = .gallerySessionPrepared(session)
     navigationEvent = .enterGallery(session)
   }
 
@@ -22627,6 +25092,7 @@ private final class CameraGalleryCatalogRuntimeSourceSpy: CameraGalleryCatalogRu
   var delaysDetailsCancellationUntilReleased = false
   var suspendsThumbnailBatchFinishUntilReleased = false
   var suspendsThumbnailResultsUntilReleased = false
+  var thumbnailError: Error?
   var thumbnailFailuresRemaining: [Int: Int] = [:]
   var thumbnailResolvedMetadataByHandle: [Int: CameraGalleryResolvedItemMetadata] = [:]
   var onDetailsRequestCancelled: (@Sendable () -> Void)?
@@ -22635,6 +25101,8 @@ private final class CameraGalleryCatalogRuntimeSourceSpy: CameraGalleryCatalogRu
   var returnsResolvedDetails = false
   private(set) var catalogIntents: [CameraGalleryFilterIntent] = []
   private(set) var initialCatalogRequestCount = 0
+  private(set) var expandedCatalogRequestCount = 0
+  private(set) var initialCatalogFormats: [CameraMediaFormat?] = []
   private(set) var requestedThumbnailHandles: [Int] = []
   private(set) var requestedDetailsHandles: [Int] = []
   private(set) var begunThumbnailBatchHandles: [[Int]] = []
@@ -22642,6 +25110,14 @@ private final class CameraGalleryCatalogRuntimeSourceSpy: CameraGalleryCatalogRu
   private(set) var finishedThumbnailBatchHandles: [[Int]] = []
 
   func loadExpandedCatalog() async throws -> CameraGalleryCatalogSnapshot {
+    expandedCatalogRequestCount += 1
+    if let catalogError {
+      throw catalogError
+    }
+    return Self.snapshot(handles: initialSnapshotHandles, includeDateGroups: initialSnapshotHasDateGroups)
+  }
+
+  func loadInitialExpandedCatalog() async throws -> CameraGalleryCatalogSnapshot {
     try await loadInitialCatalog()
   }
 
@@ -22660,12 +25136,28 @@ private final class CameraGalleryCatalogRuntimeSourceSpy: CameraGalleryCatalogRu
     ))
   }
 
+  func loadInitialExactCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot {
+    initialCatalogRequestCount += 1
+    initialCatalogFormats.append(format)
+    if let catalogError {
+      throw catalogError
+    }
+    return Self.snapshot(handles: initialSnapshotHandles, includeDateGroups: initialSnapshotHasDateGroups)
+  }
+
   func loadSubtractBaselineCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot {
     try await loadExactCatalog(for: format)
   }
 
+  func loadInitialSubtractBaselineCatalog(
+    for format: CameraMediaFormat
+  ) async throws -> CameraGalleryCatalogSnapshot {
+    try await loadInitialExactCatalog(for: format)
+  }
+
   func loadInitialCatalog() async throws -> CameraGalleryCatalogSnapshot {
     initialCatalogRequestCount += 1
+    initialCatalogFormats.append(nil)
     if let catalogError {
       throw catalogError
     }
@@ -22693,6 +25185,9 @@ private final class CameraGalleryCatalogRuntimeSourceSpy: CameraGalleryCatalogRu
       await withCheckedContinuation { continuation in
         thumbnailResultContinuations.append(continuation)
       }
+    }
+    if let thumbnailError {
+      throw thumbnailError
     }
     if let remaining = thumbnailFailuresRemaining[handle], remaining > 0 {
       thumbnailFailuresRemaining[handle] = remaining - 1
@@ -22983,6 +25478,24 @@ private extension CameraVendorCameraObjectInfo {
       captureDate: "20260727T120000"
     )
   }
+
+  static func previewFixture(
+    handle: Int,
+    formatCode: UInt16,
+    compressedSize: UInt32,
+    filename: String,
+    captureDate: String = "20260802T120000"
+  ) -> CameraVendorCameraObjectInfo {
+    CameraVendorCameraObjectInfo(
+      handle: handle,
+      storageID: 1,
+      formatCode: formatCode,
+      compressedSize: compressedSize,
+      thumbCompressedSize: 16_384,
+      filename: filename,
+      captureDate: captureDate
+    )
+  }
 }
 
 private extension CameraGalleryCatalogIdentity {
@@ -23034,5 +25547,5997 @@ private extension NativeGalleryHDPreviewSnapshot {
 
   static func fixture(handles: [Int]) -> NativeGalleryHDPreviewSnapshot {
     fixture(sectionHandles: [handles])
+  }
+}
+
+// MARK: - CameraTransportFailureDisposition Tests
+
+extension RunnerTests {
+
+  // MARK: HD Preview Pipeline Transport Loss
+
+  @MainActor
+  func testHDPreviewTransportLossStopsBeforeRequestingTheNextHandle() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-transport-loss-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var fetchedHandles: [Int] = []
+    var transportFailureReported = false
+
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: {},
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        // Simulate PTP socket EOF on handle 7
+        throw NSError(
+          domain: "CameraVendorPtpSocket",
+          code: 8,
+          userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接 (已读 0/4 字节)"]
+        )
+      },
+      publish: { _ in },
+      reportTransportFailure: { _ in
+        transportFailureReported = true
+      }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: .fixture(handles: [7, 8, 9]),
+      visibleHandles: [7, 8, 9]
+    )
+    await pipeline.waitUntilIdle()
+
+    // Only handle 7 was attempted; the pump stopped after transport loss.
+    XCTAssertEqual(fetchedHandles, [7])
+    // Transport failure was reported to the session owner.
+    XCTAssertTrue(transportFailureReported)
+  }
+
+  @MainActor
+  func testHDPreviewContentFailureContinuesToNextHandle() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-content-failure-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var fetchedHandles: [Int] = []
+    var transportFailureReported = false
+
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: {},
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        if identity.handle == 7 {
+          // Content/decode failure — should NOT stop the pump
+          throw NSError(
+            domain: "ImageDecoder",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Unsupported HEIF variant"]
+          )
+        }
+        return CameraGalleryPreviewResult(data: Data([UInt8(identity.handle)]), objectOrientation: nil)
+      },
+      publish: { _ in },
+      reportTransportFailure: { _ in
+        transportFailureReported = true
+      }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: .fixture(handles: [7, 8, 9]),
+      visibleHandles: [7, 8, 9]
+    )
+    await pipeline.waitUntilIdle()
+
+    // Handle 7 failed with content error, but pump continued to 8 and 9.
+    XCTAssertEqual(fetchedHandles, [7, 8, 9])
+    // No transport failure reported.
+    XCTAssertFalse(transportFailureReported)
+  }
+
+  @MainActor
+  func testHDPreviewTransportLossLatchBlocksSubsequentTriggers() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("hd-preview-transport-latch-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = NativeGalleryHighDefinitionPreviewCache(directory: directory)
+    let catalog = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let snapshot = NativeGalleryHDPreviewSnapshot.fixture(handles: [7, 8])
+    var fetchedHandles: [Int] = []
+    var transportFailureCount = 0
+    let pipeline = CameraGalleryHDPreviewPipeline(
+      cache: cache,
+      suspendThumbnailPipeline: {},
+      resumeThumbnailPipeline: {},
+      fetchPreview: { identity in
+        fetchedHandles.append(identity.handle)
+        throw NSError(
+          domain: "CameraVendorPtpSocket",
+          code: 8,
+          userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+        )
+      },
+      publish: { _ in },
+      reportTransportFailure: { _ in
+        transportFailureCount += 1
+      }
+    )
+
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: snapshot,
+      visibleHandles: [7, 8]
+    )
+    await pipeline.waitUntilIdle()
+
+    pipeline.updateVisibleHandles([8])
+    pipeline.retry(handle: 7)
+    await pipeline.suspend()
+    await pipeline.resume()
+    await pipeline.activate(
+      catalogIdentity: catalog,
+      snapshot: snapshot,
+      visibleHandles: [8]
+    )
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(fetchedHandles, [7])
+    XCTAssertEqual(transportFailureCount, 1)
+  }
+
+  @MainActor
+  func testThumbnailTransportLossDoesNotConsumeRetryBudget() async {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    source.thumbnailError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接 (已读 0/4 字节)"]
+    )
+    let identity = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var failedStates: [CameraGalleryMediaIdentity] = []
+    var transportFailures: [NSError] = []
+    let pipeline = CameraGalleryThumbnailPipeline(
+      source: source,
+      retryDelaysNanoseconds: [10_000_000_000, 10_000_000_000],
+      publish: { publication in
+        if case .thumbnailState(let identity, .failed) = publication {
+          failedStates.append(identity)
+        }
+      },
+      reportTransportFailure: { error in
+        transportFailures.append(error as NSError)
+      }
+    )
+
+    await pipeline.install(
+      catalogIdentity: identity,
+      membership: [7, 8],
+      reusableObjectInfos: [:]
+    )
+    await pipeline.requestVisible(handles: [7, 8])
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(source.requestedThumbnailHandles, [7])
+    XCTAssertEqual(failedStates.map(\.handle), [7])
+    XCTAssertEqual(transportFailures.count, 1)
+    XCTAssertEqual(transportFailures.first?.domain, "CameraVendorPtpSocket")
+    await pipeline.cancelAndJoin()
+  }
+
+  @MainActor
+  func testThumbnailCancellationDoesNotPublishFailureUIOrReportTransportLoss() async {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    source.thumbnailError = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorCancelled,
+      userInfo: [NSLocalizedDescriptionKey: "cancelled by generation fence"]
+    )
+    let identity = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    var failedPublicationCount = 0
+    var transportFailureCount = 0
+    let pipeline = CameraGalleryThumbnailPipeline(
+      source: source,
+      retryDelaysNanoseconds: [0, 0],
+      publish: { publication in
+        if case .thumbnailState(_, .failed) = publication {
+          failedPublicationCount += 1
+        }
+      },
+      reportTransportFailure: { _ in
+        transportFailureCount += 1
+      }
+    )
+
+    await pipeline.install(
+      catalogIdentity: identity,
+      membership: [7],
+      reusableObjectInfos: [:]
+    )
+    await pipeline.requestVisible(handles: [7])
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(source.requestedThumbnailHandles, [7])
+    XCTAssertEqual(failedPublicationCount, 0)
+    XCTAssertEqual(transportFailureCount, 0)
+    await pipeline.cancelAndJoin()
+  }
+
+  @MainActor
+  func testThumbnailTransportLossDoesNotStartDetailsWorker() async {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    source.thumbnailError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+    )
+    let identity = CameraGalleryCatalogIdentity.fixture(generation: 1)
+    let pipeline = CameraGalleryThumbnailPipeline(
+      source: source,
+      retryDelaysNanoseconds: [0, 0],
+      publish: { _ in },
+      reportTransportFailure: { _ in }
+    )
+
+    await pipeline.install(
+      catalogIdentity: identity,
+      membership: [7, 8],
+      reusableObjectInfos: [:]
+    )
+    await pipeline.requestVisible(handles: [7, 8])
+    await pipeline.waitUntilIdle()
+
+    XCTAssertEqual(source.requestedThumbnailHandles, [7])
+    XCTAssertEqual(source.requestedDetailsHandles, [])
+    await pipeline.cancelAndJoin()
+  }
+
+  // MARK: Task 1: Disposition classification
+
+  func testCameraTransportFailureDispositionClassifiesPtpEarlyEOFAsSessionTerminal() {
+    // CameraVendorPtpSocket code 8 = EOF ("相机提前断开连接 (已读 0/4 字节)")
+    let eofError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接 (已读 0/4 字节)"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: eofError),
+      .sessionTerminal
+    )
+  }
+
+  func testCameraTransportFailureDispositionClassifiesPtpTimeoutAsSessionTerminal() {
+    // CameraVendorPtpSocket code 9 = timeout
+    let timeoutError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 9,
+      userInfo: [NSLocalizedDescriptionKey: "等待相机返回数据超时"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: timeoutError),
+      .sessionTerminal
+    )
+  }
+
+  func testCameraTransportFailureDispositionClassifiesPOSIXAsSessionTerminal() {
+    // POSIX errors: broken pipe, connection reset
+    let brokenPipe = NSError(domain: NSPOSIXErrorDomain, code: 32, userInfo: nil) // EPIPE
+    let connReset = NSError(domain: NSPOSIXErrorDomain, code: 54, userInfo: nil) // ECONNRESET
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: brokenPipe),
+      .sessionTerminal
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: connReset),
+      .sessionTerminal
+    )
+  }
+
+  func testCameraTransportFailureDispositionDoesNotPromoteCancellationOrDecodeFailure() {
+    // CancellationError → .cancelled
+    let cancellation = CancellationError()
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: cancellation),
+      .cancelled
+    )
+
+    // Decode/content error → .contentFailure
+    let decodeError = NSError(
+      domain: "ImageDecoder",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "Unsupported HEIF variant"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: decodeError),
+      .contentFailure
+    )
+
+    let urlCancellation = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorCancelled,
+      userInfo: [NSLocalizedDescriptionKey: "generation changed"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: urlCancellation),
+      .cancelled
+    )
+  }
+
+  func testCameraTransportFailureDispositionPrefersUnderlyingStructuredTransportError() {
+    let eofError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+    )
+    let wrapper = NSError(
+      domain: "ImageDecoder",
+      code: 1,
+      userInfo: [
+        NSLocalizedDescriptionKey: "preview unavailable",
+        NSUnderlyingErrorKey: eofError,
+      ]
+    )
+
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: wrapper),
+      .sessionTerminal
+    )
+  }
+
+  func testCameraTransportFailureDispositionKeepsUnknownOperationFailureRetryable() {
+    let transientError = NSError(
+      domain: "CameraGalleryCatalogRuntimeSourceSpy.thumbnail",
+      code: 7,
+      userInfo: [NSLocalizedDescriptionKey: "temporary request failure"]
+    )
+
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: transientError),
+      .retryableOperation
+    )
+  }
+
+  func testCameraTransportFailureDispositionDefaultChildContextKeepsNonTerminalCodesRetryable() {
+    let socketCreationFailure = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "无法创建本地 socket"]
+    )
+    let invalidArgument = NSError(
+      domain: NSPOSIXErrorDomain,
+      code: Int(EINVAL),
+      userInfo: [NSLocalizedDescriptionKey: "Invalid argument"]
+    )
+
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: socketCreationFailure),
+      .retryableOperation
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: invalidArgument),
+      .retryableOperation
+    )
+  }
+
+  func testLegacyTransportAdaptersPreserveDomainCompatibility() {
+    let socketCreationFailure = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "无法创建本地 socket"]
+    )
+    let unknownSocketFailure = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 10,
+      userInfo: [NSLocalizedDescriptionKey: "vendor socket error"]
+    )
+    let invalidArgument = NSError(
+      domain: NSPOSIXErrorDomain,
+      code: Int(EINVAL),
+      userInfo: [NSLocalizedDescriptionKey: "Invalid argument"]
+    )
+
+    XCTAssertTrue(CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(socketCreationFailure))
+    XCTAssertTrue(CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(unknownSocketFailure))
+    XCTAssertFalse(CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(invalidArgument))
+
+    XCTAssertTrue(
+      CameraVendorBackgroundMetadataRefreshPolicy.shouldDisconnectSessionAfterFailure(socketCreationFailure)
+    )
+    XCTAssertTrue(
+      CameraVendorBackgroundMetadataRefreshPolicy.shouldDisconnectSessionAfterFailure(unknownSocketFailure)
+    )
+    XCTAssertFalse(
+      CameraVendorBackgroundMetadataRefreshPolicy.shouldDisconnectSessionAfterFailure(invalidArgument)
+    )
+
+    XCTAssertFalse(NativeGalleryDownloadFailurePolicy.shouldStopQueueAfterFailure(socketCreationFailure))
+    XCTAssertFalse(NativeGalleryDownloadFailurePolicy.shouldStopQueueAfterFailure(unknownSocketFailure))
+    XCTAssertTrue(NativeGalleryDownloadFailurePolicy.shouldStopQueueAfterFailure(invalidArgument))
+  }
+
+  func testExistingTransportPoliciesDelegateToUnifiedDispositionPolicy() throws {
+    let catalogSource = try runnerSource("CameraVendorCatalogPolicy.swift")
+    let downloadSource = try runnerSource("NativeGalleryPolicies.swift")
+    let metadataSource = try runnerSource("CameraVendorBluetoothService.swift")
+
+    XCTAssertTrue(catalogSource.contains("context: .catalog"))
+    XCTAssertTrue(downloadSource.contains("context: .download"))
+    XCTAssertTrue(metadataSource.contains("context: .backgroundMetadata"))
+  }
+
+  func testCameraTransportFailureDispositionClassifiesPtpSessionAsRetryable() {
+    // CameraVendorPtpSession domain = command-level, PTP lane may survive
+    let busyError = NSError(
+      domain: "CameraVendorPtpSession",
+      code: 0x2019,
+      userInfo: [NSLocalizedDescriptionKey: "Device busy"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: busyError),
+      .retryableOperation
+    )
+
+    let storeNotAvailable = NSError(
+      domain: "CameraVendorPtpSession",
+      code: 0x2013,
+      userInfo: [NSLocalizedDescriptionKey: "Store not available"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: storeNotAvailable),
+      .retryableOperation
+    )
+  }
+
+  func testCameraTransportFailureDispositionMessageFallback() {
+    // Errors with transport-loss messages but non-standard domain
+    let wrappedSocketClosed = NSError(
+      domain: "CameraVendorTransport",
+      code: 0,
+      userInfo: [NSLocalizedDescriptionKey: "Socket is closed"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: wrappedSocketClosed),
+      .sessionTerminal
+    )
+
+    let wrappedBrokenPipe = NSError(
+      domain: "CustomDomain",
+      code: 0,
+      userInfo: [NSLocalizedDescriptionKey: "I/O error: Broken pipe during read"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: wrappedBrokenPipe),
+      .sessionTerminal
+    )
+
+    let localizedPtpTimeout = NSError(
+      domain: "CameraVendorPtpSession",
+      code: 5,
+      userInfo: [NSLocalizedDescriptionKey: "读取数据失败: 等待相机返回数据超时"]
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: localizedPtpTimeout),
+      .sessionTerminal
+    )
+  }
+
+  func testCameraTransportFailureDispositionURLErrorSessionTerminal() {
+    let connLost = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorNetworkConnectionLost,
+      userInfo: nil
+    )
+    let timedOut = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorTimedOut,
+      userInfo: nil
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: connLost),
+      .sessionTerminal
+    )
+    XCTAssertEqual(
+      CameraTransportFailureDispositionPolicy.disposition(for: timedOut),
+      .sessionTerminal
+    )
+  }
+
+  @MainActor
+  func testCatalogRuntimeCatchAllClassifiesSocketEOFAsTransportLoss() async {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    source.catalogError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+    )
+    var reportedFailures: [CameraGalleryCatalogFailure] = []
+    let runtime = CameraGalleryCatalogRuntime(
+      source: source,
+      publishPresentation: { _ in },
+      reportTransportEvidence: { failure in
+        reportedFailures.append(failure)
+      }
+    )
+
+    await runtime.start(initial: .all)
+    await runtime.waitUntilIdle()
+
+    XCTAssertEqual(reportedFailures.count, 1)
+    XCTAssertTrue(reportedFailures[0].provesTransportLost)
+    await runtime.cancelAllChildren()
+  }
+
+  @MainActor
+  func testCatalogRuntimeCatchAllTreatsURLCancellationAsSilent() async {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    source.catalogError = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorCancelled,
+      userInfo: [NSLocalizedDescriptionKey: "catalog generation changed"]
+    )
+    var failedPresentationCount = 0
+    var reportedFailureCount = 0
+    let runtime = CameraGalleryCatalogRuntime(
+      source: source,
+      publishPresentation: { presentation in
+        if case .failed = presentation.state {
+          failedPresentationCount += 1
+        }
+      },
+      reportTransportEvidence: { _ in
+        reportedFailureCount += 1
+      }
+    )
+
+    await runtime.start(initial: .all)
+    await runtime.waitUntilIdle()
+
+    XCTAssertEqual(failedPresentationCount, 0)
+    XCTAssertEqual(reportedFailureCount, 0)
+    await runtime.cancelAllChildren()
+  }
+
+  @MainActor
+  func testGallerySessionRoutesThumbnailTransportLossWithTerminalEvidence() async throws {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    let sessionEpoch = UUID()
+    let session = CameraGallerySession(
+      identity: CameraSessionIdentity(cameraName: "X-T5", historyKey: "thumbnail-loss"),
+      source: source,
+      sessionEpoch: sessionEpoch,
+      queryEngine: CameraCatalogQueryEngine(source: source, sessionEpoch: sessionEpoch),
+      downloadedHandles: { [] },
+      fetchPreview: { _ in throw CancellationError() }
+    )
+    let failureReported = expectation(description: "thumbnail transport failure reported")
+    var reportedFailures: [CameraGalleryCatalogFailure] = []
+    session.onTransportFailure = { failure in
+      reportedFailures.append(failure)
+      failureReported.fulfill()
+    }
+
+    await session.enter()
+    for _ in 0..<1_000 where session.catalogIdentity == nil {
+      await Task.yield()
+    }
+    let catalogIdentity = try XCTUnwrap(session.catalogIdentity)
+    source.thumbnailError = NSError(
+      domain: "CameraVendorPtpSocket",
+      code: 8,
+      userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+    )
+
+    await session.requestVisibleThumbnails(
+      handles: [3, 2],
+      submissionID: 1,
+      expectedCatalogIdentity: catalogIdentity
+    )
+    await fulfillment(of: [failureReported], timeout: 2)
+
+    XCTAssertEqual(source.requestedThumbnailHandles, [3])
+    XCTAssertEqual(reportedFailures.count, 1)
+    XCTAssertTrue(reportedFailures[0].provesTransportLost)
+    await session.invalidate()
+  }
+
+  @MainActor
+  func testGallerySessionRoutesHDPreviewTransportLossWithTerminalEvidence() async throws {
+    let source = CameraGalleryCatalogRuntimeSourceSpy()
+    let sessionEpoch = UUID()
+    let session = CameraGallerySession(
+      identity: CameraSessionIdentity(cameraName: "X-T5", historyKey: "preview-loss"),
+      source: source,
+      sessionEpoch: sessionEpoch,
+      queryEngine: CameraCatalogQueryEngine(source: source, sessionEpoch: sessionEpoch),
+      downloadedHandles: { [] },
+      fetchPreview: { _ in
+        throw NSError(
+          domain: "CameraVendorPtpSocket",
+          code: 8,
+          userInfo: [NSLocalizedDescriptionKey: "相机提前断开连接"]
+        )
+      }
+    )
+    let failureReported = expectation(description: "HD preview transport failure reported")
+    var reportedFailures: [CameraGalleryCatalogFailure] = []
+    session.onTransportFailure = { failure in
+      reportedFailures.append(failure)
+      failureReported.fulfill()
+    }
+
+    await session.enter()
+    for _ in 0..<1_000 where session.catalogIdentity == nil {
+      await Task.yield()
+    }
+    _ = try XCTUnwrap(session.catalogIdentity)
+    await session.switchPreviewMode(
+      .highDefinition,
+      snapshot: .fixture(handles: [3, 2]),
+      visibleHandles: [3, 2]
+    )
+    await fulfillment(of: [failureReported], timeout: 2)
+
+    XCTAssertEqual(reportedFailures.count, 1)
+    XCTAssertTrue(reportedFailures[0].provesTransportLost)
+    await session.invalidate()
+  }
+}
+
+// MARK: - Collection View Snapshot Consistency Tests
+
+extension RunnerTests {
+
+  func testNativeGalleryHeaderNeverReturnsBareSuppView() throws {
+    // Verify the production code no longer contains `return UICollectionReusableView()`
+    // in the supplementary view callback.
+    let source = try runnerSource("NativeGalleryViewController.swift")
+
+    // Find the viewForSupplementaryElementOfKind method
+    guard let methodStart = source.range(
+      of: "viewForSupplementaryElementOfKind kind: String"
+    )?.lowerBound else {
+      XCTFail("Cannot find viewForSupplementaryElementOfKind method")
+      return
+    }
+    // Find the end of the method (next extension or func boundary)
+    let searchRange = methodStart..<source.endIndex
+    let methodBody: String
+    if let nextFunc = source.range(of: "\n  func collectionView", range: searchRange)?.lowerBound {
+      methodBody = String(source[methodStart..<nextFunc])
+    } else {
+      methodBody = String(source[searchRange])
+    }
+
+    // Must not contain bare UICollectionReusableView() return
+    XCTAssertFalse(
+      methodBody.contains("return UICollectionReusableView()"),
+      "viewForSupplementaryElementOfKind must not return bare UICollectionReusableView() — " +
+      "it triggers UIKit assertion when the view wasn't dequeued for the requesting collection view"
+    )
+  }
+
+  func testNativeGalleryHeaderSizeRespectsHDCollectionSnapshot() throws {
+    // Verify referenceSizeForHeaderInSection distinguishes HD vs normal collection
+    let source = try runnerSource("NativeGalleryViewController.swift")
+
+    guard let methodStart = source.range(
+      of: "referenceSizeForHeaderInSection section: Int"
+    )?.lowerBound else {
+      XCTFail("Cannot find referenceSizeForHeaderInSection method")
+      return
+    }
+    let searchRange = methodStart..<source.endIndex
+    let methodBody: String
+    if let nextFunc = source.range(of: "\n  func collectionView", range: searchRange)?.lowerBound {
+      methodBody = String(source[methodStart..<nextFunc])
+    } else {
+      methodBody = String(source[searchRange])
+    }
+
+    // Must check HD collection view separately
+    XCTAssertTrue(
+      methodBody.contains("hdCollectionView") || methodBody.contains("hdPresentationState"),
+      "referenceSizeForHeaderInSection must validate against the HD snapshot " +
+      "when the requesting collection is hdCollectionView"
+    )
+  }
+
+  func testNativeGalleryCatalogReplacementDoesNotLayoutHiddenHDCollectionView() throws {
+    // Verify that applyCatalogPresentation only layouts hdCollectionView in HD mode
+    let source = try runnerSource("NativeGalleryViewController.swift")
+
+    guard let methodStart = source.range(
+      of: "private func applyCatalogPresentation"
+    )?.lowerBound else {
+      XCTFail("Cannot find applyCatalogPresentation method")
+      return
+    }
+    // Find the layoutIfNeeded block for hdCollectionView
+    let searchRange = methodStart..<source.endIndex
+    guard let layoutBlock = source.range(
+      of: "hdCollectionView.layoutIfNeeded()",
+      range: searchRange
+    )?.lowerBound else {
+      // If hdCollectionView.layoutIfNeeded() doesn't exist at all, that's fine
+      return
+    }
+    // The layoutIfNeeded must be guarded by browseMode check
+    let contextStart = source.index(layoutBlock, offsetBy: -200, limitedBy: methodStart) ?? methodStart
+    let context = String(source[contextStart..<layoutBlock])
+    XCTAssertTrue(
+      context.contains("browseMode == .highDefinition"),
+      "hdCollectionView.layoutIfNeeded() must only run when browseMode == .highDefinition"
+    )
+  }
+
+  func testNativeDownloadListCellUsesOneBoundsCheckedItemsSnapshot() throws {
+    // Verify cellForItemAt captures items once and bounds-checks before indexing
+    let source = try runnerSource("NativeGalleryViewController.swift")
+
+    guard let extensionStart = source.range(
+      of: "extension NativeDownloadListViewController: UICollectionViewDataSource"
+    )?.lowerBound else {
+      XCTFail("Cannot find NativeDownloadListViewController data source extension")
+      return
+    }
+    guard let cellMethod = source.range(
+      of: "cellForItemAt indexPath: IndexPath",
+      range: extensionStart..<source.endIndex
+    )?.lowerBound else {
+      XCTFail("Cannot find cellForItemAt in download list")
+      return
+    }
+    let methodEnd = source.range(
+      of: "\n  func collectionView",
+      range: cellMethod..<source.endIndex
+    )?.lowerBound ?? source.endIndex
+    let methodBody = String(source[cellMethod..<methodEnd])
+
+    // Must capture items with bounds check
+    XCTAssertTrue(
+      methodBody.contains("items.indices.contains(indexPath.item)"),
+      "Download list cellForItemAt must bounds-check before indexing into items"
+    )
+    // Must not directly index itemsProvider()[indexPath.item] without guard
+    XCTAssertFalse(
+      methodBody.contains("itemsProvider()[indexPath.item]"),
+      "Download list cellForItemAt must capture items to a local before indexing"
+    )
+  }
+
+  func testCameraCompatibilityResolverUsesVerifiedProtocolRuleWithoutSerialRouting() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .verified)
+    XCTAssertEqual(decision.plan.ptpInitStrategy, .vendorLegacyCurrentBaseline)
+    XCTAssertEqual(decision.plan.galleryBootstrapStrategy, .currentVerifiedBaseline)
+    XCTAssertEqual(decision.plan.initialCatalogStrategy, .currentVerifiedBaseline)
+    XCTAssertTrue(decision.matchedRuleIDs.contains(.verifiedCurrentProtocolBaseline))
+    XCTAssertFalse(decision.decisionTrace.joined().contains("serial"))
+  }
+
+  func testCameraCoreCompatibilitySourceContainsNoFujifilmComposition() throws {
+    let source = try runnerSource("CameraCore/Connection/CameraCompatibility.swift")
+
+    XCTAssertFalse(source.lowercased().contains("fujifilm"))
+    XCTAssertFalse(source.contains("FujifilmCompatibilityUUID"))
+    XCTAssertFalse(source.contains("X-T5"))
+    XCTAssertFalse(source.contains("FujifilmProtocolStrategyRegistry"))
+    XCTAssertFalse(source.contains("experimental-red-family"))
+    XCTAssertFalse(source.contains("hasCurrentRedGattFacts"))
+    XCTAssertFalse(source.contains("hasCurrentRedPreGattFacts"))
+    XCTAssertFalse(source.contains("FujifilmGalleryFunctionFacts"))
+  }
+
+  func testFujifilmCompatibilityEnvironmentRejectsDuplicateRuleIDs() throws {
+    let rule = makeVerifiedFujifilmCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "duplicate-rule")
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "duplicate-rule-registry",
+      rules: [rule, rule]
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmCompatibilityEnvironment(
+        compatibilityRegistry: registry,
+        strategyRegistry: FujifilmCompatibilityEnvironment.production.strategyRegistry
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmCompatibilityEnvironmentError,
+        .duplicateRuleID(rule.id)
+      )
+    }
+  }
+
+  func testFujifilmCompatibilityEnvironmentRejectsUnsupportedVerifiedSelection() throws {
+    let rule = makeVerifiedFujifilmCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "unsupported-selection-rule"),
+      selection: CameraStrategySelection(
+        pairingStrategy: .currentBaseline,
+        activationStrategy: .unsupported,
+        ptpInitStrategy: .vendorLegacyCurrentBaseline,
+        negotiationStrategy: .notRequiredCurrentBaseline,
+        galleryBootstrapStrategy: .currentVerifiedBaseline,
+        initialCatalogStrategy: .currentVerifiedBaseline
+      )
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "unsupported-selection-registry",
+      rules: [rule]
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmCompatibilityEnvironment(
+        compatibilityRegistry: registry,
+        strategyRegistry: FujifilmCompatibilityEnvironment.production.strategyRegistry
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmCompatibilityEnvironmentError,
+        .unsupportedStrategy(ruleID: rule.id, kind: "activation")
+      )
+    }
+  }
+
+  func testFujifilmCompatibilityEnvironmentRejectsUnregisteredVerifiedSelection() throws {
+    let unknownActivation = ActivationStrategyID(rawValue: "missing-verified-activation")
+    let rule = makeVerifiedFujifilmCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "unregistered-selection-rule"),
+      selection: CameraStrategySelection(
+        pairingStrategy: .currentBaseline,
+        activationStrategy: unknownActivation,
+        ptpInitStrategy: .vendorLegacyCurrentBaseline,
+        negotiationStrategy: .notRequiredCurrentBaseline,
+        galleryBootstrapStrategy: .currentVerifiedBaseline,
+        initialCatalogStrategy: .currentVerifiedBaseline
+      )
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "unregistered-selection-registry",
+      rules: [rule]
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmCompatibilityEnvironment(
+        compatibilityRegistry: registry,
+        strategyRegistry: FujifilmCompatibilityEnvironment.production.strategyRegistry
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmCompatibilityEnvironmentError,
+        .unregisteredStrategy(
+          ruleID: rule.id,
+          kind: "activation",
+          id: unknownActivation.rawValue
+        )
+      )
+    }
+  }
+
+  func testFujifilmCompatibilityEnvironmentRejectsUnregisteredFullGattFallbackSelection() throws {
+    let aliasID = ActivationStrategyID(rawValue: "verified-activation-alias-only")
+    let alias = ActivationStrategyDefinition(
+      id: aliasID,
+      launchRequestPayload: ActivationStrategyDefinition.currentWireBaseline.launchRequestPayload,
+      allowsUnverifiedWifiHandoffAfterRecoverableError: false
+    )
+    let rule = makeVerifiedFujifilmCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "activation-alias-only-rule"),
+      selection: CameraStrategySelection(
+        pairingStrategy: .currentBaseline,
+        activationStrategy: aliasID,
+        ptpInitStrategy: .vendorLegacyCurrentBaseline,
+        negotiationStrategy: .notRequiredCurrentBaseline,
+        galleryBootstrapStrategy: .currentVerifiedBaseline,
+        initialCatalogStrategy: .currentVerifiedBaseline
+      )
+    )
+    let compatibilityRegistry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "activation-alias-only-registry",
+      rules: [rule]
+    )
+    let strategyRegistry = try FujifilmProtocolStrategyRegistry(
+      activationDefinitions: [alias]
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmCompatibilityEnvironment(
+        compatibilityRegistry: compatibilityRegistry,
+        strategyRegistry: strategyRegistry
+      )
+    ) { error in
+      XCTAssertTrue(error.localizedDescription.contains("full-GATT fallback"))
+      XCTAssertTrue(error.localizedDescription.contains(ActivationStrategyID.currentBaseline.rawValue))
+    }
+  }
+
+  func testDifferentObservedIdentityWithSameProtocolFactsProducesIdenticalIdentityFreePlan() throws {
+    let protocolFacts = CameraProtocolFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ]
+    )
+    let first = CameraCompatibilityFacts(
+      observedIdentity: CameraObservedIdentity(modelName: "X-T5", firmwareVersion: "4.20"),
+      protocolFacts: protocolFacts
+    )
+    let second = CameraCompatibilityFacts(
+      observedIdentity: CameraObservedIdentity(modelName: "X-M5", firmwareVersion: "1.00"),
+      protocolFacts: protocolFacts
+    )
+
+    let firstDecision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: first.protocolFacts
+    )
+    let secondDecision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: second.protocolFacts
+    )
+
+    XCTAssertEqual(firstDecision.plan, secondDecision.plan)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let firstEncoded = try encoder.encode(firstDecision.plan)
+    let secondEncoded = try encoder.encode(secondDecision.plan)
+    XCTAssertEqual(firstEncoded, secondEncoded)
+    let encodedText = try XCTUnwrap(String(data: firstEncoded, encoding: .utf8))
+    XCTAssertFalse(encodedText.contains("observedIdentity"))
+    XCTAssertFalse(encodedText.contains("modelName"))
+    XCTAssertFalse(encodedText.contains("firmwareVersion"))
+    XCTAssertFalse(encodedText.contains("X-T5"))
+    XCTAssertFalse(encodedText.contains("4.20"))
+    XCTAssertEqual(firstDecision.decisionTrace, secondDecision.decisionTrace)
+    XCTAssertEqual(firstDecision.matchedRuleIDs, secondDecision.matchedRuleIDs)
+  }
+
+  func testObservedIdentityDoesNotChangeProductionStrategySelection() {
+    let protocolFacts = CameraProtocolFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ]
+    )
+    let firstFacts = CameraCompatibilityFacts(
+      observedIdentity: CameraObservedIdentity(modelName: "X-T5", firmwareVersion: "4.20"),
+      protocolFacts: protocolFacts
+    )
+    let secondFacts = CameraCompatibilityFacts(
+      observedIdentity: CameraObservedIdentity(modelName: "X-M5", firmwareVersion: "1.00"),
+      protocolFacts: protocolFacts
+    )
+
+    func strategySelection(for facts: CameraCompatibilityFacts) -> CameraStrategySelection {
+      let plan = FujifilmCompatibilityEnvironment.production.resolve(
+        protocolFacts: facts.protocolFacts
+      ).plan
+      return CameraStrategySelection(
+        pairingStrategy: plan.pairingStrategy,
+        activationStrategy: plan.activationStrategy,
+        ptpInitStrategy: plan.ptpInitStrategy,
+        negotiationStrategy: plan.negotiationStrategy,
+        galleryBootstrapStrategy: plan.galleryBootstrapStrategy,
+        initialCatalogStrategy: plan.initialCatalogStrategy
+      )
+    }
+
+    XCTAssertEqual(strategySelection(for: firstFacts), strategySelection(for: secondFacts))
+  }
+
+  func testStoreNotAvailableFactsReviseOnlyInitialCatalogStrategy() throws {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "diagnostic-only-model",
+      firmwareVersion: "diagnostic-only-firmware"
+    )
+    let direct = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+    XCTAssertEqual(direct.plan.initialCatalogStrategy, .directSpecifiedCatalog)
+
+    let recoveryFacts = facts.updating(
+      catalogResponseFacts: try XCTUnwrap(
+        CameraCatalogResponseFacts.classify(
+          operationCode: 0x9053,
+          responseCode: 0x2013
+        )
+      )
+    )
+    let recovery = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: recoveryFacts.protocolFacts,
+      revising: direct.plan.version
+    )
+
+    XCTAssertEqual(recovery.plan.id, direct.plan.id)
+    XCTAssertEqual(recovery.plan.revision, direct.plan.revision + 1)
+    XCTAssertEqual(recovery.plan.pairingStrategy, direct.plan.pairingStrategy)
+    XCTAssertEqual(recovery.plan.activationStrategy, direct.plan.activationStrategy)
+    XCTAssertEqual(recovery.plan.ptpInitStrategy, direct.plan.ptpInitStrategy)
+    XCTAssertEqual(recovery.plan.negotiationStrategy, direct.plan.negotiationStrategy)
+    XCTAssertEqual(recovery.plan.galleryBootstrapStrategy, direct.plan.galleryBootstrapStrategy)
+    XCTAssertEqual(recovery.plan.initialCatalogStrategy, .storeNotAvailableRecovery)
+  }
+
+  func testCatalogResponseClassifierRejectsWrongOperationOrResponseForRecovery() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: nil,
+      firmwareVersion: nil
+    )
+    let invalidFacts = [
+      CameraCatalogResponseFacts.classify(operationCode: 0x9053, responseCode: 0x2019),
+      CameraCatalogResponseFacts.classify(operationCode: 0x9054, responseCode: 0x2013),
+    ]
+
+    XCTAssertTrue(invalidFacts.allSatisfy { $0 == nil })
+    for responseFacts in invalidFacts {
+      let decision = FujifilmCompatibilityEnvironment.production.resolve(
+        protocolFacts: facts.updating(catalogResponseFacts: responseFacts).protocolFacts
+      )
+      XCTAssertEqual(decision.plan.initialCatalogStrategy, .directSpecifiedCatalog)
+    }
+  }
+
+  func testInitialCatalogDefinitionsExecuteDistinctWireOrder() throws {
+    let registry = FujifilmCompatibilityEnvironment.production.strategyRegistry
+    let directDefinition = try registry.initialCatalogDefinition(for: .directSpecifiedCatalog)
+    let recoveryDefinition = try registry.initialCatalogDefinition(for: .storeNotAvailableRecovery)
+    let snapshot = CameraVendorCatalogSnapshot(dateGroups: [], orderedHandles: [], items: [])
+
+    var directEvents: [String] = []
+    _ = try FujifilmInitialCatalogStrategyExecutor.execute(
+      definition: directDefinition,
+      fetch: {
+        directEvents.append("fetch")
+        return snapshot
+      },
+      recover: {
+        directEvents.append("recover")
+      }
+    )
+    XCTAssertEqual(directEvents, ["fetch"])
+
+    var recoveryEvents: [String] = []
+    _ = try FujifilmInitialCatalogStrategyExecutor.execute(
+      definition: recoveryDefinition,
+      fetch: {
+        recoveryEvents.append("fetch")
+        return snapshot
+      },
+      recover: {
+        recoveryEvents.append("recover")
+      }
+    )
+    XCTAssertEqual(recoveryEvents, ["recover", "fetch"])
+
+    let failure = NSError(domain: "InitialCatalogStrategyTests", code: 1)
+    var directFailureEvents: [String] = []
+    XCTAssertThrowsError(
+      try FujifilmInitialCatalogStrategyExecutor.execute(
+        definition: directDefinition,
+        fetch: {
+          directFailureEvents.append("fetch")
+          throw failure
+        },
+        recover: {
+          directFailureEvents.append("recover")
+        }
+      )
+    )
+    XCTAssertEqual(directFailureEvents, ["fetch"])
+
+    var recoveryFailureEvents: [String] = []
+    XCTAssertThrowsError(
+      try FujifilmInitialCatalogStrategyExecutor.execute(
+        definition: recoveryDefinition,
+        fetch: {
+          recoveryFailureEvents.append("fetch")
+          throw failure
+        },
+        recover: {
+          recoveryFailureEvents.append("recover")
+        }
+      )
+    )
+    XCTAssertEqual(recoveryFailureEvents, ["recover", "fetch"])
+  }
+
+  func testProductionConnectionSourcesDoNotRouteByConcreteCameraModel() throws {
+    let sources = try runnerSwiftSources()
+    XCTAssertGreaterThan(sources.count, 7, "Invariant must recursively cover ios/Runner/**/*.swift")
+    let forbiddenRoutingFragments = [
+      "X-T5",
+      "X-M5",
+      "X-E5",
+      "modelPredicate.matches",
+      "firmwareRange.contains",
+      "hasPrefix(\"X-T\")",
+      "hasPrefix(\"X-H\")",
+      "hasPrefix(\"X-S\")",
+      "hasPrefix(\"X-E\")",
+      "hasPrefix(\"X-PRO\")",
+      "hasPrefix(\"GFX\")",
+      "connectLike",
+      "routeByDisplayName",
+    ]
+    for item in sources {
+      for fragment in forbiddenRoutingFragments {
+        XCTAssertFalse(
+          item.source.contains(fragment),
+          "Concrete model route '\(fragment)' leaked into \(item.relativePath)"
+        )
+      }
+    }
+
+    let identityReadWhitelist: [String: [String]] = [
+      "CameraCore/Connection/CameraCompatibility.swift": [
+        "self.modelName = Self.normalizedOptional(modelName)",
+        "self.firmwareVersion = Self.normalizedOptional(firmwareVersion)",
+        "self.observedIdentity = observedIdentity",
+      ],
+      "CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift": [
+        "self.observedIdentity = observedIdentity",
+      ],
+      "CameraVendorGalleryMainlineSessionLoader.swift": [
+        "compatibilityFacts.observedIdentity",
+        "facts.observedIdentity",
+        "observedIdentity.modelName",
+        "observedIdentity.firmwareVersion",
+      ],
+    ]
+    let identityReadMarkers = [".observedIdentity", ".modelName", ".firmwareVersion"]
+    for item in sources {
+      for (offset, line) in item.source.components(separatedBy: .newlines).enumerated()
+        where identityReadMarkers.contains(where: line.contains) {
+        let allowed = identityReadWhitelist[item.relativePath, default: []].contains(where: line.contains)
+        XCTAssertTrue(
+          allowed,
+          "Identity read outside explicit diagnostics/value-boundary whitelist at " +
+            "\(item.relativePath):\(offset + 1): \(line)"
+        )
+      }
+    }
+
+    let coreSource = try runnerSource("CameraCore/Connection/CameraCompatibility.swift")
+    XCTAssertFalse(coreSource.contains("CameraModelPredicate"))
+    XCTAssertFalse(coreSource.contains("CameraFirmwareVersion"))
+    XCTAssertFalse(coreSource.contains("CameraFirmwareRange"))
+    XCTAssertFalse(coreSource.contains("modelPredicate"))
+    XCTAssertFalse(coreSource.contains("firmwareRange"))
+    let resolverSource = try XCTUnwrap(
+      coreSource.range(of: "enum CameraConnectionPlanResolver").map {
+        String(coreSource[$0.lowerBound..<coreSource.endIndex])
+      }
+    )
+    XCTAssertFalse(resolverSource.contains("observedIdentity"))
+    XCTAssertFalse(resolverSource.contains("CameraCompatibilityFacts"))
+    let planStart = try XCTUnwrap(coreSource.range(of: "struct CameraConnectionPlan:")?.lowerBound)
+    let planEnd = try XCTUnwrap(
+      coreSource.range(
+        of: "\nenum CameraCompatibilityUnresolvedFact",
+        range: planStart..<coreSource.endIndex
+      )?.lowerBound
+    )
+    let planSource = String(coreSource[planStart..<planEnd])
+    XCTAssertFalse(planSource.contains("CameraCompatibilityFacts"))
+    XCTAssertFalse(planSource.contains("observedIdentity"))
+    XCTAssertFalse(planSource.contains("modelName"))
+    XCTAssertFalse(planSource.contains("firmwareVersion"))
+
+    let bluetoothSource = try runnerSource("CameraVendorBluetoothService.swift")
+    XCTAssertFalse(bluetoothSource.contains("isLikelyFujifilmModelName"))
+    for prefix in ["X-T", "X-H", "X-S", "X-E", "X-PRO", "GFX"] {
+      XCTAssertFalse(bluetoothSource.contains("hasPrefix(\"\(prefix)\")"))
+    }
+  }
+
+  func testFujifilmCompatibilityEnvironmentCannotComposeInvalidPtpDefinition() throws {
+    let baseline = PtpInitStrategyDefinition.currentWireBaseline
+    let invalid = PtpInitStrategyDefinition(
+      id: baseline.id,
+      packetVariants: baseline.packetVariants,
+      ackParser: baseline.ackParser,
+      startupDelaySeconds: baseline.startupDelaySeconds,
+      retryTiming: PtpInitRetryTimingPolicy(
+        perPacketAckTimeoutSeconds: baseline.retryTiming.perPacketAckTimeoutSeconds,
+        reconnectSocketBetweenPacketVariants:
+          baseline.retryTiming.reconnectSocketBetweenPacketVariants,
+        connectionMaxAttempts: 0,
+        connectionRetryBackoff: baseline.retryTiming.connectionRetryBackoff,
+        retryOwner: baseline.retryTiming.retryOwner
+      )
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmCompatibilityEnvironment(
+        compatibilityRegistry: FujifilmCompatibilityEnvironment.production.compatibilityRegistry,
+        strategyRegistry: FujifilmProtocolStrategyRegistry(ptpInitDefinitions: [invalid])
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmProtocolStrategyRegistryError,
+        .invalidDefinition(
+          kind: "PTP INIT",
+          id: baseline.id.rawValue,
+          reason: "connectionMaxAttempts must be greater than zero"
+        )
+      )
+    }
+  }
+
+  func testFujifilmProductionEnvironmentPreservesVerifiedAndFallbackDecisions() {
+    let environment = FujifilmCompatibilityEnvironment.production
+    let fullGattFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+
+    let verified = environment.resolve(protocolFacts: fullGattFacts.protocolFacts)
+    XCTAssertEqual(verified.plan.supportStatus, .verified)
+    XCTAssertEqual(verified.matchedRuleIDs, [.verifiedCurrentProtocolBaseline])
+    XCTAssertEqual(verified.plan.revision, 1)
+
+    let sameProtocolDifferentIdentityFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: fullGattFacts.advertisedServices,
+      discoveredCharacteristics: fullGattFacts.discoveredCharacteristics,
+      modelName: "X-M5",
+      firmwareVersion: nil
+    )
+    let sameProtocolDifferentIdentity = environment.resolve(
+      protocolFacts: sameProtocolDifferentIdentityFacts.protocolFacts
+    )
+    XCTAssertEqual(sameProtocolDifferentIdentity.plan.supportStatus, .verified)
+    XCTAssertEqual(sameProtocolDifferentIdentity.plan.ptpInitStrategy, .vendorLegacyCurrentBaseline)
+    XCTAssertEqual(sameProtocolDifferentIdentity.decisionTrace, verified.decisionTrace)
+
+    let preGatt = environment.resolve(protocolFacts: fullGattFacts.protocolFacts.beforeGattDiscovery)
+    XCTAssertEqual(preGatt.plan.supportStatus, .experimental)
+    XCTAssertEqual(preGatt.plan.activationStrategy, .currentBaseline)
+    XCTAssertEqual(preGatt.plan.ptpInitStrategy, .unsupported)
+    XCTAssertEqual(
+      preGatt.decisionTrace,
+      [
+        "rejected=verified-store-not-available-recovery reasons=required-characteristics,response-predicate",
+        "rejected=verified-red-current-protocol-baseline reasons=required-characteristics",
+        "experimental-fallback=red-family-current-ble-only",
+      ]
+    )
+
+    let unknown = environment.resolve(protocolFacts: .unknown)
+    XCTAssertEqual(unknown.plan.supportStatus, .unsupported)
+    XCTAssertEqual(unknown.confidence, .none)
+  }
+
+  func testGalleryLoaderUsesOneAtomicFujifilmCompatibilityEnvironment() throws {
+    let source = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+
+    XCTAssertTrue(source.contains("private let compatibilityEnvironment: FujifilmCompatibilityEnvironment"))
+    XCTAssertTrue(source.contains("compatibilityEnvironment: FujifilmCompatibilityEnvironment = .production"))
+    XCTAssertTrue(source.contains("let attemptEnvironment: FujifilmCompatibilityEnvironment"))
+    XCTAssertTrue(source.contains("environment: attemptEnvironment"))
+    XCTAssertTrue(source.contains("attemptEnvironment: attemptEnvironment"))
+    XCTAssertTrue(source.contains("attemptEnvironment.resolve("))
+    XCTAssertTrue(source.contains("compatibilityEnvironment.addingCompatibilityLabCandidate("))
+    XCTAssertFalse(source.contains("registry: .bundledCurrent"))
+    XCTAssertFalse(source.contains("strategyRegistry: FujifilmProtocolStrategyRegistry"))
+  }
+
+  func testCameraCompatibilityResolverUsesProtocolFactsInsteadOfObservedModel() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-M5",
+      firmwareVersion: nil
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .verified)
+    XCTAssertEqual(decision.plan.ptpInitStrategy, .vendorLegacyCurrentBaseline)
+    XCTAssertEqual(decision.plan.negotiationStrategy, .notRequiredCurrentBaseline)
+    XCTAssertEqual(decision.plan.galleryBootstrapStrategy, .currentVerifiedBaseline)
+    XCTAssertEqual(decision.plan.initialCatalogStrategy, .currentVerifiedBaseline)
+    XCTAssertEqual(decision.matchedRuleIDs, [.verifiedCurrentProtocolBaseline])
+    XCTAssertFalse(decision.decisionTrace.joined().contains("X-M5"))
+    XCTAssertTrue(FujifilmCompatibilityEnvironment.production.compatibilityRegistry.rules.allSatisfy { $0.supportStatus == .verified })
+    XCTAssertFalse(decision.decisionTrace.joined().contains("D226"))
+    XCTAssertFalse(decision.decisionTrace.joined().contains("standardPtpIp"))
+  }
+
+  func testCameraCompatibilityResolverRejectsUnknownFamilyWithoutRequiredGattFacts() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: nil,
+      advertisedServices: [],
+      discoveredCharacteristics: [],
+      modelName: "X-E5",
+      firmwareVersion: nil
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .unsupported)
+    XCTAssertEqual(decision.plan.ptpInitStrategy, .unsupported)
+    XCTAssertTrue(decision.unresolvedFacts.contains(.compatibilityFamily))
+    XCTAssertTrue(decision.unresolvedFacts.contains(.requiredGattCapabilities))
+    XCTAssertTrue(decision.matchedRuleIDs.isEmpty)
+  }
+
+  func testCameraConnectionPlanIsAnImmutableSessionValue() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: "4.20"
+    )
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+
+    XCTAssertEqual(decision.plan.revision, 1)
+    XCTAssertEqual(decision.plan.protocolFacts, facts.protocolFacts)
+    XCTAssertEqual(decision.plan.registryVersion, FujifilmCompatibilityEnvironment.production.compatibilityRegistry.version)
+  }
+
+  func testCameraConnectionTerminalOrderStopsAtGallerySessionPrepared() {
+    XCTAssertEqual(
+      IOSCameraConnectionStep.officialGalleryOrder,
+      [
+        .reconnectPairedBle,
+        .transferAuthorization,
+        .activateCameraWifi,
+        .waitCameraWifiReady,
+        .joinCameraWifi,
+        .ptpTransportConnected,
+        .ptpInitAcknowledged,
+        .ptpSessionOpened,
+        .functionNegotiated,
+        .gallerySessionPrepared,
+      ]
+    )
+    XCTAssertFalse(IOSCameraConnectionStep.officialGalleryOrder.map(\.rawValue).contains("loadGallery"))
+    XCTAssertFalse(IOSCameraConnectionStep.officialGalleryOrder.map(\.rawValue).contains("confirmGalleryMode"))
+  }
+
+  func testCameraConnectionExecutionStateOwnsCompletedBarriersAndFirstFailure() throws {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let plan = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    ).plan
+    let state = CameraConnectionExecutionState(plan: plan)
+
+    XCTAssertEqual(
+      try state.record(
+        step: .reconnectPairedBle,
+        evidence: .bleIdentityVerified(cameraID: "12345678_X-T5")
+      ),
+      .transferAuthorization
+    )
+    XCTAssertEqual(state.completedSteps, [.reconnectPairedBle])
+    XCTAssertEqual(
+      state.evidence(for: .reconnectPairedBle),
+      .bleIdentityVerified(cameraID: "12345678_X-T5")
+    )
+
+    let failure = IOSCameraConnectionIssue(
+      step: .ptpInitAcknowledged,
+      reason: "missing INIT ACK"
+    )
+    state.recordFailure(failure)
+    state.recordFailure(
+      IOSCameraConnectionIssue(step: .ptpSessionOpened, reason: "must not replace first failure")
+    )
+    XCTAssertEqual(state.firstFailure, failure)
+    XCTAssertEqual(state.plan, plan)
+  }
+
+  func testCameraConnectionExecutionStateRejectsPtpInitEvidenceFromAnotherPlanStrategy() {
+    let plan = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(plan: plan)
+
+    XCTAssertThrowsError(
+      try state.decideAdvance(
+        from: .ptpInitAcknowledged,
+        with: .ptpInitAcknowledged(
+          strategy: PtpInitStrategyID(rawValue: "experimental-x-e5-init"),
+          connectionNumber: 1,
+          transport: .cameraVendorLegacy
+        )
+      )
+    )
+  }
+
+  func testCameraConnectionExecutionStateAcceptsStandardPtpIpEvidenceForMatchingStrategy() throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let standardStrategy = PtpInitStrategyID(rawValue: "synthetic-standard-ptp-ip")
+    let plan = CameraConnectionPlan(
+      id: baseline.id,
+      revision: baseline.revision,
+      registryVersion: baseline.registryVersion,
+      supportStatus: baseline.supportStatus,
+      protocolFacts: baseline.protocolFacts,
+      pairingStrategy: baseline.pairingStrategy,
+      activationStrategy: baseline.activationStrategy,
+      ptpInitStrategy: standardStrategy,
+      negotiationStrategy: baseline.negotiationStrategy,
+      galleryBootstrapStrategy: baseline.galleryBootstrapStrategy,
+      initialCatalogStrategy: baseline.initialCatalogStrategy
+    )
+    let connectionSessionID = UUID()
+    let state = CameraConnectionExecutionState(
+      connectionSessionID: connectionSessionID,
+      plan: plan,
+      initialConfirmedSteps: IOSCameraConnectionStep.officialGalleryOrderPrefix(
+        through: .ptpTransportConnected
+      )
+    )
+    let event = CameraConnectionBarrierEvent(
+      connectionSessionID: connectionSessionID,
+      planVersion: plan.version,
+      step: .ptpInitAcknowledged,
+      evidence: .ptpInitAcknowledged(
+        strategy: standardStrategy,
+        connectionNumber: 7,
+        transport: .standardPtpIp
+      )
+    )
+
+    XCTAssertEqual(try state.record(event), .ptpSessionOpened)
+  }
+
+  func testLoaderUsesOneExecutionStateAndOneOrchestratorForWholeConnection() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorGalleryMainlineSessionLoader.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+
+    XCTAssertEqual(source.components(separatedBy: "CameraConnectionExecutionState(").count - 1, 1)
+    XCTAssertEqual(source.components(separatedBy: "CameraConnectionOrchestrator(").count - 1, 1)
+    XCTAssertFalse(source.contains("routeExecutionState"))
+    XCTAssertFalse(source.contains("routeCoordinator"))
+  }
+
+  func testFujifilmProtocolEngineReportsActualPtpBarrierProgress() throws {
+    let engineURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let sessionURL = engineURL
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("CameraVendorPtpSession.swift")
+    let engineSource = try String(contentsOf: engineURL, encoding: .utf8)
+    let sessionSource = try String(contentsOf: sessionURL, encoding: .utf8)
+
+    XCTAssertTrue(engineSource.contains("onBarrierProgress"))
+    XCTAssertTrue(sessionSource.contains("progressHandler"))
+    XCTAssertFalse(engineSource.contains("let evidence: [IOSCameraConnectionStep: IOSCameraConnectionStepEvidence]"))
+  }
+
+  func testCompatibilityRegistryRejectsDecodedExperimentalRules() throws {
+    let encoded = try JSONEncoder().encode(FujifilmCompatibilityEnvironment.production.compatibilityRegistry)
+    let verified = Data("\"verified\"".utf8)
+    let experimental = Data("\"experimental\"".utf8)
+    let range = try XCTUnwrap(encoded.range(of: verified))
+    var invalid = encoded
+    invalid.replaceSubrange(range, with: experimental)
+
+    XCTAssertThrowsError(try JSONDecoder().decode(CameraCompatibilityRegistry.self, from: invalid))
+  }
+
+  func testConnectionFlowStateStopsAtGallerySessionPreparedUntilCatalogRuntime() throws {
+    let coordinatorURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraCore/Orchestration/CameraConnectFlowCoordinator.swift")
+    let runtimeURL = coordinatorURL
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("CameraSessionRuntime.swift")
+    let coordinatorSource = try String(contentsOf: coordinatorURL, encoding: .utf8)
+    let runtimeSource = try String(contentsOf: runtimeURL, encoding: .utf8)
+
+    XCTAssertTrue(coordinatorSource.contains("case gallerySessionPrepared(IOSCameraGallerySession)"))
+    XCTAssertFalse(coordinatorSource.contains("case galleryReady(IOSCameraGallerySession)"))
+    XCTAssertTrue(runtimeSource.contains("case sessionPrepared"))
+    XCTAssertTrue(runtimeSource.contains("installCatalogPresentation"))
+  }
+
+  func testCameraConnectionOrchestratorIsTheOnlyOrderedConnectionOwner() async throws {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let plan = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    ).plan
+    let state = CameraConnectionExecutionState(plan: plan)
+    let wifiCredential = try XCTUnwrap(
+      IOSCameraWifiCredential.official(
+        ssid: "FUJIFILM-X-T5-003B",
+        passphrase: "camera-secret",
+        bssid: nil,
+        source: .bleHandshake
+      )
+    )
+    var context = IOSCameraConnectionContext(cameraID: "12345678_X-T5")
+    context.compatibilityFacts = facts
+    context.connectionPlan = plan
+
+    let evidenceByStep: [IOSCameraConnectionStep: IOSCameraConnectionStepEvidence] = [
+      .reconnectPairedBle: .bleIdentityVerified(cameraID: context.cameraID),
+      .transferAuthorization: .officialWifiCredential(wifiCredential),
+      .activateCameraWifi: .cameraWifiActivationAcknowledged,
+      .waitCameraWifiReady: .cameraWifiReady,
+      .joinCameraWifi: .joinedCameraWifi(ssid: wifiCredential.ssid),
+      .ptpTransportConnected: .ptpTransportConnected(host: "192.168.0.1", port: 55740),
+      .ptpInitAcknowledged: .ptpInitAcknowledged(
+        strategy: .vendorLegacyCurrentBaseline,
+        connectionNumber: 1,
+        transport: .cameraVendorLegacy
+      ),
+      .ptpSessionOpened: .ptpSessionOpened(sessionID: "ptp-session"),
+      .functionNegotiated: .functionNegotiated(
+        planID: plan.id,
+        strategy: .notRequiredCurrentBaseline
+      ),
+      .gallerySessionPrepared: .gallerySessionPrepared(
+        planID: plan.id,
+        strategy: .currentVerifiedBaseline
+      ),
+    ]
+    let runners = IOSCameraConnectionStep.officialGalleryOrder.map { step in
+      IOSCameraConnectionStepRunner(step: step) { stepContext in
+        IOSCameraConnectionStepExecution(
+          context: stepContext,
+          evidence: try XCTUnwrap(evidenceByStep[step])
+        )
+      }
+    }
+    let orchestrator = CameraConnectionOrchestrator(
+      executionState: state,
+      runners: runners
+    )
+
+    _ = try await orchestrator.connect(context: context)
+
+    XCTAssertEqual(orchestrator.confirmedSteps(), IOSCameraConnectionStep.officialGalleryOrder)
+    XCTAssertNil(state.firstFailure)
+    XCTAssertEqual(state.completedSteps.last, .gallerySessionPrepared)
+  }
+
+  func testFujifilmProtocolEngineBindsOnePlanToOneSession() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertTrue(source.contains("final class FujifilmCameraSession"))
+    XCTAssertTrue(source.contains("func bind(plan: CameraConnectionPlan)"))
+    XCTAssertTrue(source.contains("planRevision"))
+    XCTAssertTrue(source.contains("facts"))
+
+    let plan = makeTestCameraConnectionPlan()
+    let engine = FujifilmProtocolEngine(galleryService: CameraVendorRealtimeGalleryService())
+    try engine.bind(plan: plan)
+    XCTAssertEqual(engine.boundPlan, plan)
+    XCTAssertNoThrow(try engine.bind(plan: plan))
+
+    let otherFacts = plan.protocolFacts.updating(
+      successfulInitStrategy: .vendorLegacyCurrentBaseline,
+      operationTransport: .cameraVendorLegacy
+    )
+    let otherPlan = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: otherFacts
+    ).plan
+    XCTAssertThrowsError(try engine.bind(plan: otherPlan))
+  }
+
+  func testStrategySnapshotBindLogsPlanRevisionStageIDAndDeterministicFingerprint() throws {
+    let base = makeTestCameraConnectionPlan()
+    let protocolFacts = base.protocolFacts.updating(
+      successfulInitStrategy: .vendorLegacyCurrentBaseline,
+      operationTransport: .cameraVendorLegacy
+    )
+    let plan = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: protocolFacts
+    ).plan
+    let snapshot = try FujifilmCompatibilityEnvironment.production.strategyRegistry.snapshot(
+      for: plan
+    )
+
+    func bindDiagnostics() throws -> [String] {
+      let service = CameraVendorRealtimeGalleryService()
+      var diagnostics: [String] = []
+      service.diagnosticHandler = { diagnostics.append($0) }
+      try service.bindConnectionPlan(plan, strategySnapshot: snapshot)
+      return diagnostics.filter { $0.contains("[OBS] CAMERA_STRATEGY_BIND") }
+    }
+
+    let first = try bindDiagnostics()
+    let second = try bindDiagnostics()
+    XCTAssertEqual(first, second)
+    XCTAssertEqual(first.count, 5)
+
+    let expectedStages = [
+      ("activation", plan.activationStrategy.rawValue),
+      ("ptpInit", plan.ptpInitStrategy.rawValue),
+      ("negotiation", plan.negotiationStrategy.rawValue),
+      ("galleryBootstrap", plan.galleryBootstrapStrategy.rawValue),
+      ("initialCatalog", plan.initialCatalogStrategy.rawValue),
+    ]
+    for (stage, strategyID) in expectedStages {
+      let line = try XCTUnwrap(first.first { $0.contains("stage=\(stage)") })
+      XCTAssertTrue(line.contains("planID=\(plan.id.rawValue)"))
+      XCTAssertTrue(line.contains("revision=\(plan.revision)"))
+      XCTAssertTrue(line.contains("strategyID=\(strategyID)"))
+      XCTAssertNotNil(line.range(of: #"fingerprint=[0-9a-f]{16}"#, options: .regularExpression))
+    }
+  }
+
+  func testCurrentPtpInitStrategyPreservesExistingAttemptOrderAndPackets() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertTrue(source.contains("ptpInitDefinition: PtpInitStrategyDefinition,"))
+    XCTAssertTrue(source.contains("CameraVendorOfficialGalleryPtpInitPolicy.initAttempts"))
+    XCTAssertTrue(source.contains("packetVariants: strategy.packetVariants"))
+    XCTAssertTrue(source.contains("ackParser: strategy.ackParser"))
+
+    let definition = try CameraVendorPtpStrategyDispatcher.ptpInitDefinition(
+      for: .vendorLegacyCurrentBaseline
+    )
+    XCTAssertEqual(
+      definition.packetVariants,
+      [.vendorLegacyWithClientIPv4Guid, .vendorLegacyWithoutClientIPv4]
+    )
+    XCTAssertEqual(definition.ackParser, .currentLegacyTypeAndConnectionNumber)
+    XCTAssertEqual(
+      definition.retryTiming.perPacketAckTimeoutSeconds,
+      CameraVendorOfficialGalleryPtpInitPolicy.initAckTimeoutSeconds
+    )
+    let attempts = CameraVendorOfficialGalleryPtpInitPolicy.initAttempts(
+      packetVariants: definition.packetVariants,
+      clientName: "CamTransfer-iOS",
+      clientIP: "192.168.0.2",
+      timeout: definition.retryTiming.perPacketAckTimeoutSeconds
+    )
+    XCTAssertEqual(
+      attempts.map(\.name),
+      ["CameraVendor legacy + client IP GUID", "CameraVendor legacy"]
+    )
+  }
+
+  func testUnregisteredPtpInitStrategyCannotFallThroughToBaseline() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertTrue(source.contains("validatePtpInitStrategy"))
+    let methodStart = try XCTUnwrap(
+      source.range(of: "func connectTransportAndOpenSession(")?.lowerBound
+    )
+    let methodEnd = try XCTUnwrap(
+      source.range(of: "\n  func negotiateGalleryFunction(", range: methodStart..<source.endIndex)?.lowerBound
+    )
+    let method = String(source[methodStart..<methodEnd])
+    XCTAssertTrue(method.contains("ptpInitDefinition: PtpInitStrategyDefinition,"))
+    XCTAssertFalse(method.contains("ptpInitStrategy: PtpInitStrategyID"))
+    XCTAssertFalse(method.contains("CameraVendorPtpStrategyDispatcher.ptpInitDefinition("))
+    XCTAssertThrowsError(
+      try CameraVendorPtpStrategyDispatcher.ptpInitDefinition(
+        for: PtpInitStrategyID(rawValue: "unregistered-test-strategy")
+      )
+    )
+  }
+
+  func testPtpSessionExecutorsRequireExplicitBoundDefinitions() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+
+    XCTAssertFalse(source.contains("func connect(\n"))
+    XCTAssertFalse(source.contains("ptpInitDefinition: PtpInitStrategyDefinition?"))
+    XCTAssertFalse(source.contains("?? CameraVendorPtpStrategyDispatcher.ptpInitDefinition"))
+    XCTAssertFalse(source.contains("func negotiateGalleryFunction(\n    strategy"))
+    XCTAssertFalse(source.contains("func prepareGallerySession(\n    strategy"))
+    XCTAssertTrue(source.contains("ptpInitDefinition: PtpInitStrategyDefinition,"))
+  }
+
+  func testCurrentGalleryBootstrapStrategyPreservesExistingHandshakeOwner() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorPtpSession.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertEqual(
+      try FujifilmCompatibilityEnvironment.production.strategyRegistry.galleryBootstrapDefinition(
+        for: .currentVerifiedBaseline
+      ).action,
+      .currentLegacyReferenceAppGalleryMode
+    )
+    XCTAssertTrue(source.contains("FujifilmGalleryBootstrapStrategyExecutor.execute("))
+    XCTAssertTrue(source.contains("definition: definition"))
+    XCTAssertEqual(
+      GalleryBootstrapStrategyDefinition.currentWireBaseline.completionPredicate,
+      .legacyReferenceAppGalleryModeConfirmed
+    )
+    XCTAssertTrue(source.contains("confirmCameraVendorLegacyReferenceAppGalleryMode()"))
+    XCTAssertTrue(source.contains("didConfirmGalleryMode = true"))
+  }
+
+  func testGalleryBootstrapDefinitionControlsCompletionPredicate() throws {
+    let baseline = GalleryBootstrapStrategyDefinition.currentWireBaseline
+    let unsatisfied = GalleryBootstrapStrategyDefinition(
+      id: GalleryBootstrapStrategyID(rawValue: "unsatisfied-bootstrap"),
+      action: baseline.action,
+      completionPredicate: .standardGalleryHandshakeCompleted
+    )
+    var actionCount = 0
+
+    XCTAssertThrowsError(
+      try FujifilmGalleryBootstrapStrategyExecutor.execute(
+        definition: unsatisfied,
+        performCurrentLegacyReferenceAppGalleryMode: {
+          actionCount += 1
+        }
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmGalleryBootstrapStrategyExecutorError,
+        .completionPredicateNotSatisfied(
+          strategyID: unsatisfied.id,
+          predicate: .standardGalleryHandshakeCompleted
+        )
+      )
+    }
+    XCTAssertEqual(actionCount, 1)
+  }
+
+  func testGalleryBootstrapRegistryRejectsUnsatisfiableCompletionPredicate() throws {
+    let baseline = GalleryBootstrapStrategyDefinition.currentWireBaseline
+    let invalid = GalleryBootstrapStrategyDefinition(
+      id: GalleryBootstrapStrategyID(rawValue: "invalid-bootstrap-predicate"),
+      action: .currentLegacyReferenceAppGalleryMode,
+      completionPredicate: .standardGalleryHandshakeCompleted
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmProtocolStrategyRegistry(
+        galleryBootstrapDefinitions: [baseline, invalid]
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmProtocolStrategyRegistryError,
+        .invalidDefinition(
+          kind: "gallery bootstrap",
+          id: invalid.id.rawValue,
+          reason: "completion predicate is not satisfiable by the selected action"
+        )
+      )
+    }
+  }
+
+  func testCurrentInitialCatalogStrategyCallsExistingCatalogRuntimeOnce() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorRealtimeGalleryService.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertEqual(
+      try FujifilmCompatibilityEnvironment.production.strategyRegistry.initialCatalogDefinition(
+        for: .currentVerifiedBaseline
+      ).action,
+      .directSpecifiedCatalog
+    )
+    XCTAssertTrue(source.contains("ptpRuntime.fetchInitialCameraCatalog("))
+    XCTAssertTrue(source.contains("definition: initialCatalogDefinition"))
+    XCTAssertFalse(source.contains("switch activeConnectionPlan.initialCatalogStrategy"))
+  }
+
+  func testVerifiedStrategyRegistryReusesTypedActionsForNonBaselineAliases() throws {
+    let negotiationAlias = SessionNegotiationStrategyDefinition(
+      id: SessionNegotiationStrategyID(rawValue: "verified-negotiation-alias"),
+      action: .notRequired,
+      inspectionAction: .noFacts
+    )
+    let bootstrapAlias = GalleryBootstrapStrategyDefinition(
+      id: GalleryBootstrapStrategyID(rawValue: "verified-bootstrap-alias"),
+      action: .currentLegacyReferenceAppGalleryMode,
+      completionPredicate: .legacyReferenceAppGalleryModeConfirmed
+    )
+    let catalogAlias = InitialCatalogStrategyDefinition(
+      id: InitialCatalogStrategyID(rawValue: "verified-catalog-alias"),
+      action: .directSpecifiedCatalog
+    )
+
+    let registry = try FujifilmProtocolStrategyRegistry(
+      negotiationDefinitions: [.currentWireBaseline, negotiationAlias],
+      galleryBootstrapDefinitions: [.currentWireBaseline, bootstrapAlias],
+      initialCatalogDefinitions: [.currentWireBaseline, catalogAlias]
+    )
+
+    XCTAssertEqual(
+      try registry.sessionNegotiationDefinition(for: negotiationAlias.id).action,
+      try registry.sessionNegotiationDefinition(for: .notRequiredCurrentBaseline).action
+    )
+    XCTAssertEqual(
+      try registry.galleryBootstrapDefinition(for: bootstrapAlias.id).action,
+      try registry.galleryBootstrapDefinition(for: .currentVerifiedBaseline).action
+    )
+    XCTAssertEqual(
+      try registry.initialCatalogDefinition(for: catalogAlias.id).action,
+      try registry.initialCatalogDefinition(for: .currentVerifiedBaseline).action
+    )
+
+    var negotiationActionCount = 0
+    FujifilmSessionNegotiationStrategyExecutor.execute(
+      definition: try registry.sessionNegotiationDefinition(for: negotiationAlias.id),
+      performNotRequired: {
+        negotiationActionCount += 1
+      }
+    )
+    var bootstrapActionCount = 0
+    _ = try FujifilmGalleryBootstrapStrategyExecutor.execute(
+      definition: try registry.galleryBootstrapDefinition(for: bootstrapAlias.id),
+      performCurrentLegacyReferenceAppGalleryMode: {
+        bootstrapActionCount += 1
+      }
+    )
+    var catalogFetchCount = 0
+    var catalogRecoveryCount = 0
+    _ = try FujifilmInitialCatalogStrategyExecutor.execute(
+      definition: try registry.initialCatalogDefinition(for: catalogAlias.id),
+      fetch: {
+        catalogFetchCount += 1
+        return CameraVendorCatalogSnapshot(dateGroups: [], orderedHandles: [], items: [])
+      },
+      recover: {
+        catalogRecoveryCount += 1
+      }
+    )
+
+    XCTAssertEqual(negotiationActionCount, 1)
+    XCTAssertEqual(bootstrapActionCount, 1)
+    XCTAssertEqual(catalogFetchCount, 1)
+    XCTAssertEqual(catalogRecoveryCount, 0)
+  }
+
+  func testProtocolStrategyRegistryRejectsUnverifiedDefinitions() {
+    let experimental = InitialCatalogStrategyDefinition(
+      id: InitialCatalogStrategyID(rawValue: "experimental-catalog"),
+      action: .directSpecifiedCatalog,
+      supportStatus: .experimental
+    )
+
+    XCTAssertThrowsError(
+      try FujifilmProtocolStrategyRegistry(initialCatalogDefinitions: [experimental])
+    ) { error in
+      XCTAssertEqual(
+        error as? FujifilmProtocolStrategyRegistryError,
+        .unverified(kind: "initial Catalog", id: experimental.id.rawValue)
+      )
+    }
+  }
+
+  func testProtocolStrategyRegistryRejectsInvalidActivationDefinitions() {
+    let baseline = ActivationStrategyDefinition.currentWireBaseline
+
+    func definition(
+      id: String,
+      writeSteps: [ActivationWriteStepDefinition]? = nil,
+      trackedStatusCharacteristicUUIDStrings: [String]? = nil,
+      acknowledgementTimeoutSeconds: TimeInterval? = nil,
+      responseProgressTimeoutSeconds: TimeInterval? = nil,
+      maxAttempts: Int? = nil,
+      retryOwner: CameraConnectionRetryOwner? = nil
+    ) -> ActivationStrategyDefinition {
+      ActivationStrategyDefinition(
+        id: ActivationStrategyID(rawValue: id),
+        writeSteps: writeSteps ?? baseline.writeSteps,
+        trackedStatusCharacteristicUUIDStrings:
+          trackedStatusCharacteristicUUIDStrings
+            ?? baseline.trackedStatusCharacteristicUUIDStrings,
+        completionPredicate: baseline.completionPredicate,
+        retryTiming: ActivationRetryTimingPolicy(
+          acknowledgementTimeoutSeconds:
+            acknowledgementTimeoutSeconds
+              ?? baseline.retryTiming.acknowledgementTimeoutSeconds,
+          responseProgressTimeoutSeconds:
+            responseProgressTimeoutSeconds
+              ?? baseline.retryTiming.responseProgressTimeoutSeconds,
+          maxAttempts: maxAttempts ?? baseline.retryTiming.maxAttempts,
+          retryOwner: retryOwner ?? baseline.retryTiming.retryOwner
+        ),
+        wifiHandoffPolicy: baseline.wifiHandoffPolicy
+      )
+    }
+
+    func assertInvalid(
+      _ invalid: ActivationStrategyDefinition,
+      reason: String,
+      file: StaticString = #filePath,
+      line: UInt = #line
+    ) {
+      XCTAssertThrowsError(
+        try FujifilmProtocolStrategyRegistry(activationDefinitions: [invalid]),
+        file: file,
+        line: line
+      ) { error in
+        XCTAssertEqual(
+          error as? FujifilmProtocolStrategyRegistryError,
+          .invalidDefinition(
+            kind: "activation",
+            id: invalid.id.rawValue,
+            reason: reason
+          ),
+          file: file,
+          line: line
+        )
+      }
+    }
+
+    assertInvalid(
+      definition(id: "activation-empty-writes", writeSteps: []),
+      reason: "writeSteps must not be empty"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-duplicate-role",
+        writeSteps: baseline.writeSteps + [baseline.writeSteps[0]]
+      ),
+      reason: "write step roles must be unique"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-missing-role",
+        writeSteps: baseline.writeSteps.filter { $0.role != .imageTransferSettingExtended }
+      ),
+      reason: "writeSteps must contain every required role"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-missing-launch",
+        writeSteps: baseline.writeSteps.filter { $0.role != .launchRequest }
+      ),
+      reason: "writeSteps must contain exactly one launchRequest step"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-empty-uuid",
+        writeSteps: [
+          ActivationWriteStepDefinition(
+            role: baseline.writeSteps[0].role,
+            characteristicUUIDString: "   ",
+            payload: baseline.writeSteps[0].payload
+          ),
+        ] + Array(baseline.writeSteps.dropFirst())
+      ),
+      reason: "write step characteristic UUIDs must not be empty"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-duplicate-uuid",
+        writeSteps: [
+          baseline.writeSteps[0],
+          ActivationWriteStepDefinition(
+            role: baseline.writeSteps[1].role,
+            characteristicUUIDString: baseline.writeSteps[0].characteristicUUIDString,
+            payload: baseline.writeSteps[1].payload
+          ),
+        ] + Array(baseline.writeSteps.dropFirst(2))
+      ),
+      reason: "write step characteristic UUIDs must be unique"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-empty-tracked-status",
+        trackedStatusCharacteristicUUIDStrings: []
+      ),
+      reason: "tracked status characteristic UUIDs must not be empty"
+    )
+    assertInvalid(
+      definition(
+        id: "activation-unmatchable-tracked-status",
+        trackedStatusCharacteristicUUIDStrings: ["UNMATCHABLE"]
+      ),
+      reason: "completion predicate is not matchable by tracked status characteristics"
+    )
+    for timeout in [0, -1, .infinity, .nan] {
+      assertInvalid(
+        definition(
+          id: "activation-invalid-ack-timeout-\(timeout)",
+          acknowledgementTimeoutSeconds: timeout
+        ),
+        reason: "acknowledgementTimeoutSeconds must be finite and greater than zero"
+      )
+      assertInvalid(
+        definition(
+          id: "activation-invalid-progress-timeout-\(timeout)",
+          responseProgressTimeoutSeconds: timeout
+        ),
+        reason: "responseProgressTimeoutSeconds must be finite and greater than zero"
+      )
+    }
+    for attempts in [0, -1] {
+      assertInvalid(
+        definition(id: "activation-invalid-attempts-\(attempts)", maxAttempts: attempts),
+        reason: "maxAttempts must be greater than zero"
+      )
+    }
+    assertInvalid(
+      definition(
+        id: "activation-unsupported-retry-owner",
+        maxAttempts: 2,
+        retryOwner: .protocolEngine
+      ),
+      reason: "retryOwner must be activationStrategy"
+    )
+  }
+
+  func testProtocolStrategyRegistryRejectsNonPositivePtpInitConnectionAttempts() {
+    for connectionMaxAttempts in [0, -1] {
+      let invalid = PtpInitStrategyDefinition(
+        id: PtpInitStrategyID(rawValue: "invalid-attempts-\(connectionMaxAttempts)"),
+        packetVariants: PtpInitStrategyDefinition.currentWireBaseline.packetVariants,
+        ackParser: PtpInitStrategyDefinition.currentWireBaseline.ackParser,
+        startupDelaySeconds: 0,
+        retryTiming: PtpInitRetryTimingPolicy(
+          perPacketAckTimeoutSeconds:
+            PtpInitStrategyDefinition.currentWireBaseline.retryTiming.perPacketAckTimeoutSeconds,
+          reconnectSocketBetweenPacketVariants: true,
+          connectionMaxAttempts: connectionMaxAttempts,
+          connectionRetryBackoff: .currentLinearHalfSecond,
+          retryOwner: .ptpInitStrategy
+        )
+      )
+
+      XCTAssertThrowsError(
+        try FujifilmProtocolStrategyRegistry(ptpInitDefinitions: [invalid])
+      ) { error in
+        XCTAssertEqual(
+          error as? FujifilmProtocolStrategyRegistryError,
+          .invalidDefinition(
+            kind: "PTP INIT",
+            id: invalid.id.rawValue,
+            reason: "connectionMaxAttempts must be greater than zero"
+          )
+        )
+      }
+    }
+  }
+
+  func testProtocolStrategyRegistryRejectsInvalidPtpInitWireTiming() {
+    let baseline = PtpInitStrategyDefinition.currentWireBaseline
+
+    func definition(
+      id: String,
+      packetVariants: [PtpInitPacketVariantID] = PtpInitStrategyDefinition.currentWireBaseline.packetVariants,
+      startupDelaySeconds: TimeInterval = PtpInitStrategyDefinition.currentWireBaseline.startupDelaySeconds,
+      ackTimeoutSeconds: TimeInterval = PtpInitStrategyDefinition.currentWireBaseline.retryTiming.perPacketAckTimeoutSeconds
+    ) -> PtpInitStrategyDefinition {
+      PtpInitStrategyDefinition(
+        id: PtpInitStrategyID(rawValue: id),
+        packetVariants: packetVariants,
+        ackParser: baseline.ackParser,
+        startupDelaySeconds: startupDelaySeconds,
+        retryTiming: PtpInitRetryTimingPolicy(
+          perPacketAckTimeoutSeconds: ackTimeoutSeconds,
+          reconnectSocketBetweenPacketVariants:
+            baseline.retryTiming.reconnectSocketBetweenPacketVariants,
+          connectionMaxAttempts: baseline.retryTiming.connectionMaxAttempts,
+          connectionRetryBackoff: baseline.retryTiming.connectionRetryBackoff,
+          retryOwner: baseline.retryTiming.retryOwner
+        )
+      )
+    }
+
+    func assertInvalid(
+      _ invalid: PtpInitStrategyDefinition,
+      reason: String,
+      file: StaticString = #filePath,
+      line: UInt = #line
+    ) {
+      XCTAssertThrowsError(
+        try FujifilmProtocolStrategyRegistry(ptpInitDefinitions: [invalid]),
+        file: file,
+        line: line
+      ) { error in
+        XCTAssertEqual(
+          error as? FujifilmProtocolStrategyRegistryError,
+          .invalidDefinition(kind: "PTP INIT", id: invalid.id.rawValue, reason: reason),
+          file: file,
+          line: line
+        )
+      }
+    }
+
+    assertInvalid(
+      definition(id: "empty-packets", packetVariants: []),
+      reason: "packetVariants must not be empty"
+    )
+    for delay in [-1, .infinity, .nan] {
+      assertInvalid(
+        definition(id: "invalid-delay-\(delay)", startupDelaySeconds: delay),
+        reason: "startupDelaySeconds must be finite and non-negative"
+      )
+    }
+    for timeout in [0, -1, .infinity, .nan] {
+      assertInvalid(
+        definition(id: "invalid-timeout-\(timeout)", ackTimeoutSeconds: timeout),
+        reason: "perPacketAckTimeoutSeconds must be finite and greater than zero"
+      )
+    }
+  }
+
+  func testUnknownStrategyIDsFailBeforeSessionRuntimeOrWireExecution() throws {
+    let facts = makeTestCameraConnectionPlan().protocolFacts
+    let base = makeTestCameraConnectionPlan()
+    let unknowns: [CameraConnectionPlan] = [
+      CameraConnectionPlan(
+        id: base.id,
+        revision: base.revision,
+        registryVersion: base.registryVersion,
+        supportStatus: base.supportStatus,
+        protocolFacts: facts,
+        pairingStrategy: base.pairingStrategy,
+        activationStrategy: base.activationStrategy,
+        ptpInitStrategy: base.ptpInitStrategy,
+        negotiationStrategy: SessionNegotiationStrategyID(rawValue: "unknown-negotiation"),
+        galleryBootstrapStrategy: base.galleryBootstrapStrategy,
+        initialCatalogStrategy: base.initialCatalogStrategy
+      ),
+      CameraConnectionPlan(
+        id: base.id,
+        revision: base.revision,
+        registryVersion: base.registryVersion,
+        supportStatus: base.supportStatus,
+        protocolFacts: facts,
+        pairingStrategy: base.pairingStrategy,
+        activationStrategy: base.activationStrategy,
+        ptpInitStrategy: base.ptpInitStrategy,
+        negotiationStrategy: base.negotiationStrategy,
+        galleryBootstrapStrategy: GalleryBootstrapStrategyID(rawValue: "unknown-bootstrap"),
+        initialCatalogStrategy: base.initialCatalogStrategy
+      ),
+      CameraConnectionPlan(
+        id: base.id,
+        revision: base.revision,
+        registryVersion: base.registryVersion,
+        supportStatus: base.supportStatus,
+        protocolFacts: facts,
+        pairingStrategy: base.pairingStrategy,
+        activationStrategy: base.activationStrategy,
+        ptpInitStrategy: base.ptpInitStrategy,
+        negotiationStrategy: base.negotiationStrategy,
+        galleryBootstrapStrategy: base.galleryBootstrapStrategy,
+        initialCatalogStrategy: InitialCatalogStrategyID(rawValue: "unknown-catalog")
+      ),
+    ]
+
+    for plan in unknowns {
+      let service = CameraVendorRealtimeGalleryService()
+      var serviceBindCount = 0
+      service.connectionPlanBindDidStartForTesting = {
+        serviceBindCount += 1
+      }
+      let engine = FujifilmProtocolEngine(galleryService: service)
+
+      XCTAssertThrowsError(try engine.bind(plan: plan))
+      XCTAssertEqual(serviceBindCount, 0)
+      XCTAssertNil(engine.boundPlan)
+    }
+  }
+
+  func testBaselineInitialCatalogDefinitionPerformsDirectFetchWithoutRecovery() throws {
+    let snapshot = CameraVendorCatalogSnapshot(dateGroups: [], orderedHandles: [], items: [])
+    let definition = try FujifilmCompatibilityEnvironment.production.strategyRegistry.initialCatalogDefinition(
+      for: .currentVerifiedBaseline
+    )
+    XCTAssertEqual(definition.action, .directSpecifiedCatalog)
+
+    var fetchCount = 0
+    var recoveryCount = 0
+    _ = try FujifilmInitialCatalogStrategyExecutor.execute(
+      definition: definition,
+      fetch: {
+        fetchCount += 1
+        return snapshot
+      },
+      recover: {
+        recoveryCount += 1
+      }
+    )
+    XCTAssertEqual(fetchCount, 1)
+    XCTAssertEqual(recoveryCount, 0)
+  }
+
+  func testLoaderUsesFujifilmProtocolEngineAndDoesNotManufactureGalleryReadyEvidence() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorGalleryMainlineSessionLoader.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertTrue(source.contains("FujifilmProtocolEngine"))
+    XCTAssertFalse(source.contains("galleryModeConfirmed"))
+    XCTAssertFalse(source.contains("galleryLoaded"))
+    XCTAssertFalse(source.contains("galleryService.connectGalleryPtp"))
+  }
+
+  func testCompatibilityFactsResetPerBleConnectionAttempt() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("Runner/CameraVendorBluetoothService.swift")
+    let source = try String(contentsOf: url, encoding: .utf8)
+    let start = try XCTUnwrap(source.range(of: "private func prepareConnectionAttempt(")?.lowerBound)
+    let end = try XCTUnwrap(
+      source.range(of: "private func attemptAutoReconnect", range: start..<source.endIndex)?.lowerBound
+    )
+    let body = String(source[start..<end])
+    XCTAssertTrue(body.contains("discoveredFirmwareVersion = nil"))
+    XCTAssertTrue(body.contains("discoveredServiceUUIDStrings = []"))
+  }
+
+  func testCameraCompatibilityResolverResponsePredicateOutranksHigherPriorityFamilyRule() {
+    let familySelection = CameraStrategySelection(
+      pairingStrategy: .currentBaseline,
+      activationStrategy: .currentBaseline,
+      ptpInitStrategy: PtpInitStrategyID(rawValue: "synthetic-family-init"),
+      negotiationStrategy: .notRequiredCurrentBaseline,
+      galleryBootstrapStrategy: .currentVerifiedBaseline,
+      initialCatalogStrategy: .currentVerifiedBaseline
+    )
+    let responseSelection = CameraStrategySelection(
+      pairingStrategy: .currentBaseline,
+      activationStrategy: .currentBaseline,
+      ptpInitStrategy: PtpInitStrategyID(rawValue: "synthetic-response-init"),
+      negotiationStrategy: .notRequiredCurrentBaseline,
+      galleryBootstrapStrategy: .currentVerifiedBaseline,
+      initialCatalogStrategy: .currentVerifiedBaseline
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "response-precedence-test",
+      rules: [
+        CameraCompatibilityRule(
+          id: CameraCompatibilityRuleID(rawValue: "family-high-priority"),
+          priority: 10_000,
+          supportStatus: .verified,
+          compatibilityFamily: .red,
+          requiredServices: [],
+          requiredCharacteristics: [],
+          responsePredicate: nil,
+          selection: familySelection
+        ),
+        CameraCompatibilityRule(
+          id: CameraCompatibilityRuleID(rawValue: "validated-response"),
+          priority: 1,
+          supportStatus: .verified,
+          compatibilityFamily: nil,
+          requiredServices: [],
+          requiredCharacteristics: [],
+          responsePredicate: .operationTransport(.cameraVendorLegacy),
+          selection: responseSelection
+        ),
+      ]
+    )
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [],
+      discoveredCharacteristics: [],
+      modelName: nil,
+      firmwareVersion: nil,
+      successfulInitStrategy: .vendorLegacyCurrentBaseline,
+      operationTransport: .cameraVendorLegacy
+    )
+
+    let decision = CameraConnectionPlanResolver.resolve(
+      protocolFacts: facts.protocolFacts,
+      registry: registry
+    )
+
+    XCTAssertEqual(decision.plan.ptpInitStrategy, responseSelection.ptpInitStrategy)
+    XCTAssertEqual(decision.matchedRuleIDs, [CameraCompatibilityRuleID(rawValue: "validated-response")])
+  }
+
+  func testCameraCompatibilityRuleCannotOverrideMissingGattCapability() {
+    let rule = CameraCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "rule-needs-gatt"),
+      priority: 1_000,
+      supportStatus: .verified,
+      compatibilityFamily: .red,
+      requiredServices: [FujifilmCompatibilityUUID.securePairService],
+      requiredCharacteristics: [
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      responsePredicate: nil,
+      selection: .currentWireBaseline
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "gatt-requirement-test",
+      rules: [rule]
+    )
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+
+    let decision = CameraConnectionPlanResolver.resolve(
+      protocolFacts: facts.protocolFacts,
+      registry: registry
+    )
+
+    XCTAssertFalse(decision.matchedRuleIDs.contains(rule.id))
+    XCTAssertTrue(decision.rejectedRuleIDs.contains(rule.id))
+  }
+
+  func testCameraConnectionPlanRevisionChangesOnlyFutureStagesAndPreservesEvidence() throws {
+    let original = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(plan: original)
+    _ = try state.record(
+      step: .reconnectPairedBle,
+      evidence: .bleIdentityVerified(cameraID: "X-T5")
+    )
+    _ = try state.record(
+      step: .transferAuthorization,
+      evidence: .officialWifiCredential(try XCTUnwrap(
+        IOSCameraWifiCredential.official(
+          ssid: "FUJIFILM-X-T5",
+          passphrase: "secret",
+          bssid: nil,
+          source: .bleHandshake
+        )
+      ))
+    )
+    _ = try state.record(step: .activateCameraWifi, evidence: .cameraWifiActivationAcknowledged)
+    _ = try state.record(step: .waitCameraWifiReady, evidence: .cameraWifiReady)
+    _ = try state.record(step: .joinCameraWifi, evidence: .joinedCameraWifi(ssid: "FUJIFILM-X-T5"))
+    _ = try state.record(
+      step: .ptpTransportConnected,
+      evidence: .ptpTransportConnected(host: "192.168.0.1", port: 55740)
+    )
+    _ = try state.record(
+      step: .ptpInitAcknowledged,
+      evidence: .ptpInitAcknowledged(
+        strategy: original.ptpInitStrategy,
+        connectionNumber: 7,
+        transport: .cameraVendorLegacy
+      )
+    )
+    let revisedFacts = original.protocolFacts.updating(
+      successfulInitStrategy: original.ptpInitStrategy,
+      operationTransport: .cameraVendorLegacy
+    )
+    let candidate = CameraConnectionPlan(
+      id: original.id,
+      revision: original.revision + 1,
+      registryVersion: original.registryVersion,
+      supportStatus: .verified,
+      protocolFacts: revisedFacts,
+      pairingStrategy: PairingStrategyID(rawValue: "must-not-replace-completed-pairing"),
+      activationStrategy: ActivationStrategyID(rawValue: "must-not-replace-completed-activation"),
+      ptpInitStrategy: PtpInitStrategyID(rawValue: "must-not-replace-completed-init"),
+      negotiationStrategy: SessionNegotiationStrategyID(rawValue: "future-negotiation"),
+      galleryBootstrapStrategy: GalleryBootstrapStrategyID(rawValue: "future-bootstrap"),
+      initialCatalogStrategy: InitialCatalogStrategyID(rawValue: "future-catalog")
+    )
+
+    try state.applyRevision(candidate, reason: .ptpInitAcknowledged)
+
+    XCTAssertEqual(state.plan.revision, 2)
+    XCTAssertEqual(state.plan.pairingStrategy, original.pairingStrategy)
+    XCTAssertEqual(state.plan.activationStrategy, original.activationStrategy)
+    XCTAssertEqual(state.plan.ptpInitStrategy, original.ptpInitStrategy)
+    XCTAssertEqual(state.plan.negotiationStrategy, candidate.negotiationStrategy)
+    XCTAssertEqual(state.plan.galleryBootstrapStrategy, candidate.galleryBootstrapStrategy)
+    XCTAssertEqual(state.plan.initialCatalogStrategy, candidate.initialCatalogStrategy)
+    XCTAssertEqual(state.completedSteps.last, .ptpInitAcknowledged)
+    XCTAssertEqual(
+      state.evidence(for: .ptpInitAcknowledged),
+      .ptpInitAcknowledged(
+        strategy: original.ptpInitStrategy,
+        connectionNumber: 7,
+        transport: .cameraVendorLegacy
+      )
+    )
+  }
+
+  func testCameraConnectionPlanRevisionKeepsCurrentBarrierStageLocked() throws {
+    let original = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(
+      plan: original,
+      initialConfirmedSteps: IOSCameraConnectionStep.officialGalleryOrderPrefix(
+        through: .ptpSessionOpened
+      )
+    )
+    try state.begin(step: .functionNegotiated)
+    let candidate = CameraConnectionPlan(
+      id: original.id,
+      revision: 2,
+      registryVersion: original.registryVersion,
+      supportStatus: original.supportStatus,
+      protocolFacts: original.protocolFacts,
+      pairingStrategy: original.pairingStrategy,
+      activationStrategy: original.activationStrategy,
+      ptpInitStrategy: original.ptpInitStrategy,
+      negotiationStrategy: SessionNegotiationStrategyID(rawValue: "must-not-replace-begun-negotiation"),
+      galleryBootstrapStrategy: GalleryBootstrapStrategyID(rawValue: "future-bootstrap"),
+      initialCatalogStrategy: InitialCatalogStrategyID(rawValue: "future-catalog")
+    )
+
+    try state.applyRevision(candidate, reason: .functionFactsInspected)
+
+    XCTAssertEqual(state.plan.negotiationStrategy, original.negotiationStrategy)
+    XCTAssertEqual(state.plan.galleryBootstrapStrategy, candidate.galleryBootstrapStrategy)
+    XCTAssertEqual(state.currentBarrier, .functionNegotiated)
+  }
+
+  func testCameraConnectionPlanResolverPreservesSessionLineageAcrossRevision() {
+    let original = makeTestCameraConnectionPlan()
+    let revisedFacts = original.protocolFacts.updating(
+      successfulInitStrategy: original.ptpInitStrategy,
+      operationTransport: .cameraVendorLegacy
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: revisedFacts,
+      revising: original.version
+    )
+
+    XCTAssertEqual(decision.plan.id, original.id)
+    XCTAssertEqual(decision.plan.revision, original.revision + 1)
+    XCTAssertEqual(decision.plan.protocolFacts, revisedFacts)
+  }
+
+  func testCameraConnectionExecutionStateEmitsTypedBarrierLifecycle() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let connectionSessionID = UUID()
+    let state = CameraConnectionExecutionState(
+      connectionSessionID: connectionSessionID,
+      plan: plan
+    )
+
+    try state.begin(step: .reconnectPairedBle)
+    _ = try state.record(
+      step: .reconnectPairedBle,
+      evidence: .bleIdentityVerified(cameraID: "X-T5")
+    )
+
+    XCTAssertEqual(
+      state.barrierEvents,
+      [
+        CameraConnectionBarrierLifecycleEvent(
+          connectionSessionID: connectionSessionID,
+          planVersion: plan.version,
+          step: .reconnectPairedBle,
+          outcome: .began
+        ),
+        CameraConnectionBarrierLifecycleEvent(
+          connectionSessionID: connectionSessionID,
+          planVersion: plan.version,
+          step: .reconnectPairedBle,
+          outcome: .succeeded
+        ),
+      ]
+    )
+    XCTAssertEqual(state.firstMissingBarrier, .transferAuthorization)
+    XCTAssertEqual(state.connectionSessionID, connectionSessionID)
+  }
+
+  func testCameraConnectionExecutionStateEmitsFailedAndCancelledBarrierOutcomes() throws {
+    let plan = makeTestCameraConnectionPlan()
+    var observedEvents: [CameraConnectionBarrierLifecycleEvent] = []
+    let failedState = CameraConnectionExecutionState(
+      plan: plan,
+      onBarrierEvent: { observedEvents.append($0) }
+    )
+    try failedState.begin(step: .reconnectPairedBle)
+    failedState.recordFailure(
+      IOSCameraConnectionIssue(step: .reconnectPairedBle, reason: "ble lost")
+    )
+
+    XCTAssertEqual(observedEvents.map(\.outcome), [.began, .failed])
+    XCTAssertEqual(failedState.firstMissingBarrier, .reconnectPairedBle)
+
+    let cancelledState = CameraConnectionExecutionState(plan: plan)
+    try cancelledState.begin(step: .reconnectPairedBle)
+    cancelledState.recordCancellation(step: .reconnectPairedBle)
+    XCTAssertEqual(cancelledState.barrierEvents.map(\.outcome), [.began, .cancelled])
+    XCTAssertEqual(cancelledState.firstMissingBarrier, .reconnectPairedBle)
+  }
+
+  func testProductionConnectionEmitsStructuredBarrierAndTerminalDiagnostics() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+
+    XCTAssertTrue(loaderSource.contains("CONNECTION_BARRIER_"))
+    XCTAssertTrue(loaderSource.contains("CONNECTION_TERMINAL"))
+    XCTAssertTrue(loaderSource.contains("firstMissingBarrier="))
+    XCTAssertTrue(loaderSource.contains("strategyID="))
+    XCTAssertTrue(loaderSource.contains("retryOwner="))
+    XCTAssertTrue(loaderSource.contains("lastWireOutcome="))
+  }
+
+  func testLoaderPropagatesOneConnectionSessionIDIntoDiagnosticsStateAndPhysicalSession() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+
+    XCTAssertTrue(loaderSource.contains("let connectionSessionID = UUID()"))
+    XCTAssertTrue(loaderSource.contains("connectionSessionID: connectionSessionID"))
+    XCTAssertTrue(loaderSource.contains("connectionSessionID: connectionSessionID.uuidString"))
+    XCTAssertTrue(engineSource.contains("executionState: CameraConnectionExecutionState"))
+    XCTAssertTrue(
+      engineSource.contains("let connectionSessionID = executionState.connectionSessionID")
+    )
+    XCTAssertTrue(engineSource.contains("self.connectionSessionID = executionState.connectionSessionID"))
+    let designatedStart = try XCTUnwrap(
+      engineSource.range(of: "init(\n    sessionID: String,")?.lowerBound
+    )
+    let convenienceStart = try XCTUnwrap(
+      engineSource.range(of: "convenience init(", range: designatedStart..<engineSource.endIndex)?
+        .lowerBound
+    )
+    let designatedInit = String(engineSource[designatedStart..<convenienceStart])
+    XCTAssertFalse(designatedInit.contains("connectionSessionID: UUID,"))
+    XCTAssertFalse(engineSource.contains("connectionSessionID: UUID(),"))
+  }
+
+  func testCameraConnectionExecutionStateRejectsStalePlanRevisionEvent() throws {
+    let original = makeTestCameraConnectionPlan()
+    let connectionSessionID = UUID()
+    let state = CameraConnectionExecutionState(
+      connectionSessionID: connectionSessionID,
+      plan: original
+    )
+    let candidate = CameraConnectionPlan(
+      id: original.id,
+      revision: 2,
+      registryVersion: original.registryVersion,
+      supportStatus: original.supportStatus,
+      protocolFacts: original.protocolFacts,
+      pairingStrategy: original.pairingStrategy,
+      activationStrategy: original.activationStrategy,
+      ptpInitStrategy: original.ptpInitStrategy,
+      negotiationStrategy: original.negotiationStrategy,
+      galleryBootstrapStrategy: original.galleryBootstrapStrategy,
+      initialCatalogStrategy: original.initialCatalogStrategy
+    )
+    try state.applyRevision(candidate, reason: .gattDiscoveryCompleted)
+    let staleEvent = CameraConnectionBarrierEvent(
+      connectionSessionID: connectionSessionID,
+      planVersion: original.version,
+      step: .reconnectPairedBle,
+      evidence: .bleIdentityVerified(cameraID: "X-T5")
+    )
+
+    XCTAssertThrowsError(try state.record(staleEvent))
+    XCTAssertTrue(state.completedSteps.isEmpty)
+  }
+
+  func testCameraConnectionExecutionStateRejectsBarrierEventFromDifferentSession() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(
+      connectionSessionID: UUID(),
+      plan: plan
+    )
+    let staleSessionEvent = CameraConnectionBarrierEvent(
+      connectionSessionID: UUID(),
+      planVersion: plan.version,
+      step: .reconnectPairedBle,
+      evidence: .bleIdentityVerified(cameraID: "X-T5")
+    )
+
+    XCTAssertThrowsError(try state.record(staleSessionEvent))
+    XCTAssertTrue(state.completedSteps.isEmpty)
+  }
+
+  func testCameraConnectionOrchestratorRecordsOnlyVersionedSessionBarrierEvents() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let connectionSessionID = UUID()
+    let orchestrator = CameraConnectionOrchestrator(
+      executionState: CameraConnectionExecutionState(
+        connectionSessionID: connectionSessionID,
+        plan: plan
+      ),
+      runners: []
+    )
+
+    try orchestrator.recordProgress(
+      CameraConnectionBarrierEvent(
+        connectionSessionID: connectionSessionID,
+        planVersion: plan.version,
+        step: .reconnectPairedBle,
+        evidence: .bleIdentityVerified(cameraID: "X-T5")
+      )
+    )
+
+    XCTAssertEqual(orchestrator.confirmedSteps(), [.reconnectPairedBle])
+  }
+
+  func testResponsePredicateRevisionChangesOnlyFutureNegotiationStrategy() throws {
+    let baselineNegotiation = SessionNegotiationStrategyID(rawValue: "synthetic-baseline-negotiation")
+    let responseNegotiation = SessionNegotiationStrategyID(rawValue: "synthetic-response-negotiation")
+    let baselineSelection = CameraStrategySelection(
+      pairingStrategy: .currentBaseline,
+      activationStrategy: .currentBaseline,
+      ptpInitStrategy: .vendorLegacyCurrentBaseline,
+      negotiationStrategy: baselineNegotiation,
+      galleryBootstrapStrategy: .currentVerifiedBaseline,
+      initialCatalogStrategy: .currentVerifiedBaseline
+    )
+    let responseSelection = CameraStrategySelection(
+      pairingStrategy: PairingStrategyID(rawValue: "must-not-replace-pairing"),
+      activationStrategy: ActivationStrategyID(rawValue: "must-not-replace-activation"),
+      ptpInitStrategy: PtpInitStrategyID(rawValue: "must-not-replace-init"),
+      negotiationStrategy: responseNegotiation,
+      galleryBootstrapStrategy: .currentVerifiedBaseline,
+      initialCatalogStrategy: .currentVerifiedBaseline
+    )
+    let registry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "response-future-stage-test",
+      rules: [
+        CameraCompatibilityRule(
+          id: CameraCompatibilityRuleID(rawValue: "validated-init-response"),
+          priority: 1,
+          supportStatus: .verified,
+          compatibilityFamily: nil,
+          requiredServices: [],
+          requiredCharacteristics: [],
+          responsePredicate: .operationTransport(.cameraVendorLegacy),
+          selection: responseSelection
+        ),
+        CameraCompatibilityRule(
+          id: CameraCompatibilityRuleID(rawValue: "baseline-family"),
+          priority: 1,
+          supportStatus: .verified,
+          compatibilityFamily: .red,
+          requiredServices: [],
+          requiredCharacteristics: [],
+          responsePredicate: nil,
+          selection: baselineSelection
+        ),
+      ]
+    )
+    let initialFacts = CameraProtocolFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [],
+      discoveredCharacteristics: []
+    )
+    let initial = CameraConnectionPlanResolver.resolve(
+      protocolFacts: initialFacts,
+      registry: registry
+    ).plan
+    let state = CameraConnectionExecutionState(plan: initial)
+    for (step, evidence) in try connectionEvidenceThroughPtpInit(plan: initial) {
+      _ = try state.record(step: step, evidence: evidence)
+    }
+    let revisedFacts = initialFacts.updating(
+      successfulInitStrategy: initial.ptpInitStrategy,
+      operationTransport: .cameraVendorLegacy
+    )
+    let candidate = CameraConnectionPlanResolver.resolve(
+      protocolFacts: revisedFacts,
+      registry: registry,
+      revising: initial.version
+    ).plan
+
+    let revision = try state.applyRevision(candidate, reason: .ptpInitAcknowledged)
+
+    XCTAssertEqual(state.plan.ptpInitStrategy, initial.ptpInitStrategy)
+    XCTAssertEqual(state.plan.negotiationStrategy, responseNegotiation)
+    XCTAssertEqual(revision.changedStages, [.negotiation])
+    XCTAssertTrue(revision.preservedLockedStages.contains(.ptpInit))
+  }
+
+  func testGattRevisionCanSelectActivationBeforeRememberedBleActivationExecutes() throws {
+    let original = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(plan: original)
+    let revisedActivation = ActivationStrategyID(rawValue: "verified-gatt-selected-activation")
+    let candidate = CameraConnectionPlan(
+      id: original.id,
+      revision: original.revision + 1,
+      registryVersion: original.registryVersion,
+      supportStatus: original.supportStatus,
+      protocolFacts: original.protocolFacts,
+      pairingStrategy: original.pairingStrategy,
+      activationStrategy: revisedActivation,
+      ptpInitStrategy: original.ptpInitStrategy,
+      negotiationStrategy: original.negotiationStrategy,
+      galleryBootstrapStrategy: original.galleryBootstrapStrategy,
+      initialCatalogStrategy: original.initialCatalogStrategy
+    )
+
+    let revision = try state.applyRevision(candidate, reason: .gattDiscoveryCompleted)
+
+    XCTAssertEqual(state.plan.activationStrategy, revisedActivation)
+    XCTAssertFalse(revision.preservedLockedStages.contains(.activation))
+    XCTAssertTrue(revision.changedStages.contains(.activation))
+  }
+
+  func testPreparedPhysicalSessionAllowsOnlyInitialCatalogResponseRevision() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let executionState = CameraConnectionExecutionState(plan: plan)
+    let lane = CameraCommandLane()
+    let session = FujifilmCameraSession(
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      executionState: executionState,
+      commandLane: lane,
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let responseFacts = makeCameraCompatibilityFacts(for: plan).updating(
+      catalogResponseFacts: try XCTUnwrap(
+        CameraCatalogResponseFacts.classify(
+          operationCode: 0x9053,
+          responseCode: 0x2013
+        )
+      )
+    )
+
+    session.sealPlanForCatalog()
+    let revision = try session.applyInitialCatalogResponseRevision(
+      facts: responseFacts
+    )
+
+    XCTAssertEqual(revision?.summary.reason, .catalogResponseClassified)
+    XCTAssertEqual(revision?.summary.changedStages, [.initialCatalog])
+    XCTAssertEqual(session.plan.id, plan.id)
+    XCTAssertEqual(session.plan.revision, plan.revision + 1)
+    XCTAssertEqual(session.plan.pairingStrategy, plan.pairingStrategy)
+    XCTAssertEqual(session.plan.activationStrategy, plan.activationStrategy)
+    XCTAssertEqual(session.plan.ptpInitStrategy, plan.ptpInitStrategy)
+    XCTAssertEqual(session.plan.negotiationStrategy, plan.negotiationStrategy)
+    XCTAssertEqual(session.plan.galleryBootstrapStrategy, plan.galleryBootstrapStrategy)
+    XCTAssertEqual(
+      session.plan.initialCatalogStrategy,
+      InitialCatalogStrategyID.storeNotAvailableRecovery
+    )
+    XCTAssertEqual(executionState.plan, session.plan)
+    XCTAssertTrue(session.commandLane === lane)
+  }
+
+  func testPreparedPhysicalSessionRejectsRevisionOfExecutedStages() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let executionState = CameraConnectionExecutionState(plan: plan)
+    let session = FujifilmCameraSession(
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      executionState: executionState,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let candidate = CameraConnectionPlan(
+      id: plan.id,
+      revision: plan.revision + 1,
+      registryVersion: plan.registryVersion,
+      supportStatus: plan.supportStatus,
+      protocolFacts: plan.protocolFacts,
+      pairingStrategy: plan.pairingStrategy,
+      activationStrategy: ActivationStrategyID(rawValue: "must-not-revise-executed-activation"),
+      ptpInitStrategy: plan.ptpInitStrategy,
+      negotiationStrategy: plan.negotiationStrategy,
+      galleryBootstrapStrategy: plan.galleryBootstrapStrategy,
+      initialCatalogStrategy: .storeNotAvailableRecovery
+    )
+
+    session.sealPlanForCatalog()
+
+    XCTAssertThrowsError(try session.applyRevision(candidate))
+    XCTAssertEqual(session.plan, plan)
+    XCTAssertEqual(executionState.plan, plan)
+  }
+
+  func testInitialCatalogResponseRevisionRejectsNon9053AndTransportFacts() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let executionState = CameraConnectionExecutionState(plan: plan)
+    let session = FujifilmCameraSession(
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      executionState: executionState,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let baseFacts = makeCameraCompatibilityFacts(for: plan)
+    let nonCatalogFacts = [
+      baseFacts.updating(
+        catalogResponseFacts: CameraCatalogResponseFacts.classify(
+          operationCode: 0x9053,
+          responseCode: 0x2019
+        )
+      ),
+      baseFacts.updating(
+        catalogResponseFacts: CameraCatalogResponseFacts.classify(
+          operationCode: 0x9054,
+          responseCode: 0x2013
+        )
+      ),
+      baseFacts.updating(
+        successfulInitStrategy: plan.ptpInitStrategy,
+        operationTransport: .cameraVendorLegacy
+      ),
+    ]
+
+    XCTAssertNil(
+      CameraCatalogResponseFacts.classify(operationCode: 0x9053, responseCode: 0x2019)
+    )
+    XCTAssertNil(
+      CameraCatalogResponseFacts.classify(operationCode: 0x9054, responseCode: 0x2013)
+    )
+    session.sealPlanForCatalog()
+
+    for facts in nonCatalogFacts {
+      XCTAssertNil(
+        try session.applyInitialCatalogResponseRevision(
+          facts: facts
+        )
+      )
+    }
+
+    XCTAssertEqual(session.plan, plan)
+    XCTAssertEqual(executionState.plan, plan)
+  }
+
+  func testInitialCatalogResponseRevisionRejectsChangesToPreviouslyObservedProtocolFacts() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let catalogFacts = try XCTUnwrap(
+      CameraCatalogResponseFacts.classify(operationCode: 0x9053, responseCode: 0x2013)
+    )
+    let original = plan.protocolFacts
+    let changedProtocolFacts = [
+      CameraProtocolFacts(
+        compatibilityFamily: .legacy,
+        advertisedServices: original.advertisedServices,
+        discoveredCharacteristics: original.discoveredCharacteristics,
+        successfulInitStrategy: original.successfulInitStrategy,
+        operationTransport: original.operationTransport,
+        functionMode: original.functionMode,
+        cameraFunctionVersion: original.cameraFunctionVersion,
+        selectedFunctionVersion: original.selectedFunctionVersion,
+        bleEndpointEvidence: original.bleEndpointEvidence,
+        catalogResponseFacts: catalogFacts
+      ),
+      CameraProtocolFacts(
+        compatibilityFamily: original.compatibilityFamily,
+        advertisedServices: original.advertisedServices.union(["MUTATED-SERVICE"]),
+        discoveredCharacteristics: original.discoveredCharacteristics,
+        successfulInitStrategy: original.successfulInitStrategy,
+        operationTransport: original.operationTransport,
+        functionMode: original.functionMode,
+        cameraFunctionVersion: original.cameraFunctionVersion,
+        selectedFunctionVersion: original.selectedFunctionVersion,
+        bleEndpointEvidence: original.bleEndpointEvidence,
+        catalogResponseFacts: catalogFacts
+      ),
+      CameraProtocolFacts(
+        compatibilityFamily: original.compatibilityFamily,
+        advertisedServices: original.advertisedServices,
+        discoveredCharacteristics: original.discoveredCharacteristics,
+        successfulInitStrategy: PtpInitStrategyID(rawValue: "mutated-init"),
+        operationTransport: .standardPtpIp,
+        functionMode: original.functionMode,
+        cameraFunctionVersion: original.cameraFunctionVersion,
+        selectedFunctionVersion: original.selectedFunctionVersion,
+        bleEndpointEvidence: original.bleEndpointEvidence,
+        catalogResponseFacts: catalogFacts
+      ),
+      CameraProtocolFacts(
+        compatibilityFamily: original.compatibilityFamily,
+        advertisedServices: original.advertisedServices,
+        discoveredCharacteristics: original.discoveredCharacteristics,
+        successfulInitStrategy: original.successfulInitStrategy,
+        operationTransport: original.operationTransport,
+        functionMode: 99,
+        cameraFunctionVersion: 88,
+        selectedFunctionVersion: 77,
+        bleEndpointEvidence: original.bleEndpointEvidence,
+        catalogResponseFacts: catalogFacts
+      ),
+    ]
+
+    for protocolFacts in changedProtocolFacts {
+      let executionState = CameraConnectionExecutionState(plan: plan)
+      let session = FujifilmCameraSession(
+        sessionID: "ptp-session",
+        cameraID: "X-T5",
+        observedIdentity: .unknown,
+        executionState: executionState,
+        commandLane: CameraCommandLane(),
+        terminalBarrierEvidence: [:],
+        terminationHandler: { _ in }
+      )
+      session.sealPlanForCatalog()
+
+      do {
+        let revision = try session.applyInitialCatalogResponseRevision(
+          facts: CameraCompatibilityFacts(
+            observedIdentity: .unknown,
+            protocolFacts: protocolFacts
+          )
+        )
+        XCTAssertNil(revision)
+      } catch {
+        // Rejecting a fact mutation with a structured error is also fail-closed.
+      }
+
+      XCTAssertEqual(session.plan, plan)
+      XCTAssertEqual(executionState.plan, plan)
+    }
+  }
+
+  func testProductionPhysicalSessionUsesLoaderExecutionStateOwner() throws {
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let connectStart = try XCTUnwrap(
+      engineSource.range(of: "func connectGallerySession(")?.lowerBound
+    )
+    let connectEnd = try XCTUnwrap(
+      engineSource.range(
+        of: "\n  private func",
+        range: connectStart..<engineSource.endIndex
+      )?.lowerBound
+    )
+    let connectBody = String(engineSource[connectStart..<connectEnd])
+    let sessionInitStart = try XCTUnwrap(
+      connectBody.range(of: "let session = FujifilmCameraSession(")?.lowerBound
+    )
+    let sessionInitEnd = try XCTUnwrap(
+      connectBody.range(
+        of: "\n        try await session.commandLane",
+        range: sessionInitStart..<connectBody.endIndex
+      )?.lowerBound
+    )
+    let sessionInit = String(connectBody[sessionInitStart..<sessionInitEnd])
+
+    XCTAssertTrue(connectBody.contains("executionState: CameraConnectionExecutionState"))
+    XCTAssertTrue(sessionInit.contains("executionState: executionState"))
+    XCTAssertFalse(sessionInit.contains("plan: activePlan"))
+    XCTAssertTrue(loaderSource.contains("executionState: executionState"))
+  }
+
+  func testPtpResponseErrorCarriesOperationMetadataForCatalogClassification() {
+    do {
+      try CameraVendorPtpResponsePolicy.validateOK(
+        responseCode: 0x2013,
+        operationName: "GetSpecifiedObjectCountGroupByDate",
+        operationCode: 0x9053,
+        transactionID: 42
+      )
+      XCTFail("0x2013 must remain a PTP response error")
+    } catch let error as NSError {
+      XCTAssertEqual(error.domain, "CameraVendorPtpSession")
+      XCTAssertEqual(error.code, 0x2013)
+      XCTAssertEqual((error.userInfo["operationCode"] as? NSNumber)?.uint16Value, 0x9053)
+      XCTAssertEqual((error.userInfo["transactionID"] as? NSNumber)?.uint32Value, 42)
+    }
+  }
+
+  func testInitialCatalogResponseClassifierRejectsTransportAndWrongOperationErrors() {
+    let valid = makePtpResponseError(
+      operationCode: 0x9053,
+      responseCode: 0x2013,
+      transactionID: 7
+    )
+    let wrongOperation = makePtpResponseError(
+      operationCode: 0x9054,
+      responseCode: 0x2013,
+      transactionID: 8
+    )
+    let timeout = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+    let eof = NSError(domain: "CameraVendorPtpSocket", code: 0)
+    let ordinaryResponseError = NSError(domain: "CameraVendorPtpSession", code: 0x2013)
+
+    XCTAssertEqual(
+      FujifilmInitialCatalogResponseClassifier.facts(after: valid),
+      CameraCatalogResponseFacts.classify(operationCode: 0x9053, responseCode: 0x2013)
+    )
+    XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: wrongOperation))
+    XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: timeout))
+    XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: eof))
+    XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: ordinaryResponseError))
+  }
+
+  func testInitialCatalogResponseClassifierRejectsLossyNumericMetadata() {
+    func responseError(operationCode: NSNumber, transactionID: NSNumber) -> NSError {
+      NSError(
+        domain: "CameraVendorPtpSession",
+        code: 0x2013,
+        userInfo: [
+          "operationCode": operationCode,
+          "transactionID": transactionID,
+        ]
+      )
+    }
+
+    let invalidErrors = [
+      responseError(operationCode: NSNumber(value: -1), transactionID: NSNumber(value: 1)),
+      responseError(operationCode: NSNumber(value: 65_536), transactionID: NSNumber(value: 1)),
+      responseError(operationCode: NSNumber(value: 0x9053 + 0.5), transactionID: NSNumber(value: 1)),
+      responseError(operationCode: NSNumber(value: 0x9053), transactionID: NSNumber(value: -1)),
+      responseError(
+        operationCode: NSNumber(value: 0x9053),
+        transactionID: NSNumber(value: UInt64(UInt32.max) + 1)
+      ),
+      responseError(
+        operationCode: NSNumber(value: 0x9053),
+        transactionID: NSNumber(value: 7.5)
+      ),
+    ]
+
+    for error in invalidErrors {
+      XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: error))
+    }
+  }
+
+  func testSendCommandForDataRejectsMismatchedResponseTransactionBeforeClassification() throws {
+    let mismatchError: NSError
+    do {
+      try CameraVendorPtpResponsePolicy.validateTransactionID(
+        response: 43,
+        expected: 42
+      )
+      XCTFail("A response from another transaction must be rejected")
+      return
+    } catch let error as NSError {
+      mismatchError = error
+    }
+
+    XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: mismatchError))
+    XCTAssertNil(mismatchError.userInfo["operationCode"])
+    XCTAssertNil(mismatchError.userInfo["transactionID"])
+
+    let source = try runnerSource("CameraVendorPtpSession.swift")
+    let methodStart = try XCTUnwrap(source.range(of: "private func sendCommandForData(")?.lowerBound)
+    let methodEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  private func sendCommandForDataWithTiming",
+        range: methodStart..<source.endIndex
+      )?.lowerBound
+    )
+    let method = String(source[methodStart..<methodEnd])
+    let transactionValidation = try XCTUnwrap(
+      method.range(of: "validateTransactionID(")?.lowerBound
+    )
+    let responseValidation = try XCTUnwrap(method.range(of: "validateOK(")?.lowerBound)
+
+    XCTAssertLessThan(transactionValidation, responseValidation)
+    XCTAssertTrue(method.contains("response: response.transactionID"))
+    XCTAssertTrue(method.contains("expected: transactionID"))
+  }
+
+  func testFilteredCatalogTransactionPreserves9053ResponseForInitialStrategyRevision() throws {
+    let responseError = makePtpResponseError(
+      operationCode: 0x9053,
+      responseCode: 0x2013,
+      transactionID: 19
+    )
+
+    XCTAssertThrowsError(
+      try CameraVendorCatalogTransactionExecutor.execute(
+        backup: { Data([0x00]) },
+        perform: { () -> CameraVendorCatalogSnapshot in
+          throw responseError
+        },
+        restore: { _ in }
+      )
+    ) { error in
+      guard let failure = error as? CameraGalleryCatalogTransactionFailure else {
+        return XCTFail("Expected typed catalog transaction failure, got \(error)")
+      }
+      let facts = FujifilmInitialCatalogResponseClassifier.facts(after: error)
+      XCTAssertEqual(failure.responseEvidence?.domain, "CameraVendorPtpSession")
+      XCTAssertEqual(failure.responseEvidence?.operationCode, 0x9053)
+      XCTAssertEqual(failure.responseEvidence?.transactionID, 19)
+      XCTAssertEqual(facts?.operationCode, 0x9053)
+      XCTAssertEqual(facts?.responseCode, 0x2013)
+      XCTAssertEqual(facts?.classification, .storeNotAvailable)
+    }
+  }
+
+  func testFilteredCatalogTransactionRestoreFailureDoesNotTriggerInitialStrategyRevision() throws {
+    let responseError = makePtpResponseError(
+      operationCode: 0x9053,
+      responseCode: 0x2013,
+      transactionID: 20
+    )
+
+    XCTAssertThrowsError(
+      try CameraVendorCatalogTransactionExecutor.execute(
+        backup: { Data([0x00]) },
+        perform: { () -> CameraVendorCatalogSnapshot in
+          throw responseError
+        },
+        restore: { _ in
+          throw NSError(domain: "RunnerTests.Restore", code: 1)
+        }
+      )
+    ) { error in
+      guard let failure = error as? CameraGalleryCatalogTransactionFailure else {
+        return XCTFail("Expected typed catalog transaction failure, got \(error)")
+      }
+      XCTAssertEqual(failure.responseEvidence?.operationCode, 0x9053)
+      XCTAssertNotNil(failure.restorationMessage)
+      XCTAssertNil(FujifilmInitialCatalogResponseClassifier.facts(after: error))
+    }
+  }
+
+  func testResponseDrivenInitialCatalogExecutorRevisesBeforeRecoveryWithoutLoop() throws {
+    enum ExpectedRecoveryFailure: Error { case secondFetchFailed }
+    let responseError = makePtpResponseError(
+      operationCode: 0x9053,
+      responseCode: 0x2013,
+      transactionID: 9
+    )
+    let snapshot = CameraVendorCatalogSnapshot(dateGroups: [], orderedHandles: [], items: [])
+    var events: [String] = []
+
+    let result = try FujifilmResponseDrivenInitialCatalogExecutor.execute(
+      directFetch: {
+        events.append("directFetch")
+        throw responseError
+      },
+      revise: { facts in
+        XCTAssertEqual(facts.classification, .storeNotAvailable)
+        events.append("revision")
+      },
+      recover: {
+        events.append("recover")
+      },
+      recoveryFetch: {
+        events.append("recoveryFetch")
+        return snapshot
+      }
+    )
+
+    XCTAssertEqual(result, snapshot)
+    XCTAssertEqual(events, ["directFetch", "revision", "recover", "recoveryFetch"])
+
+    events.removeAll()
+    XCTAssertThrowsError(
+      try FujifilmResponseDrivenInitialCatalogExecutor.execute(
+        directFetch: {
+          events.append("directFetch")
+          throw responseError
+        },
+        revise: { _ in
+          events.append("revision")
+        },
+        recover: {
+          events.append("recover")
+        },
+        recoveryFetch: {
+          events.append("recoveryFetch")
+          throw ExpectedRecoveryFailure.secondFetchFailed
+        }
+      )
+    ) { error in
+      XCTAssertTrue(error is ExpectedRecoveryFailure)
+    }
+    XCTAssertEqual(events, ["directFetch", "revision", "recover", "recoveryFetch"])
+  }
+
+  func testInitialCatalogStrategyExecutionIsDurablyObservable() throws {
+    let source = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+
+    XCTAssertTrue(source.contains("[OBS] INITIAL_CATALOG_STRATEGY_BEGIN"))
+    XCTAssertTrue(source.contains("[OBS] INITIAL_CATALOG_STRATEGY_END"))
+    XCTAssertTrue(source.contains("queryLabel="))
+  }
+
+  func testGalleryReadyTransitionIsDurablyObservable() throws {
+    let source = try runnerSource("CameraSessionRuntime.swift")
+
+    XCTAssertTrue(source.contains("[OBS] GALLERY_READY"))
+    XCTAssertTrue(source.contains("generation="))
+    XCTAssertTrue(source.contains("snapshotID="))
+  }
+
+  func testProductionInitialCatalogFetchRebindsSessionPlanBeforeRecovery() throws {
+    let source = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+    let methodStart = try XCTUnwrap(
+      source.range(of: "func fetchInitialCameraCatalog() async throws")?.lowerBound
+    )
+    let methodEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  private func requireActiveStrategySnapshot",
+        range: methodStart..<source.endIndex
+      )?.lowerBound
+    )
+    let method = String(source[methodStart..<methodEnd])
+    let runtimeMethodStart = try XCTUnwrap(
+      source.range(
+        of: "func fetchInitialCameraCatalog(\n    definition: InitialCatalogStrategyDefinition,"
+      )?.lowerBound
+    )
+    let runtimeMethodEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  func fetchCameraCatalog(",
+        range: runtimeMethodStart..<source.endIndex
+      )?.lowerBound
+    )
+    let runtimeMethod = String(source[runtimeMethodStart..<runtimeMethodEnd])
+
+    XCTAssertTrue(method.contains("activePhysicalSession"))
+    XCTAssertTrue(method.contains("applyInitialCatalogResponseRevision"))
+    XCTAssertTrue(method.contains("activeConnectionPlan = revision.plan"))
+    XCTAssertTrue(method.contains("activeStrategySnapshot = revision.strategySnapshot"))
+    XCTAssertLessThan(
+      try XCTUnwrap(runtimeMethod.range(of: "revise: revise")?.lowerBound),
+      try XCTUnwrap(runtimeMethod.range(of: "recover:")?.lowerBound)
+    )
+    XCTAssertEqual(
+      method.components(separatedBy: "runExclusiveSessionMutation").count - 1 +
+        runtimeMethod.components(separatedBy: "runExclusiveSessionMutation").count - 1,
+      1
+    )
+  }
+
+  func testPhysicalSessionRetainsCompatibilityEnvironmentForCatalogRevision() throws {
+    let customActivation = ActivationStrategyDefinition(
+      id: .currentBaseline,
+      launchRequestPayload: Data([0xAA, 0x55]),
+      allowsUnverifiedWifiHandoffAfterRecoverableError: false
+    )
+    let environment = try FujifilmCompatibilityEnvironment(
+      compatibilityRegistry: FujifilmCompatibilityEnvironment.production.compatibilityRegistry,
+      strategyRegistry: FujifilmProtocolStrategyRegistry(
+        activationDefinitions: [customActivation]
+      )
+    )
+    let baseFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let plan = environment.resolve(protocolFacts: baseFacts.protocolFacts).plan
+    let executionState = CameraConnectionExecutionState(plan: plan)
+    let session = FujifilmCameraSession(
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      executionState: executionState,
+      compatibilityEnvironment: environment,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let responseFacts = baseFacts.updating(
+      catalogResponseFacts: try XCTUnwrap(
+        CameraCatalogResponseFacts.classify(operationCode: 0x9053, responseCode: 0x2013)
+      )
+    )
+
+    session.sealPlanForCatalog()
+    let revision = try XCTUnwrap(
+      session.applyInitialCatalogResponseRevision(facts: responseFacts)
+    )
+
+    XCTAssertEqual(revision.plan, executionState.plan)
+    XCTAssertEqual(revision.summary.reason, .catalogResponseClassified)
+    XCTAssertEqual(revision.summary.changedStages, [.initialCatalog])
+    XCTAssertEqual(revision.strategySnapshot.activation.launchRequestPayload, Data([0xAA, 0x55]))
+
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    XCTAssertTrue(engineSource.contains("private let compatibilityEnvironment"))
+    XCTAssertTrue(engineSource.contains("compatibilityEnvironment: compatibilityEnvironment"))
+  }
+
+  func testPhysicalSessionSealsPlanBeforeInitialCatalog() throws {
+    let plan = makeTestCameraConnectionPlan()
+    let session = FujifilmCameraSession(
+      connectionSessionID: UUID(),
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      plan: plan,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let candidate = CameraConnectionPlan(
+      id: plan.id,
+      revision: plan.revision + 1,
+      registryVersion: plan.registryVersion,
+      supportStatus: plan.supportStatus,
+      protocolFacts: plan.protocolFacts,
+      pairingStrategy: plan.pairingStrategy,
+      activationStrategy: plan.activationStrategy,
+      ptpInitStrategy: plan.ptpInitStrategy,
+      negotiationStrategy: plan.negotiationStrategy,
+      galleryBootstrapStrategy: plan.galleryBootstrapStrategy,
+      initialCatalogStrategy: InitialCatalogStrategyID(rawValue: "must-not-replace-after-seal")
+    )
+
+    session.sealPlanForCatalog()
+
+    XCTAssertTrue(session.isPlanSealedForCatalog)
+    XCTAssertThrowsError(try session.applyRevision(candidate))
+    XCTAssertEqual(session.plan.initialCatalogStrategy, plan.initialCatalogStrategy)
+  }
+
+  func testProductionLoaderBindsPreGattPlanBeforeBleAndRevisesAfterReconnect() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let initialResolution = try XCTUnwrap(
+      loaderSource.range(of: "let initialDecision = try Self.makeInitialDecision")?.lowerBound
+    )
+    let engineBinding = try XCTUnwrap(
+      loaderSource.range(of: "protocolEngine.bind(plan:")?.lowerBound
+    )
+    let orchestratorCreation = try XCTUnwrap(
+      loaderSource.range(of: "let orchestrator = CameraConnectionOrchestrator(")?.lowerBound
+    )
+
+    XCTAssertLessThan(initialResolution, engineBinding)
+    XCTAssertLessThan(engineBinding, orchestratorCreation)
+    XCTAssertTrue(loaderSource.contains("onStepCompleted: { step, _ in"))
+    XCTAssertTrue(loaderSource.contains("onGattFacts:"))
+    XCTAssertTrue(loaderSource.contains("reason: .gattDiscoveryCompleted"))
+    XCTAssertFalse(loaderSource.contains("preservingExecutedStages: [.activation]"))
+    XCTAssertTrue(loaderSource.contains("return executionState.plan"))
+    XCTAssertTrue(loaderSource.contains("performConnection: performBleConnection"))
+    XCTAssertTrue(loaderSource.contains("connectionSessionID: connectionSessionID"))
+    XCTAssertTrue(loaderSource.contains("orchestrator.recordProgress(event)"))
+    XCTAssertTrue(engineSource.contains("CameraConnectionBarrierEvent("))
+  }
+
+  func testCameraConnectionExecutionStateRejectsUnsupportedRevisionWithoutProtocolSwap() {
+    let original = makeTestCameraConnectionPlan()
+    let state = CameraConnectionExecutionState(plan: original)
+    let unsupported = CameraConnectionPlan(
+      id: original.id,
+      revision: 2,
+      registryVersion: original.registryVersion,
+      supportStatus: .unsupported,
+      protocolFacts: original.protocolFacts,
+      pairingStrategy: .unsupported,
+      activationStrategy: .unsupported,
+      ptpInitStrategy: .unsupported,
+      negotiationStrategy: .unsupported,
+      galleryBootstrapStrategy: .unsupported,
+      initialCatalogStrategy: .unsupported
+    )
+
+    XCTAssertThrowsError(
+      try state.applyRevision(unsupported, reason: .functionFactsInspected)
+    )
+    XCTAssertEqual(state.plan, original)
+  }
+
+  func testCameraCommandLaneTerminationRejectsFutureAdmissionExactlyOnce() async throws {
+    let lane = CameraCommandLane()
+
+    XCTAssertTrue(lane.terminate())
+    XCTAssertFalse(lane.terminate())
+    do {
+      _ = try await lane.run(priority: .details) { 1 }
+      XCTFail("terminated lane must reject new work")
+    } catch CameraCommandLaneError.terminated {
+      // Expected: physical-session termination is distinct from task cancellation.
+    } catch {
+      XCTFail("expected terminated lane error, got \(error)")
+    }
+    do {
+      try await lane.waitUntilIdle()
+      XCTFail("terminated lane must reject idle waits")
+    } catch CameraCommandLaneError.terminated {
+      // Expected: idle waiters observe the same terminal state.
+    } catch {
+      XCTFail("expected terminated lane error, got \(error)")
+    }
+    XCTAssertTrue(lane.isTerminated)
+  }
+
+  func testCameraCommandLaneTerminationDrainsActiveOperationBeforeFinalizer() async {
+    let lane = CameraCommandLane()
+    let started = expectation(description: "active lane operation started")
+    let releaseOperation = DispatchSemaphore(value: 0)
+    let eventsLock = NSLock()
+    var events: [String] = []
+    let operation = Task {
+      try await lane.run(priority: .download) {
+        eventsLock.withLock { events.append("operation-start") }
+        started.fulfill()
+        releaseOperation.wait()
+        eventsLock.withLock { events.append("operation-end") }
+      }
+    }
+    await fulfillment(of: [started], timeout: 1)
+
+    XCTAssertTrue(lane.terminateAfterDrainingActiveOperation {
+      eventsLock.withLock { events.append("termination-finalizer") }
+    })
+    XCTAssertEqual(eventsLock.withLock { events }, ["operation-start"])
+
+    releaseOperation.signal()
+    _ = await operation.result
+
+    XCTAssertEqual(
+      eventsLock.withLock { events },
+      ["operation-start", "operation-end", "termination-finalizer"]
+    )
+  }
+
+  func testFujifilmCameraSessionOwnsLaneAndTerminatesExactlyOnce() {
+    let lane = CameraCommandLane()
+    let plan = makeTestCameraConnectionPlan()
+    var terminationReasons: [String] = []
+    let session = FujifilmCameraSession(
+      connectionSessionID: UUID(),
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      plan: plan,
+      commandLane: lane,
+      terminalBarrierEvidence: [:],
+      terminationHandler: { terminationReasons.append($0) }
+    )
+
+    XCTAssertTrue(session.commandLane === lane)
+    XCTAssertEqual(session.plan.version, plan.version)
+    XCTAssertTrue(session.terminate(reason: "first"))
+    XCTAssertFalse(session.terminate(reason: "second"))
+    XCTAssertEqual(terminationReasons, ["first"])
+    XCTAssertEqual(session.terminationState, .terminated(reason: "first"))
+    XCTAssertTrue(lane.isTerminated)
+  }
+
+  func testRealtimeGalleryServiceRoutesPhysicalTerminationThroughSessionLatchExactlyOnce() {
+    let service = CameraVendorRealtimeGalleryService()
+    let lane = service.currentCommandLane
+    let plan = makeTestCameraConnectionPlan()
+    var terminationReasons: [String] = []
+    let session = FujifilmCameraSession(
+      connectionSessionID: UUID(),
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      plan: plan,
+      commandLane: lane,
+      terminalBarrierEvidence: [:],
+      terminationHandler: { terminationReasons.append($0) }
+    )
+    service.installPhysicalSession(session)
+
+    service.terminateCameraCommunication(reason: "user-cancel")
+    service.terminateCameraCommunication(reason: "transport-loss")
+
+    XCTAssertEqual(terminationReasons, ["user-cancel"])
+    XCTAssertEqual(session.terminationState, .terminated(reason: "user-cancel"))
+    XCTAssertTrue(lane.isTerminated)
+  }
+
+  func testPtpDisconnectSerializesCloseSessionAndSocketStateWithLifecycleLock() throws {
+    let source = try runnerSource("CameraVendorPtpSession.swift")
+    let methodStart = try XCTUnwrap(source.range(of: "func disconnect() {")?.lowerBound)
+    let methodEnd = try XCTUnwrap(
+      source.range(of: "\n  func keepAlive(", range: methodStart..<source.endIndex)?.lowerBound
+    )
+    let method = String(source[methodStart..<methodEnd])
+
+    XCTAssertTrue(source.contains("private let lifecycleLock = NSLock()"))
+    let lock = try XCTUnwrap(method.range(of: "lifecycleLock.lock()")?.lowerBound)
+    let closeSession = try XCTUnwrap(method.range(of: "closeSession")?.lowerBound)
+    let commandClose = try XCTUnwrap(method.range(of: "commandSocket.close()")?.lowerBound)
+    let stateClear = try XCTUnwrap(method.range(of: "isConnected = false")?.lowerBound)
+    let unlock = try XCTUnwrap(method.range(of: "lifecycleLock.unlock()")?.lowerBound)
+    XCTAssertLessThan(lock, closeSession)
+    XCTAssertLessThan(closeSession, commandClose)
+    XCTAssertLessThan(commandClose, stateClear)
+    XCTAssertLessThan(stateClear, unlock)
+  }
+
+  @MainActor
+  func testCameraSessionRuntimeRetainsPreparedFujifilmSession() {
+    let runtime = CameraSessionRuntime(transport: CameraSessionRuntimeSpy())
+    let plan = makeTestCameraConnectionPlan()
+    let session = FujifilmCameraSession(
+      connectionSessionID: UUID(),
+      sessionID: "ptp-session",
+      cameraID: "X-T5",
+      observedIdentity: .unknown,
+      plan: plan,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+
+    runtime.installFujifilmCameraSession(session)
+
+    XCTAssertTrue(runtime.activeFujifilmCameraSession === session)
+  }
+
+  func testPtpRuntimeRequiresThePhysicalSessionCommandLane() throws {
+    let source = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+    let initializerStart = try XCTUnwrap(
+      source.range(of: "init(\n    session: CameraVendorPtpSession,")?.lowerBound
+    )
+    let initializerEnd = try XCTUnwrap(
+      source.range(of: "\n  func withExclusiveDownloadWindow", range: initializerStart..<source.endIndex)?.lowerBound
+    )
+    let initializer = String(source[initializerStart..<initializerEnd])
+
+    XCTAssertTrue(initializer.contains("commandLane: CameraCommandLane"))
+    XCTAssertFalse(initializer.contains("commandLane: CameraCommandLane = CameraCommandLane()"))
+  }
+
+  func testProductionEngineRunsPostOpenStagesOnPhysicalSessionLane() throws {
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let ptpSource = try runnerSource("CameraVendorPtpSession.swift")
+
+    XCTAssertTrue(ptpSource.contains("func connectTransportAndOpenSession("))
+    XCTAssertTrue(ptpSource.contains("func negotiateGalleryFunction("))
+    XCTAssertTrue(ptpSource.contains("func prepareGallerySession("))
+    XCTAssertTrue(engineSource.contains("session.commandLane.runExclusiveSessionMutation"))
+    XCTAssertTrue(engineSource.contains("galleryService.negotiateGalleryFunction"))
+    XCTAssertTrue(engineSource.contains("galleryService.prepareGallerySession"))
+  }
+
+  func testGalleryConnectTimingStartsBeforeTransportAndOpenSession() throws {
+    let source = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+    let methodStart = try XCTUnwrap(source.range(of: "func connectGalleryPtp(")?.lowerBound)
+    let methodEnd = try XCTUnwrap(
+      source.range(of: "\n  func negotiateGalleryFunction(", range: methodStart..<source.endIndex)?.lowerBound
+    )
+    let method = String(source[methodStart..<methodEnd])
+    let timingStart = try XCTUnwrap(method.range(of: "let connectStartedAt = Date()")?.lowerBound)
+    let transportConnect = try XCTUnwrap(method.range(of: "session.connectTransportAndOpenSession(")?.lowerBound)
+
+    XCTAssertLessThan(timingStart, transportConnect)
+  }
+
+  func testLoaderOnlyOrchestratesPrePtpStagesThroughProtocolEngine() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+
+    for method in [
+      "executeReconnectPairedBleStep",
+      "executeTransferAuthorizationStep",
+      "executeActivateCameraWifiStep",
+      "executeWaitCameraWifiReadyStep",
+      "executeJoinCameraWifiStep",
+    ] {
+      XCTAssertFalse(loaderSource.contains("func \(method)("))
+      XCTAssertTrue(engineSource.contains("func \(method)("))
+    }
+  }
+
+  func testRealtimeGalleryServiceHasNoDeadLegacyConnectRetryLoop() throws {
+    let source = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+
+    XCTAssertFalse(source.contains("func connectWithRetry("))
+  }
+
+  func testLoaderUsesOneProductionRouteAndRevisesPlanAfterInitEvidence() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let serviceSource = try runnerSource("CameraVendorRealtimeGalleryService.swift")
+    let adapterSource = try runnerSource("CameraAdapters/Core/CameraAdapter.swift")
+    let ptpSource = try runnerSource("CameraVendorPtpSession.swift")
+
+    XCTAssertFalse(loaderSource.contains("hiddenDiagnosticRoutes"))
+    XCTAssertFalse(loaderSource.contains("currentProductionRoute"))
+    XCTAssertFalse(engineSource.contains("currentProductionRoute"))
+    XCTAssertFalse(serviceSource.contains("protocol CameraVendorReservedReceiveDiagnosticService"))
+    XCTAssertFalse(serviceSource.contains("func probeReservedReceive()"))
+    XCTAssertFalse(serviceSource.contains("func hasExplicitGalleryModeEvidence()"))
+    XCTAssertFalse(serviceSource.contains("func prepareCameraVendorLegacyGalleryLoadIfNeeded()"))
+    XCTAssertFalse(adapterSource.contains("CameraVendorReservedReceiveDiagnosticService"))
+    XCTAssertFalse(ptpSource.contains("currentBaselineAttemptNames"))
+    XCTAssertTrue(engineSource.contains("ActivationStrategyDefinition"))
+    XCTAssertTrue(engineSource.contains("PtpInitStrategyDefinition"))
+    XCTAssertTrue(loaderSource.contains("revising: currentPlan.version"))
+    XCTAssertTrue(loaderSource.contains("reason: .ptpInitAcknowledged"))
+  }
+
+  func testPtpInitDefinitionDrivesPacketVariantsAckParserAndTypedRetry() throws {
+    let definition = PtpInitStrategyDefinition.currentWireBaseline
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+
+    XCTAssertEqual(
+      definition.packetVariants,
+      [.vendorLegacyWithClientIPv4Guid, .vendorLegacyWithoutClientIPv4]
+    )
+    XCTAssertEqual(definition.ackParser, .currentLegacyTypeAndConnectionNumber)
+    XCTAssertEqual(definition.retryTiming.retryOwner, .ptpInitStrategy)
+    XCTAssertEqual(definition.retryTiming.connectionRetryBackoff, .currentLinearHalfSecond)
+    XCTAssertEqual(
+      definition.retryTiming.connectionMaxAttempts,
+      CameraVendorPtpConnectionStartupPolicy.maxAttempts
+    )
+    XCTAssertEqual(definition.startupDelaySeconds, 0)
+    XCTAssertFalse(engineSource.contains("CameraConnectionRetryPolicyValue"))
+    XCTAssertFalse(engineSource.contains("initialPlan.retryPolicy"))
+    XCTAssertTrue(engineSource.contains("Self.connectionAttemptRange(for: initDefinition)"))
+    XCTAssertEqual(
+      CameraVendorOfficialGalleryPtpInitPolicy.initAttempts(
+        packetVariants: definition.packetVariants,
+        clientName: "CamTransfer-iOS",
+        clientIP: "192.168.0.2",
+        timeout: definition.retryTiming.perPacketAckTimeoutSeconds
+      ),
+      CameraVendorOfficialGalleryPtpInitPolicy.initAttempts(
+        clientName: "CamTransfer-iOS",
+        clientIP: "192.168.0.2"
+      )
+    )
+  }
+
+  func testResolvedPtpInitAliasOwnsTheBoundConnectionAttemptRange() throws {
+    let baseline = PtpInitStrategyDefinition.currentWireBaseline
+    let aliasID = PtpInitStrategyID(rawValue: "verified-retry-timing-alias")
+    let alias = PtpInitStrategyDefinition(
+      id: aliasID,
+      packetVariants: baseline.packetVariants,
+      ackParser: baseline.ackParser,
+      startupDelaySeconds: baseline.startupDelaySeconds,
+      retryTiming: PtpInitRetryTimingPolicy(
+        perPacketAckTimeoutSeconds: baseline.retryTiming.perPacketAckTimeoutSeconds,
+        reconnectSocketBetweenPacketVariants:
+          baseline.retryTiming.reconnectSocketBetweenPacketVariants,
+        connectionMaxAttempts: baseline.retryTiming.connectionMaxAttempts + 2,
+        connectionRetryBackoff: .currentLinearHalfSecond,
+        retryOwner: .ptpInitStrategy
+      )
+    )
+    let selection = CameraStrategySelection(
+      pairingStrategy: .currentBaseline,
+      activationStrategy: .currentBaseline,
+      ptpInitStrategy: aliasID,
+      negotiationStrategy: .notRequiredCurrentBaseline,
+      galleryBootstrapStrategy: .currentVerifiedBaseline,
+      initialCatalogStrategy: .currentVerifiedBaseline
+    )
+    let rule = CameraCompatibilityRule(
+      id: CameraCompatibilityRuleID(rawValue: "verified-retry-timing-alias-rule"),
+      priority: 300,
+      supportStatus: .verified,
+      compatibilityFamily: .red,
+      requiredServices: [FujifilmCompatibilityUUID.securePairService],
+      requiredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      responsePredicate: nil,
+      selection: selection
+    )
+    let compatibilityRegistry = CameraCompatibilityRegistry(
+      schemaVersion: 1,
+      version: "verified-retry-timing-alias-registry",
+      rules: [rule]
+    )
+    let facts = makeTestCameraConnectionPlan().protocolFacts
+    let plan = CameraConnectionPlanResolver.resolve(
+      protocolFacts: facts,
+      registry: compatibilityRegistry
+    ).plan
+    let strategyRegistry = try FujifilmProtocolStrategyRegistry(
+      ptpInitDefinitions: [.currentWireBaseline, alias]
+    )
+    let environment = try FujifilmCompatibilityEnvironment(
+      compatibilityRegistry: compatibilityRegistry,
+      strategyRegistry: strategyRegistry
+    )
+    let engine = FujifilmProtocolEngine(
+      galleryService: CameraVendorRealtimeGalleryService(),
+      environment: environment
+    )
+
+    XCTAssertEqual(plan.ptpInitStrategy, aliasID)
+    try engine.bind(plan: plan)
+    XCTAssertEqual(
+      try engine.connectionAttemptRangeForBoundPtpInit(),
+      1...alias.retryTiming.connectionMaxAttempts
+    )
+  }
+
+  func testFujifilmProtocolEngineAttributesRetryOwnerToFirstMissingBarrier() {
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(forCompletedSteps: []),
+      .protocolEngine
+    )
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(forCompletedSteps: [.ptpTransportConnected]),
+      .ptpInitStrategy
+    )
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(
+        forCompletedSteps: [.ptpTransportConnected, .ptpInitAcknowledged]
+      ),
+      .protocolEngine
+    )
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(
+        forCompletedSteps: [.ptpTransportConnected, .ptpInitAcknowledged, .ptpSessionOpened]
+      ),
+      .negotiationStrategy
+    )
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(
+        forCompletedSteps: [
+          .ptpTransportConnected,
+          .ptpInitAcknowledged,
+          .ptpSessionOpened,
+          .functionNegotiated,
+        ]
+      ),
+      .galleryBootstrapStrategy
+    )
+  }
+
+  func testBoundPtpInitDefinitionOwnsRetryAttributionAtInitBarrier() {
+    let syntheticOwner = CameraConnectionRetryOwner.catalogRuntime
+
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(
+        forCompletedSteps: [.ptpTransportConnected],
+        ptpInitRetryOwner: syntheticOwner
+      ),
+      syntheticOwner
+    )
+    XCTAssertEqual(
+      FujifilmProtocolEngine.retryOwner(
+        forCompletedSteps: [],
+        ptpInitRetryOwner: syntheticOwner
+      ),
+      .protocolEngine
+    )
+  }
+
+  func testFujifilmProtocolEngineDoesNotRoutePostOpenFailureThroughConnectionRetry() {
+    XCTAssertTrue(
+      FujifilmProtocolEngine.shouldRetryConnection(
+        forCompletedSteps: [.ptpTransportConnected, .ptpInitAcknowledged]
+      )
+    )
+    XCTAssertFalse(
+      FujifilmProtocolEngine.shouldRetryConnection(
+        forCompletedSteps: [
+          .ptpTransportConnected,
+          .ptpInitAcknowledged,
+          .ptpSessionOpened,
+        ]
+      )
+    )
+  }
+
+  func testPtpOuterRetryDoesNotRetryAnIncompatiblePlanRevision() {
+    let error = NSError(
+      domain: "CameraConnectionExecutionState",
+      code: 22,
+      userInfo: [NSLocalizedDescriptionKey: "Unsupported revision requires session termination"]
+    )
+
+    XCTAssertFalse(CameraVendorPtpReconnectErrorPolicy.shouldRetry(error))
+  }
+
+  func testFunctionFactsCheckpointDoesNotInventBaselineFacts() {
+    let original = makeTestCameraConnectionPlan().protocolFacts
+    let inspection = CameraGalleryFunctionFacts.currentBaseline
+
+    XCTAssertFalse(inspection.hasResolvedFacts)
+    XCTAssertEqual(original.updating(functionFacts: inspection), original)
+  }
+
+  func testProductionEngineRevisesOnlyWhenFunctionInspectionProducesFacts() throws {
+    let engineSource = try runnerSource("CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift")
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+
+    XCTAssertTrue(engineSource.contains("inspectGalleryFunction"))
+    XCTAssertTrue(engineSource.contains("session.applyRevision"))
+    XCTAssertTrue(loaderSource.contains("reason: .functionFactsInspected"))
+  }
+
+  @MainActor
+  func testRuntimeTransportNotifiesTerminationExactlyOnceWithoutPhysicalSession() {
+    let galleryService = CameraSessionRuntimeGalleryServiceSpy()
+    var terminationCount = 0
+    let transport = CameraVendorGallerySessionRuntimeTransport(
+      galleryService: galleryService,
+      fileSaver: CameraSessionRuntimeFileSaverSpy(),
+      onRuntimeTermination: { terminationCount += 1 }
+    )
+
+    transport.terminateCameraCommunication(reason: "loader-failure")
+    transport.terminateCameraCommunication(reason: "runtime-cleanup")
+
+    XCTAssertEqual(terminationCount, 1)
+  }
+
+  func testRealtimeGalleryServiceCommitsPhysicalTeardownExactlyOnce() {
+    let service = CameraVendorRealtimeGalleryService()
+    var teardownCount = 0
+    service.physicalSessionTerminationDidCommitForTesting = {
+      teardownCount += 1
+    }
+
+    service.terminateCameraCommunication(reason: "user-cancel")
+    service.terminateCameraCommunication(reason: "transport-loss")
+
+    XCTAssertEqual(teardownCount, 1)
+  }
+
+  func testRealtimeGalleryServiceClosesTransportAfterActiveLaneOperationDrains() async {
+    let service = CameraVendorRealtimeGalleryService()
+    let started = expectation(description: "service lane operation started")
+    let transportClosed = expectation(description: "service transport closed")
+    let releaseOperation = DispatchSemaphore(value: 0)
+    service.physicalSessionTransportDidCloseForTesting = {
+      transportClosed.fulfill()
+    }
+    let operation = Task {
+      try await service.currentCommandLane.run(priority: .download) {
+        started.fulfill()
+        releaseOperation.wait()
+      }
+    }
+    await fulfillment(of: [started], timeout: 1)
+
+    service.terminateCameraCommunication(reason: "transport-loss")
+    releaseOperation.signal()
+    _ = await operation.result
+    await fulfillment(of: [transportClosed], timeout: 1)
+  }
+
+  func testRealtimeGalleryServiceAsyncTerminationReturnsAfterTransportClose() async {
+    let service = CameraVendorRealtimeGalleryService()
+    let started = expectation(description: "service lane operation started")
+    let releaseOperation = DispatchSemaphore(value: 0)
+    let eventsLock = NSLock()
+    var events: [String] = []
+    service.physicalSessionTransportDidCloseForTesting = {
+      eventsLock.withLock { events.append("transport-close") }
+    }
+    let operation = Task {
+      try await service.currentCommandLane.run(priority: .download) {
+        started.fulfill()
+        releaseOperation.wait()
+      }
+    }
+    await fulfillment(of: [started], timeout: 1)
+
+    let reset = Task {
+      let result = await service.terminateCameraCommunicationAndWait(
+        reason: "compatibility-lab-reset"
+      )
+      XCTAssertEqual(result, .succeeded)
+      eventsLock.withLock { events.append("reset-return") }
+    }
+    releaseOperation.signal()
+    _ = await operation.result
+    await reset.value
+
+    XCTAssertEqual(
+      eventsLock.withLock { events },
+      ["transport-close", "reset-return"]
+    )
+  }
+
+  func testRealtimeGalleryServiceConfigureWaitsForPreviousActiveLaneDrain() async {
+    let service = CameraVendorRealtimeGalleryService()
+    let previousLane = service.currentCommandLane
+    let started = expectation(description: "previous session operation started")
+    let releaseOperation = DispatchSemaphore(value: 0)
+    let stateLock = NSLock()
+    var configureFinished = false
+    let operation = Task {
+      try await previousLane.run(priority: .download) {
+        started.fulfill()
+        releaseOperation.wait()
+      }
+    }
+    await fulfillment(of: [started], timeout: 1)
+
+    let configure = Task.detached {
+      service.configure(connectionSummary: CameraVendorConnectionSummary(
+        deviceName: "X-T5",
+        serialNumber: "replacement-session"
+      ))
+      stateLock.withLock { configureFinished = true }
+    }
+    try? await Task.sleep(nanoseconds: 30_000_000)
+
+    XCTAssertFalse(stateLock.withLock { configureFinished })
+
+    releaseOperation.signal()
+    _ = await operation.result
+    _ = await configure.result
+
+    XCTAssertTrue(stateLock.withLock { configureFinished })
+    XCTAssertFalse(service.currentCommandLane === previousLane)
+    XCTAssertFalse(service.currentCommandLane.isTerminated)
+  }
+
+  func testPreGattRedFactsSelectOnlyTheCurrentBleStages() throws {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts,
+      revising: CameraConnectionPlanVersion(
+        id: CameraConnectionPlanID(rawValue: "pre-gatt-session"),
+        revision: 0
+      )
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .experimental)
+    XCTAssertEqual(decision.plan.pairingStrategy, .currentBaseline)
+    XCTAssertEqual(decision.plan.activationStrategy, .currentBaseline)
+    XCTAssertEqual(decision.plan.ptpInitStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.negotiationStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.galleryBootstrapStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.initialCatalogStrategy, .unsupported)
+
+    let snapshot = try FujifilmCompatibilityEnvironment.production.strategyRegistry.snapshot(
+      for: decision.plan
+    )
+    XCTAssertEqual(snapshot.activation, .currentWireBaseline)
+    XCTAssertNil(snapshot.ptpInit)
+    XCTAssertNil(snapshot.negotiation)
+    XCTAssertNil(snapshot.galleryBootstrap)
+    XCTAssertNil(snapshot.initialCatalog)
+  }
+
+  func testRememberedEndpointAllowsUnknownPreGattFactsToResolveVerifiedBleOnly() throws {
+    let facts = CameraProtocolFacts(
+      compatibilityFamily: nil,
+      advertisedServices: [],
+      discoveredCharacteristics: [],
+      bleEndpointEvidence: .rememberedPairedPeripheral
+    )
+
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts,
+      revising: CameraConnectionPlanVersion(
+        id: CameraConnectionPlanID(rawValue: "remembered-endpoint-pre-gatt"),
+        revision: 0
+      )
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .verified)
+    XCTAssertEqual(decision.confidence, .verified)
+    XCTAssertEqual(decision.plan.pairingStrategy, .currentBaseline)
+    XCTAssertEqual(decision.plan.activationStrategy, .currentBaseline)
+    XCTAssertEqual(decision.plan.ptpInitStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.negotiationStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.galleryBootstrapStrategy, .unsupported)
+    XCTAssertEqual(decision.plan.initialCatalogStrategy, .unsupported)
+  }
+
+  func testUnknownPreGattFactsWithoutRememberedEndpointRemainUnsupported() {
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: CameraProtocolFacts(
+        compatibilityFamily: nil,
+        advertisedServices: [],
+        discoveredCharacteristics: [],
+        bleEndpointEvidence: .none
+      )
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .unsupported)
+    XCTAssertEqual(decision.confidence, .none)
+    XCTAssertEqual(decision.plan.activationStrategy, .unsupported)
+  }
+
+  func testBleEndpointEvidenceSurvivesFactRevisionsAndDefaultsLegacyDecodingToNone() throws {
+    let endpointFacts = CameraProtocolFacts(
+      compatibilityFamily: nil,
+      advertisedServices: [],
+      discoveredCharacteristics: ["characteristic"],
+      bleEndpointEvidence: .rememberedPairedPeripheral
+    )
+
+    XCTAssertEqual(
+      endpointFacts.beforeGattDiscovery.bleEndpointEvidence,
+      .rememberedPairedPeripheral
+    )
+    XCTAssertEqual(
+      endpointFacts.updating(
+        successfulInitStrategy: .vendorLegacyCurrentBaseline,
+        operationTransport: .cameraVendorLegacy
+      ).bleEndpointEvidence,
+      .rememberedPairedPeripheral
+    )
+    XCTAssertEqual(
+      endpointFacts.updating(functionFacts: CameraGalleryFunctionFacts(
+        functionMode: 1,
+        cameraFunctionVersion: 2,
+        selectedFunctionVersion: 3
+      )).bleEndpointEvidence,
+      .rememberedPairedPeripheral
+    )
+
+    let legacyJSON = Data(
+      #"{"compatibilityFamily":null,"advertisedServices":[],"discoveredCharacteristics":[]}"#.utf8
+    )
+    let decoded = try JSONDecoder().decode(CameraProtocolFacts.self, from: legacyJSON)
+    XCTAssertEqual(decoded.bleEndpointEvidence, .none)
+  }
+
+  func testRememberedCompatibilityFactsUseEndpointEvidenceWithoutFabricatingCapabilities() throws {
+    let suiteName = "RunnerTests.RememberedEndpointFacts.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let peripheralID = UUID()
+    store.save(CameraVendorPairedCameraRecord(
+      peripheralID: peripheralID,
+      deviceName: "remembered-camera",
+      serialNumber: "serial",
+      appVariant: .referenceApp,
+      preferredWifiNetwork: nil
+    ))
+    let service = CameraVendorBluetoothService(pairingStore: store)
+
+    let facts = try XCTUnwrap(service.rememberedCompatibilityFacts(peripheralID: peripheralID))
+
+    XCTAssertEqual(facts.protocolFacts.bleEndpointEvidence, .rememberedPairedPeripheral)
+    XCTAssertNil(facts.protocolFacts.compatibilityFamily)
+    XCTAssertTrue(facts.protocolFacts.advertisedServices.isEmpty)
+    XCTAssertTrue(facts.protocolFacts.discoveredCharacteristics.isEmpty)
+  }
+
+  func testRememberedCompatibilityFactsReloadPersistedRecordWhenInMemorySnapshotIsStale() throws {
+    let suiteName = "RunnerTests.RememberedEndpointFactsStaleCache.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let initialPeripheralID = UUID()
+    let newlyPersistedPeripheralID = UUID()
+    store.save(CameraVendorPairedCameraRecord(
+      peripheralID: initialPeripheralID,
+      deviceName: "initial-camera",
+      serialNumber: "initial-serial",
+      appVariant: .referenceApp,
+      preferredWifiNetwork: nil
+    ))
+    let service = CameraVendorBluetoothService(pairingStore: store)
+
+    store.save(CameraVendorPairedCameraRecord(
+      peripheralID: newlyPersistedPeripheralID,
+      deviceName: "newly-paired-camera",
+      serialNumber: "new-serial",
+      appVariant: .referenceApp,
+      preferredWifiNetwork: nil
+    ))
+
+    let facts = try XCTUnwrap(
+      service.rememberedCompatibilityFacts(peripheralID: newlyPersistedPeripheralID)
+    )
+
+    XCTAssertEqual(facts.observedIdentity.modelName, "newly-paired-camera")
+    XCTAssertEqual(
+      facts.protocolFacts.bleEndpointEvidence,
+      .rememberedPairedPeripheral
+    )
+    XCTAssertEqual(
+      FujifilmCompatibilityEnvironment.production.resolve(
+        protocolFacts: facts.protocolFacts
+      ).plan.supportStatus,
+      .verified
+    )
+  }
+
+  func testLoaderStartsRememberedEndpointThenFailsClosedOnMismatchedGattBeforeWrites() async throws {
+    enum ExpectedGattError: Error { case unsupported }
+    let loader = CameraVendorGalleryMainlineSessionLoader(
+      galleryService: CameraVendorRealtimeGalleryService()
+    )
+    let initialFacts = CameraCompatibilityFacts(
+      observedIdentity: .unknown,
+      protocolFacts: CameraProtocolFacts(
+        compatibilityFamily: nil,
+        advertisedServices: [],
+        discoveredCharacteristics: [],
+        bleEndpointEvidence: .rememberedPairedPeripheral
+      )
+    )
+    var didStartBleConnection = false
+    var generatedWrites: [CameraVendorBleWriteRequest] = []
+
+    do {
+      _ = try await loader.loadGallerySession(
+        context: IOSCameraConnectionContext(
+          cameraID: "remembered-camera",
+          pairingRecord: nil,
+          wifiCredential: nil,
+          ptpSessionID: nil,
+          rememberedPeripheralID: UUID(),
+          compatibilityFacts: initialFacts
+        ),
+        publishStep: { _ in },
+        performBleConnection: { activationResolver in
+          didStartBleConnection = true
+          let mismatchedGattFacts = CameraCompatibilityFacts(
+            observedIdentity: .unknown,
+            protocolFacts: CameraProtocolFacts(
+              compatibilityFamily: nil,
+              advertisedServices: [],
+              discoveredCharacteristics: []
+            )
+          )
+          do {
+            let definition = try activationResolver(mismatchedGattFacts)
+            generatedWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+              for: .officialImportImage,
+              activationDefinition: definition
+            )
+            return CameraVendorConnectionSummary(
+              deviceName: "remembered-camera",
+              serialNumber: "serial"
+            )
+          } catch {
+            throw ExpectedGattError.unsupported
+          }
+        },
+        compatibilityLabReset: { _ in .failed }
+      )
+      XCTFail("Mismatched post-GATT facts must stop the remembered route")
+    } catch {
+      XCTAssertTrue(error is IOSCameraConnectionIssue || error is ExpectedGattError)
+    }
+
+    XCTAssertTrue(didStartBleConnection)
+    XCTAssertTrue(generatedWrites.isEmpty)
+  }
+
+  func testLoaderStartsASecondRememberedAttemptAfterTheFirstFailsBeforeGatt() async throws {
+    enum ExpectedAttemptFailure: Error { case failedBeforeGatt }
+    let galleryService = CameraVendorRealtimeGalleryService()
+    let loader = CameraVendorGalleryMainlineSessionLoader(
+      galleryService: galleryService
+    )
+    let context = IOSCameraConnectionContext(
+      cameraID: "remembered-camera",
+      pairingRecord: nil,
+      wifiCredential: nil,
+      ptpSessionID: nil,
+      rememberedPeripheralID: UUID(),
+      compatibilityFacts: CameraCompatibilityFacts(
+        observedIdentity: .unknown,
+        protocolFacts: CameraProtocolFacts(
+          compatibilityFamily: nil,
+          advertisedServices: [],
+          discoveredCharacteristics: [],
+          bleEndpointEvidence: .rememberedPairedPeripheral
+        )
+      )
+    )
+    var attemptCount = 0
+
+    for _ in 0..<2 {
+      do {
+        _ = try await loader.loadGallerySession(
+          context: context,
+          publishStep: { _ in },
+          performBleConnection: { _ in
+            attemptCount += 1
+            throw ExpectedAttemptFailure.failedBeforeGatt
+          },
+          compatibilityLabReset: { _ in .failed }
+        )
+        XCTFail("A pre-GATT connection failure must terminate the attempt")
+      } catch {
+        XCTAssertFalse(
+          error.localizedDescription.contains(
+            "Only an adjacent revision of the bound session plan is allowed"
+          )
+        )
+      }
+    }
+
+    XCTAssertEqual(attemptCount, 2)
+  }
+
+  func testRememberedCompatibilityFactsMergeOnlySamePeripheralAdvertisementServices() throws {
+    let source = try runnerSource("CameraVendorBluetoothService.swift")
+    let discoveredCameraStart = try XCTUnwrap(
+      source.range(of: "struct CameraVendorDiscoveredCamera: Equatable")?.lowerBound
+    )
+    let discoveredCameraEnd = try XCTUnwrap(
+      source.range(
+        of: "\nenum CameraVendorAdvertisementAdmission",
+        range: discoveredCameraStart..<source.endIndex
+      )?.lowerBound
+    )
+    let discoveredCameraBody = String(source[discoveredCameraStart..<discoveredCameraEnd])
+    XCTAssertTrue(discoveredCameraBody.contains("let advertisedServiceUUIDs: Set<String>"))
+
+    let factsStart = try XCTUnwrap(
+      source.range(of: "func rememberedCompatibilityFacts(peripheralID: UUID)")?.lowerBound
+    )
+    let factsEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  var requiresSystemBluetoothPairingCleanup",
+        range: factsStart..<source.endIndex
+      )?.lowerBound
+    )
+    let factsBody = String(source[factsStart..<factsEnd])
+    XCTAssertTrue(
+      factsBody.contains("discoveredCameras.first(where: { $0.id == peripheralID })")
+    )
+    XCTAssertTrue(factsBody.contains("observedCamera?.advertisedServiceUUIDs ?? []"))
+    XCTAssertFalse(factsBody.contains("record.deviceName.uppercased"))
+    XCTAssertFalse(factsBody.contains("switch record.appVariant"))
+    XCTAssertTrue(factsBody.contains("bleEndpointEvidence: .rememberedPairedPeripheral"))
+
+    let currentFactsStart = try XCTUnwrap(
+      source.range(of: "private func currentCompatibilityFacts(modelName: String?)")?.lowerBound
+    )
+    let currentFactsEnd = try XCTUnwrap(
+      source.range(
+        of: "\n  private func maybeFinishHandshakeAfterReceivingWifiConfiguration",
+        range: currentFactsStart..<source.endIndex
+      )?.lowerBound
+    )
+    let currentFactsBody = String(source[currentFactsStart..<currentFactsEnd])
+    XCTAssertFalse(currentFactsBody.contains("rememberedPairedPeripheral"))
+
+    let upsertStart = try XCTUnwrap(
+      source.range(of: "private func upsertCamera(")?.lowerBound
+    )
+    let upsertEnd = try XCTUnwrap(
+      source.range(of: "\n  private func hexString", range: upsertStart..<source.endIndex)?.lowerBound
+    )
+    let upsertBody = String(source[upsertStart..<upsertEnd])
+    XCTAssertTrue(upsertBody.contains("serviceUUIDs: [String]"))
+    XCTAssertTrue(upsertBody.contains("advertisedServiceUUIDs: Set(serviceUUIDs.map"))
+  }
+
+  func testOrchestratorAppliesGattRevisionBeforeTheNextBleStage() async throws {
+    let preGattFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let initialDecision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: preGattFacts.protocolFacts,
+      revising: CameraConnectionPlanVersion(
+        id: CameraConnectionPlanID(rawValue: "orchestrator-pre-gatt"),
+        revision: 0
+      )
+    )
+    let fullFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let revisedDecision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: fullFacts.protocolFacts,
+      revising: initialDecision.plan.version
+    )
+    let state = CameraConnectionExecutionState(plan: initialDecision.plan)
+    var revisionSeenByTransferAuthorization: Int?
+    let credential = try XCTUnwrap(IOSCameraWifiCredential.official(
+      ssid: "FUJIFILM-X-T5",
+      passphrase: "secret",
+      bssid: nil,
+      source: .bleHandshake
+    ))
+    let orchestrator = CameraConnectionOrchestrator(
+      executionState: state,
+      onStepCompleted: { step, _ in
+        guard step == .reconnectPairedBle else { return }
+        _ = try state.applyRevision(revisedDecision.plan, reason: .gattDiscoveryCompleted)
+      },
+      runners: [
+        IOSCameraConnectionStepRunner(step: .reconnectPairedBle) { context in
+          IOSCameraConnectionStepExecution(
+            context: context,
+            evidence: .bleIdentityVerified(cameraID: context.cameraID)
+          )
+        },
+        IOSCameraConnectionStepRunner(step: .transferAuthorization) { context in
+          revisionSeenByTransferAuthorization = state.plan.revision
+          return IOSCameraConnectionStepExecution(
+            context: context,
+            evidence: .officialWifiCredential(credential)
+          )
+        },
+      ]
+    )
+
+    _ = try await orchestrator.connect(context: IOSCameraConnectionContext(
+      cameraID: "X-T5",
+      pairingRecord: nil,
+      wifiCredential: nil,
+      ptpSessionID: nil
+    ))
+
+    XCTAssertEqual(revisionSeenByTransferAuthorization, revisedDecision.plan.revision)
+    XCTAssertEqual(orchestrator.currentPlan, revisedDecision.plan)
+  }
+
+  func testProtocolEngineStartsRememberedBleThroughTheBoundActivationPlan() async throws {
+    let preGattFacts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    let plan = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: preGattFacts.protocolFacts
+    ).plan
+    let galleryService = CameraVendorRealtimeGalleryService()
+    let engine = FujifilmProtocolEngine(galleryService: galleryService)
+    try engine.bind(plan: plan)
+    let executionState = CameraConnectionExecutionState(plan: plan)
+    var receivedActivationDefinition: ActivationStrategyDefinition?
+    let summary = CameraVendorConnectionSummary(
+      deviceName: "X-T5",
+      serialNumber: "serial",
+      preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+        ssid: "FUJIFILM-X-T5",
+        passphrase: "secret",
+        isHidden: false,
+        bssid: nil
+      ),
+      verifiedConnectionSteps: [
+        .reconnectPairedBle,
+        .transferAuthorization,
+        .activateCameraWifi,
+        .waitCameraWifiReady,
+      ],
+      compatibilityFacts: makeCameraCompatibilityFacts(for: makeTestCameraConnectionPlan())
+    )
+
+    let result = try await engine.executeReconnectPairedBleStep(
+      context: IOSCameraConnectionContext(
+        cameraID: "X-T5",
+        pairingRecord: nil,
+        wifiCredential: nil,
+        ptpSessionID: nil
+      ),
+      onGattFacts: { facts in
+        let revisedPlan = FujifilmCompatibilityEnvironment.production.resolve(
+          protocolFacts: facts.protocolFacts,
+          revising: plan.version
+        ).plan
+        _ = try executionState.applyRevision(
+          revisedPlan,
+          reason: .gattDiscoveryCompleted
+        )
+        return executionState.plan
+      },
+      performConnection: { activationResolver in
+        receivedActivationDefinition = try activationResolver(
+          try XCTUnwrap(summary.compatibilityFacts)
+        )
+        XCTAssertEqual(engine.boundPlan, executionState.plan)
+        return summary
+      }
+    )
+
+    XCTAssertEqual(receivedActivationDefinition, .currentWireBaseline)
+    XCTAssertEqual(result.summary, summary)
+    XCTAssertEqual(result.execution.evidence, .bleIdentityVerified(cameraID: "X-T5"))
+  }
+
+  func testGattActivationResolutionGateRejectsSecondResolutionBeforeGeneratingWrites() throws {
+    let gate = CameraVendorGattActivationResolutionGate()
+    let facts = makeCameraCompatibilityFacts(for: makeTestCameraConnectionPlan())
+    _ = try gate.resolve(facts: facts) { _ in .currentWireBaseline }
+    var generatedWrites: [CameraVendorBleWriteRequest] = []
+
+    XCTAssertThrowsError(
+      try {
+        let definition = try gate.resolve(facts: facts) { _ in .currentWireBaseline }
+        generatedWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+          for: .officialImportImage,
+          activationDefinition: definition
+        )
+      }()
+    ) { error in
+      XCTAssertEqual(
+        error as? CameraVendorGattActivationResolutionError,
+        .alreadyAttempted
+      )
+    }
+    XCTAssertTrue(generatedWrites.isEmpty)
+  }
+
+  func testGattActivationResolutionGateFailsClosedBeforeWrites() throws {
+    enum ExpectedResolverError: Error { case failed }
+    let facts = makeCameraCompatibilityFacts(for: makeTestCameraConnectionPlan())
+    let cases: [
+      (
+        String,
+        (CameraCompatibilityFacts) throws -> ActivationStrategyDefinition,
+        CameraVendorGattActivationResolutionError?
+      )
+    ] = [
+      (
+        "unsupported",
+        { _ in
+          ActivationStrategyDefinition(
+            id: .unsupported,
+            launchRequestPayload: Data([0xFF]),
+            allowsUnverifiedWifiHandoffAfterRecoverableError: false
+          )
+        },
+        .invalidDefinition(id: .unsupported, supportStatus: .verified)
+      ),
+      (
+        "unverified",
+        { _ in
+          ActivationStrategyDefinition(
+            id: ActivationStrategyID(rawValue: "experimental-activation"),
+            launchRequestPayload: Data([0xFE]),
+            allowsUnverifiedWifiHandoffAfterRecoverableError: false,
+            supportStatus: .experimental
+          )
+        },
+        .invalidDefinition(
+          id: ActivationStrategyID(rawValue: "experimental-activation"),
+          supportStatus: .experimental
+        )
+      ),
+      ("resolver-error", { _ in throw ExpectedResolverError.failed }, nil),
+    ]
+
+    for (name, resolver, expectedGateError) in cases {
+      let gate = CameraVendorGattActivationResolutionGate()
+      var generatedWrites: [CameraVendorBleWriteRequest] = []
+      XCTAssertThrowsError(
+        try {
+          let definition = try gate.resolve(facts: facts, using: resolver)
+          generatedWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+            for: .officialImportImage,
+            activationDefinition: definition
+          )
+        }(),
+        name
+      ) { error in
+        if let expectedGateError {
+          XCTAssertEqual(error as? CameraVendorGattActivationResolutionError, expectedGateError)
+        } else {
+          XCTAssertTrue(error is ExpectedResolverError)
+        }
+      }
+      XCTAssertTrue(generatedWrites.isEmpty, name)
+    }
+  }
+
+  func testProtocolEngineRejectsUnregisteredGattActivationBeforeWrites() async throws {
+    let initialPlan = makeTestCameraConnectionPlan()
+    let unknownActivation = ActivationStrategyID(rawValue: "unregistered-gatt-activation")
+    let revisedPlan = CameraConnectionPlan(
+      id: initialPlan.id,
+      revision: initialPlan.revision + 1,
+      registryVersion: initialPlan.registryVersion,
+      supportStatus: initialPlan.supportStatus,
+      protocolFacts: initialPlan.protocolFacts,
+      pairingStrategy: initialPlan.pairingStrategy,
+      activationStrategy: unknownActivation,
+      ptpInitStrategy: initialPlan.ptpInitStrategy,
+      negotiationStrategy: initialPlan.negotiationStrategy,
+      galleryBootstrapStrategy: initialPlan.galleryBootstrapStrategy,
+      initialCatalogStrategy: initialPlan.initialCatalogStrategy
+    )
+    let engine = FujifilmProtocolEngine(galleryService: CameraVendorRealtimeGalleryService())
+    try engine.bind(plan: initialPlan)
+    var generatedWrites: [CameraVendorBleWriteRequest] = []
+
+    do {
+      _ = try await engine.executeReconnectPairedBleStep(
+        context: IOSCameraConnectionContext(
+          cameraID: "X-T5",
+          pairingRecord: nil,
+          wifiCredential: nil,
+          ptpSessionID: nil
+        ),
+        onGattFacts: { _ in revisedPlan },
+        performConnection: { activationResolver in
+          let definition = try activationResolver(
+            self.makeCameraCompatibilityFacts(for: initialPlan)
+          )
+          generatedWrites = CameraVendorReferenceAppTransferActivationPlan.writes(
+            for: .officialImportImage,
+            activationDefinition: definition
+          )
+          XCTFail("unregistered strategy must fail before returning a definition")
+          throw CancellationError()
+        }
+      )
+      XCTFail("unregistered strategy must fail the BLE step")
+    } catch {
+      XCTAssertEqual(
+        error as? FujifilmProtocolStrategyRegistryError,
+        .unregistered(kind: "activation", id: unknownActivation.rawValue)
+      )
+    }
+    XCTAssertTrue(generatedWrites.isEmpty)
+  }
+
+  func testRememberedGalleryAttemptTerminatesWhenActivationResolutionFails() async {
+    let attempt = CameraVendorRememberedGalleryAttempt()
+    let expected = IOSCameraConnectionIssue(
+      step: .reconnectPairedBle,
+      reason: "typed activation resolution failed"
+    )
+
+    do {
+      _ = try await attempt.wait { fail in
+        fail(expected)
+        return true
+      }
+      XCTFail("typed activation failure must terminate the async attempt")
+    } catch {
+      XCTAssertEqual(error as? IOSCameraConnectionIssue, expected)
+    }
+  }
+
+  func testRememberedGalleryAttemptDeliversFailureRecordedBeforeWait() async {
+    let attempt = CameraVendorRememberedGalleryAttempt()
+    let expected = IOSCameraConnectionIssue(
+      step: .reconnectPairedBle,
+      reason: "failed before continuation registration"
+    )
+    attempt.fail(expected)
+    var didStart = false
+
+    do {
+      _ = try await attempt.wait { _ in
+        didStart = true
+        return true
+      }
+      XCTFail("stored failure must terminate wait")
+    } catch {
+      XCTAssertEqual(error as? IOSCameraConnectionIssue, expected)
+    }
+    XCTAssertFalse(didStart)
+  }
+
+  func testRememberedGalleryAttemptDeliversSuccessRecordedBeforeWait() async throws {
+    let attempt = CameraVendorRememberedGalleryAttempt()
+    let expected = CameraVendorConnectionSummary(
+      deviceName: "X-T5",
+      serialNumber: "serial"
+    )
+    attempt.succeed(expected)
+    var didStart = false
+
+    let summary = try await attempt.wait { _ in
+      didStart = true
+      return true
+    }
+
+    XCTAssertEqual(summary, expected)
+    XCTAssertFalse(didStart)
+  }
+
+  func testRememberedGalleryTerminalOwnerRoutesConnectScanAndIdentityFailureExactlyOnce() {
+    let cases: [CameraVendorRememberedGalleryTerminalFailure] = [
+      .bleConnectFailed(reason: "connection refused"),
+      .scanTimedOut,
+      .identityMismatch,
+    ]
+
+    for firstFailure in cases {
+      var issues: [IOSCameraConnectionIssue] = []
+      let owner = CameraVendorRememberedGalleryTerminalOwner(
+        targetPeripheralID: UUID()
+      ) { issues.append($0) }
+
+      XCTAssertTrue(owner.fail(firstFailure, intent: .rememberedGallery))
+      XCTAssertFalse(owner.fail(.activationNotReady, intent: .rememberedGallery))
+      XCTAssertEqual(issues.count, 1)
+      XCTAssertEqual(owner.terminalFailure, firstFailure)
+    }
+  }
+
+  func testRememberedGalleryTerminalOwnerDoesNotTerminateFreshPairing() {
+    var issues: [IOSCameraConnectionIssue] = []
+    let owner = CameraVendorRememberedGalleryTerminalOwner(
+      targetPeripheralID: UUID()
+    ) { issues.append($0) }
+
+    XCTAssertFalse(
+      owner.fail(
+        .bleConnectFailed(reason: "fresh pairing connect failure"),
+        intent: .freshPairing
+      )
+    )
+    XCTAssertTrue(issues.isEmpty)
+    XCTAssertNil(owner.terminalFailure)
+  }
+
+  func testRememberedGalleryTerminalRouterEndsCharacteristicDiscoveryFailure() {
+    let peripheralID = UUID()
+    var issues: [IOSCameraConnectionIssue] = []
+    let owner = CameraVendorRememberedGalleryTerminalOwner(
+      targetPeripheralID: peripheralID
+    ) { issues.append($0) }
+
+    XCTAssertTrue(
+      CameraVendorRememberedGalleryTerminalRouter.routeCharacteristicDiscoveryFailure(
+        reason: "attribute not found",
+        callbackPeripheralID: peripheralID,
+        intent: .rememberedGallery,
+        owner: owner
+      )
+    )
+    XCTAssertEqual(
+      owner.terminalFailure,
+      .gattCharacteristicDiscoveryFailed(reason: "attribute not found")
+    )
+    XCTAssertEqual(issues.count, 1)
+  }
+
+  func testRememberedGalleryTerminalRouterEndsOnlyUnrecoverableUnexpectedDisconnect() {
+    let peripheralID = UUID()
+    var terminalIssues: [IOSCameraConnectionIssue] = []
+    let terminalOwner = CameraVendorRememberedGalleryTerminalOwner(
+      targetPeripheralID: peripheralID
+    ) {
+      terminalIssues.append($0)
+    }
+    XCTAssertTrue(
+      CameraVendorRememberedGalleryTerminalRouter.routeUnexpectedBleDisconnect(
+        callbackPeripheralID: peripheralID,
+        intent: .rememberedGallery,
+        didCompleteHandshake: false,
+        isExpectedWifiHandoff: false,
+        isRecoveryInProgress: false,
+        owner: terminalOwner
+      )
+    )
+    XCTAssertEqual(terminalOwner.terminalFailure, .bleDisconnected)
+    XCTAssertEqual(terminalIssues.count, 1)
+
+    for (didCompleteHandshake, isExpectedWifiHandoff, isRecoveryInProgress) in [
+      (true, false, false),
+      (false, true, false),
+      (false, false, true),
+    ] {
+      var issues: [IOSCameraConnectionIssue] = []
+      let owner = CameraVendorRememberedGalleryTerminalOwner(
+        targetPeripheralID: peripheralID
+      ) { issues.append($0) }
+      XCTAssertFalse(
+        CameraVendorRememberedGalleryTerminalRouter.routeUnexpectedBleDisconnect(
+          callbackPeripheralID: peripheralID,
+          intent: .rememberedGallery,
+          didCompleteHandshake: didCompleteHandshake,
+          isExpectedWifiHandoff: isExpectedWifiHandoff,
+          isRecoveryInProgress: isRecoveryInProgress,
+          owner: owner
+        )
+      )
+      XCTAssertTrue(issues.isEmpty)
+    }
+  }
+
+  func testRememberedGalleryTerminalRouterIgnoresLateCallbacksFromPreviousPeripheral() {
+    let previousPeripheralID = UUID()
+    let currentPeripheralID = UUID()
+    var issues: [IOSCameraConnectionIssue] = []
+    let owner = CameraVendorRememberedGalleryTerminalOwner(
+      targetPeripheralID: currentPeripheralID
+    ) { issues.append($0) }
+
+    XCTAssertFalse(
+      CameraVendorRememberedGalleryTerminalRouter.routeCharacteristicDiscoveryFailure(
+        reason: "late characteristic callback",
+        callbackPeripheralID: previousPeripheralID,
+        intent: .rememberedGallery,
+        owner: owner
+      )
+    )
+    XCTAssertFalse(
+      CameraVendorRememberedGalleryTerminalRouter.routeUnexpectedBleDisconnect(
+        callbackPeripheralID: previousPeripheralID,
+        intent: .rememberedGallery,
+        didCompleteHandshake: false,
+        isExpectedWifiHandoff: false,
+        isRecoveryInProgress: false,
+        owner: owner
+      )
+    )
+    XCTAssertNil(owner.terminalFailure)
+    XCTAssertTrue(issues.isEmpty)
+  }
+
+  func testRememberedGalleryTerminalRouterTerminatesCurrentPeripheralExactlyOnce() {
+    let currentPeripheralID = UUID()
+    var issues: [IOSCameraConnectionIssue] = []
+    let owner = CameraVendorRememberedGalleryTerminalOwner(
+      targetPeripheralID: currentPeripheralID
+    ) { issues.append($0) }
+
+    XCTAssertTrue(
+      CameraVendorRememberedGalleryTerminalRouter.routeCharacteristicDiscoveryFailure(
+        reason: "current characteristic callback",
+        callbackPeripheralID: currentPeripheralID,
+        intent: .rememberedGallery,
+        owner: owner
+      )
+    )
+    XCTAssertFalse(
+      CameraVendorRememberedGalleryTerminalRouter.routeUnexpectedBleDisconnect(
+        callbackPeripheralID: currentPeripheralID,
+        intent: .rememberedGallery,
+        didCompleteHandshake: false,
+        isExpectedWifiHandoff: false,
+        isRecoveryInProgress: false,
+        owner: owner
+      )
+    )
+    XCTAssertEqual(
+      owner.terminalFailure,
+      .gattCharacteristicDiscoveryFailed(reason: "current characteristic callback")
+    )
+    XCTAssertEqual(issues.count, 1)
+  }
+
+  func testRememberedGalleryProductionEntryRequiresExplicitResolverAndFailureCallback() throws {
+    let serviceSource = try runnerSource("CameraVendorBluetoothService.swift")
+    let bridgeSource = try runnerSource("CameraVendorConnectFlowBridge.swift")
+
+    XCTAssertFalse(
+      serviceSource.contains("func startRememberedCameraConnection(peripheralID: UUID) -> Bool")
+    )
+    XCTAssertTrue(serviceSource.contains("activationResolver: @escaping"))
+    XCTAssertTrue(serviceSource.contains("onRememberedGalleryFailure: @escaping"))
+    XCTAssertTrue(bridgeSource.contains("CameraVendorRememberedGalleryAttempt"))
+  }
+
+  func testRememberedGalleryDoesNotStartBluetoothBeforeThePlanLoader() throws {
+    let bridgeSource = try runnerSource("CameraVendorConnectFlowBridge.swift")
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let coordinatorSource = try runnerSource("CameraCore/Orchestration/CameraConnectFlowCoordinator.swift")
+    let enterStart = try XCTUnwrap(
+      bridgeSource.range(
+        of: "func enterRememberedGallery(record: IOSCameraRememberedCameraRecord) async throws -> IOSCameraConnectionContext"
+      )?.lowerBound
+    )
+    let enterEnd = try XCTUnwrap(
+      bridgeSource.range(of: "\n  func loadGallerySession(", range: enterStart..<bridgeSource.endIndex)?.lowerBound
+    )
+    let enterBody = String(bridgeSource[enterStart..<enterEnd])
+
+    XCTAssertFalse(enterBody.contains("startRememberedCameraConnection"))
+    XCTAssertTrue(bridgeSource.contains("performRememberedBluetoothConnection"))
+    XCTAssertTrue(loaderSource.contains("performBleConnection:"))
+    XCTAssertTrue(loaderSource.contains("onStepCompleted:"))
+    XCTAssertFalse(coordinatorSource.contains("publishConnectionStep(.reconnectPairedBle)\n    var didEnterGalleryLoader"))
+  }
+
+  private func makeExperimentalPtpLabCandidate(
+    candidateID: String,
+    strategyID: String,
+    barrier: IOSCameraConnectionStep = .ptpInitAcknowledged,
+    evidenceID: String? = nil,
+    evidenceSource: String = "same-device-capture"
+  ) -> CameraCompatibilityLabCandidate {
+    let baseline = PtpInitStrategyDefinition.currentWireBaseline
+    let definition = PtpInitStrategyDefinition(
+      id: PtpInitStrategyID(rawValue: strategyID),
+      packetVariants: baseline.packetVariants,
+      ackParser: baseline.ackParser,
+      startupDelaySeconds: baseline.startupDelaySeconds,
+      retryTiming: baseline.retryTiming,
+      supportStatus: .experimental
+    )
+    return CameraCompatibilityLabCandidate(
+      id: candidateID,
+      barrier: barrier,
+      strategyDefinition: .ptpInit(definition),
+      evidence: CameraCompatibilityLabEvidence(
+        id: evidenceID ?? "evidence-\(candidateID)",
+        source: evidenceSource
+      ),
+      resetRequirement: .fullConnectionReset
+    )
+  }
+
+  private func makeCompatibilityLabCandidateProvider(
+    _ candidates: [CameraCompatibilityLabCandidate]
+  ) throws -> CameraCompatibilityLabCandidateProvider {
+    CameraCompatibilityLabCandidateProvider(
+      catalog: try CameraCompatibilityLabCandidateCatalog(
+        candidates: candidates,
+        emptyReason: nil
+      )
+    )
+  }
+
+  func testCompatibilityLabCandidateRevisesExactlyOnePlanVariable() throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "ptp-init-single-variable",
+      strategyID: "lab-ptp-init"
+    )
+
+    let revised = try candidate.revisedPlan(from: baseline)
+
+    XCTAssertEqual(revised.id, baseline.id)
+    XCTAssertEqual(revised.revision, baseline.revision + 1)
+    XCTAssertEqual(revised.supportStatus, .experimental)
+    XCTAssertEqual(revised.ptpInitStrategy.rawValue, "lab-ptp-init")
+    XCTAssertEqual(revised.pairingStrategy, baseline.pairingStrategy)
+    XCTAssertEqual(revised.activationStrategy, baseline.activationStrategy)
+    XCTAssertEqual(revised.negotiationStrategy, baseline.negotiationStrategy)
+    XCTAssertEqual(revised.galleryBootstrapStrategy, baseline.galleryBootstrapStrategy)
+    XCTAssertEqual(revised.initialCatalogStrategy, baseline.initialCatalogStrategy)
+  }
+
+  func testCompatibilityLabReleaseFailsClosedWithoutResetOrRouteExecution() async throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "release-must-not-run",
+      strategyID: "release-must-not-run"
+    )
+    var diagnostics: [String] = []
+    let lab = try CameraCompatibilityLab(
+      buildChannel: .release,
+      candidateProvider: try makeCompatibilityLabCandidateProvider([candidate]),
+      diagnosticHandler: { diagnostics.append($0) }
+    )
+    var resetCount = 0
+    var routeExecutionCount = 0
+
+    let result = await lab.run(
+      formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
+        firstMissingBarrier: .ptpInitAcknowledged,
+        failedPlan: baseline
+      ),
+      reset: { _ in
+        resetCount += 1
+        return .succeeded
+      },
+      executeProductionRoute: { _, _ in
+        routeExecutionCount += 1
+        return .succeeded
+      }
+    )
+
+    XCTAssertEqual(result, .unsupported(.releaseBuild))
+    XCTAssertEqual(resetCount, 0)
+    XCTAssertEqual(routeExecutionCount, 0)
+    XCTAssertEqual(diagnostics.count, 1)
+    XCTAssertTrue(diagnostics[0].contains("firstMissingBarrier=ptpInitAcknowledged"))
+    XCTAssertTrue(diagnostics[0].contains("terminalOutcome=unsupported"))
+  }
+
+  func testCompatibilityLabRejectsVerifiedPlanRegressionBeforeResetOrRoute() async throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "verified-regression-must-not-run",
+      strategyID: "verified-regression-must-not-run"
+    )
+    var diagnostics: [String] = []
+    let lab = try CameraCompatibilityLab(
+      buildChannel: .debug,
+      candidateProvider: try makeCompatibilityLabCandidateProvider([candidate]),
+      diagnosticHandler: { diagnostics.append($0) }
+    )
+    var resetCount = 0
+    var routeExecutionCount = 0
+
+    let result = await lab.run(
+      formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
+        firstMissingBarrier: .ptpInitAcknowledged,
+        failedPlan: baseline
+      ),
+      reset: { _ in
+        resetCount += 1
+        return .succeeded
+      },
+      executeProductionRoute: { _, _ in
+        routeExecutionCount += 1
+        return .succeeded
+      }
+    )
+
+    XCTAssertEqual(result, .unsupported(.verifiedPlanRegression))
+    XCTAssertEqual(resetCount, 0)
+    XCTAssertEqual(routeExecutionCount, 0)
+    XCTAssertEqual(diagnostics.count, 1)
+    XCTAssertTrue(diagnostics[0].contains("reason=verifiedPlanRegression"))
+    XCTAssertTrue(diagnostics[0].contains("candidateProviderReason=notEvaluated"))
+  }
+
+  func testCompatibilityLabRequiresCompletedFormalRouteFailure() async throws {
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "formal-route-first",
+      strategyID: "formal-route-first"
+    )
+    let lab = try CameraCompatibilityLab(
+      buildChannel: .debug,
+      candidateProvider: try makeCompatibilityLabCandidateProvider([candidate]),
+      diagnosticHandler: { _ in }
+    )
+    var routeExecutionCount = 0
+
+    let result = await lab.run(
+      formalRouteFailure: nil,
+      reset: { _ in .succeeded },
+      executeProductionRoute: { _, _ in
+        routeExecutionCount += 1
+        return .succeeded
+      }
+    )
+
+    XCTAssertEqual(result, .unsupported(.formalRouteDidNotFail))
+    XCTAssertEqual(routeExecutionCount, 0)
+  }
+
+  func testCompatibilityLabRunsFiniteBarrierScopedCandidatesWithResetBeforeEachAttempt() async throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidates = [
+      makeExperimentalPtpLabCandidate(
+        candidateID: "ptp-a",
+        strategyID: "lab-ptp-a"
+      ),
+      makeExperimentalPtpLabCandidate(
+        candidateID: "ptp-b",
+        strategyID: "lab-ptp-b"
+      ),
+      CameraCompatibilityLabCandidate(
+        id: "bootstrap-not-in-ptp-scope",
+        barrier: .gallerySessionPrepared,
+        strategyDefinition: .galleryBootstrap(
+          GalleryBootstrapStrategyDefinition(
+            id: GalleryBootstrapStrategyID(rawValue: "lab-bootstrap"),
+            action: .currentLegacyReferenceAppGalleryMode,
+            completionPredicate: .legacyReferenceAppGalleryModeConfirmed,
+            supportStatus: .experimental
+          )
+        ),
+        evidence: CameraCompatibilityLabEvidence(
+          id: "evidence-bootstrap-not-in-ptp-scope",
+          source: "same-device-capture"
+        ),
+        resetRequirement: .fullConnectionReset
+      ),
+    ]
+    var diagnostics: [String] = []
+    let lab = try CameraCompatibilityLab(
+      buildChannel: .internalBuild,
+      candidateProvider: try makeCompatibilityLabCandidateProvider(candidates),
+      diagnosticHandler: { diagnostics.append($0) }
+    )
+    var events: [String] = []
+
+    let result = await lab.run(
+      formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
+        firstMissingBarrier: .ptpInitAcknowledged,
+        failedPlan: try candidates[0].revisedPlan(from: baseline)
+      ),
+      reset: { requirement in
+        events.append("reset:\(requirement.rawValue)")
+        return .succeeded
+      },
+      executeProductionRoute: { candidate, revisedPlan in
+        events.append("candidate:\(candidate.id)")
+        events.append("route:\(revisedPlan.ptpInitStrategy.rawValue)")
+        return revisedPlan.ptpInitStrategy.rawValue == "lab-ptp-b" ? .succeeded : .failed
+      }
+    )
+
+    guard case let .completed(attempts) = result else {
+      return XCTFail("Internal Lab should execute the finite barrier candidate list")
+    }
+    XCTAssertEqual(attempts.count, 2)
+    XCTAssertEqual(attempts.map(\.candidateID), ["ptp-a", "ptp-b"])
+    XCTAssertEqual(attempts.map(\.changedVariable), [.ptpInitStrategy, .ptpInitStrategy])
+    XCTAssertEqual(attempts.map(\.resetResult), [.succeeded, .succeeded])
+    XCTAssertEqual(attempts.map(\.terminalOutcome), [.failed, .succeeded])
+    XCTAssertEqual(
+      events,
+      [
+        "reset:fullConnectionReset",
+        "candidate:ptp-a",
+        "route:lab-ptp-a",
+        "reset:fullConnectionReset",
+        "candidate:ptp-b",
+        "route:lab-ptp-b",
+      ]
+    )
+    XCTAssertEqual(diagnostics.count, 2)
+    XCTAssertTrue(diagnostics.allSatisfy { $0.contains("firstMissingBarrier=ptpInitAcknowledged") })
+    XCTAssertTrue(diagnostics[0].contains("candidateID=ptp-a"))
+    XCTAssertTrue(diagnostics[0].contains("evidenceID=evidence-ptp-a"))
+    XCTAssertTrue(diagnostics[0].contains("changedVariable=ptpInitStrategy"))
+    XCTAssertTrue(diagnostics[0].contains("resetResult=succeeded"))
+    XCTAssertTrue(diagnostics[0].contains("terminalOutcome=failed"))
+    XCTAssertFalse(diagnostics.joined().contains("payload"))
+    XCTAssertFalse(diagnostics.joined().contains("password"))
+  }
+
+  func testCompatibilityLabResetFailureDoesNotExecuteProductionRoute() async throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "reset-failure",
+      strategyID: "reset-failure"
+    )
+    let failedPlan = try candidate.revisedPlan(from: baseline)
+    let lab = try CameraCompatibilityLab(
+      buildChannel: .internalBuild,
+      candidateProvider: try makeCompatibilityLabCandidateProvider([candidate]),
+      diagnosticHandler: { _ in }
+    )
+    var routeExecutionCount = 0
+
+    let result = await lab.run(
+      formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
+        firstMissingBarrier: .ptpInitAcknowledged,
+        failedPlan: failedPlan
+      ),
+      reset: { _ in .failed },
+      executeProductionRoute: { _, _ in
+        routeExecutionCount += 1
+        return .succeeded
+      }
+    )
+
+    guard case let .completed(attempts) = result else {
+      return XCTFail("Reset failure should be recorded as a finite Lab attempt")
+    }
+    XCTAssertEqual(routeExecutionCount, 0)
+    XCTAssertEqual(attempts.count, 1)
+    XCTAssertEqual(attempts[0].terminalOutcome, .resetFailed)
+  }
+
+  func testCompatibilityLabEnvironmentBindsAndPreservesInjectedExperimentalDefinition() throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "typed-ptp-candidate",
+      strategyID: "typed-ptp-candidate"
+    )
+    let environment = try FujifilmCompatibilityEnvironment.production
+      .addingCompatibilityLabCandidate(candidate)
+    guard case let .ptpInit(definition) = candidate.strategyDefinition else {
+      return XCTFail("Expected typed PTP INIT candidate")
+    }
+
+    let first = environment.resolve(
+      protocolFacts: baseline.protocolFacts,
+      revising: baseline.version
+    )
+    XCTAssertEqual(first.plan.supportStatus, .experimental)
+    XCTAssertEqual(first.plan.ptpInitStrategy.rawValue, "typed-ptp-candidate")
+    XCTAssertEqual(
+      try environment.strategyRegistry.snapshot(for: first.plan).ptpInit,
+      definition
+    )
+
+    let revisedFacts = baseline.protocolFacts.updating(
+      successfulInitStrategy: PtpInitStrategyID(rawValue: "typed-ptp-candidate"),
+      operationTransport: .cameraVendorLegacy
+    )
+    let revised = environment.resolve(
+      protocolFacts: revisedFacts,
+      revising: first.plan.version
+    )
+    XCTAssertEqual(revised.plan.ptpInitStrategy.rawValue, "typed-ptp-candidate")
+    XCTAssertEqual(revised.plan.supportStatus, .experimental)
+  }
+
+  func testLoaderCompatibilityLabResetThenReturnsSuccessfulSameAttemptResult() async throws {
+    enum UnexpectedBleExecution: Error { case invoked }
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "loader-same-attempt",
+      strategyID: "loader-same-attempt"
+    )
+    let failedPlan = try candidate.revisedPlan(from: baseline)
+    let provider = try makeCompatibilityLabCandidateProvider([candidate])
+    let loader = CameraVendorGalleryMainlineSessionLoader(
+      galleryService: CameraVendorRealtimeGalleryService(),
+      compatibilityLabCandidateProvider: provider
+    )
+    let issue = IOSCameraConnectionIssue(
+      step: .ptpInitAcknowledged,
+      reason: "formal route failed"
+    )
+    let failure = CameraVendorCompatibilityLabAttemptFailure(
+      issue: issue,
+      formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
+        firstMissingBarrier: .ptpInitAcknowledged,
+        failedPlan: failedPlan
+      ),
+      diagnosticHandler: { _ in }
+    )
+    let session = FujifilmCameraSession(
+      connectionSessionID: UUID(),
+      sessionID: "compatibility-lab-session",
+      cameraID: "test-camera",
+      observedIdentity: .unknown,
+      plan: failedPlan,
+      commandLane: CameraCommandLane(),
+      terminalBarrierEvidence: [:],
+      terminationHandler: { _ in }
+    )
+    let expected = CameraVendorGalleryMainlineLoadResult(
+      confirmedSteps: [.ptpInitAcknowledged],
+      connectionSummary: CameraVendorConnectionSummary(
+        deviceName: "test-camera",
+        serialNumber: "serial"
+      ),
+      fujifilmSession: session
+    )
+    var events: [String] = []
+
+    let result = try await loader.recoverWithCompatibilityLab(
+      failure: failure,
+      context: IOSCameraConnectionContext(
+        cameraID: "test-camera",
+        pairingRecord: nil,
+        wifiCredential: nil,
+        ptpSessionID: nil
+      ),
+      publishStep: { _ in },
+      performBleConnection: { _ in throw UnexpectedBleExecution.invoked },
+      compatibilityLabReset: { requirement in
+        events.append("reset:\(requirement.rawValue)")
+        return .succeeded
+      },
+      compatibilityLabAttempt: { receivedCandidate, revisedPlan in
+        events.append("attempt:\(receivedCandidate.id)")
+        XCTAssertEqual(revisedPlan.ptpInitStrategy.rawValue, "loader-same-attempt")
+        return expected
+      }
+    )
+
+    XCTAssertEqual(result.ptpSessionID, "compatibility-lab-session")
+    XCTAssertEqual(events, ["reset:fullConnectionReset", "attempt:loader-same-attempt"])
+  }
+
+  func testLoaderCompatibilityLabRebasesCandidateOnFreshConnectionSessionPlan() throws {
+    let baseline = makeTestCameraConnectionPlan()
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "loader-rebase-candidate",
+      strategyID: "loader-rebase-ptp"
+    )
+    let oldFailedPlan = try candidate.revisedPlan(from: CameraConnectionPlan(
+      id: CameraConnectionPlanID(rawValue: "connection-session-old-A"),
+      revision: 8,
+      registryVersion: baseline.registryVersion,
+      supportStatus: .experimental,
+      protocolFacts: baseline.protocolFacts,
+      pairingStrategy: baseline.pairingStrategy,
+      activationStrategy: baseline.activationStrategy,
+      ptpInitStrategy: baseline.ptpInitStrategy,
+      negotiationStrategy: baseline.negotiationStrategy,
+      galleryBootstrapStrategy: baseline.galleryBootstrapStrategy,
+      initialCatalogStrategy: baseline.initialCatalogStrategy
+    ))
+    let newSessionID = UUID()
+    let freshDecision = try CameraVendorGalleryMainlineSessionLoader
+      .makeInitialDecision(
+        connectionSessionID: newSessionID,
+        compatibilityFacts: CameraCompatibilityFacts(
+          observedIdentity: .unknown,
+          protocolFacts: baseline.protocolFacts
+        ),
+        compatibilityEnvironment: .production,
+        forcedLabCandidate: candidate
+      )
+
+    XCTAssertNotEqual(freshDecision.plan.id, oldFailedPlan.id)
+    XCTAssertEqual(
+      freshDecision.plan.id.rawValue,
+      "connection-session-\(newSessionID.uuidString)"
+    )
+    XCTAssertEqual(freshDecision.plan.revision, 1)
+    XCTAssertEqual(freshDecision.plan.ptpInitStrategy.rawValue, "loader-rebase-ptp")
+    XCTAssertEqual(freshDecision.plan.pairingStrategy, baseline.pairingStrategy)
+    XCTAssertEqual(freshDecision.plan.activationStrategy, baseline.activationStrategy)
+    XCTAssertEqual(freshDecision.plan.negotiationStrategy, baseline.negotiationStrategy)
+    XCTAssertEqual(freshDecision.plan.galleryBootstrapStrategy, baseline.galleryBootstrapStrategy)
+    XCTAssertEqual(freshDecision.plan.initialCatalogStrategy, baseline.initialCatalogStrategy)
+  }
+
+  func testBluetoothFullResetSucceedsImmediatelyWithoutConnection() async {
+    var timeoutScheduled = false
+    var cancelCount = 0
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, _ in
+        timeoutScheduled = true
+        return {}
+      }
+    )
+
+    let result = await gate.reset(
+      token: nil,
+      timeoutSeconds: 1,
+      cancelConnection: { cancelCount += 1 }
+    )
+
+    XCTAssertEqual(result, .succeeded)
+    XCTAssertEqual(cancelCount, 0)
+    XCTAssertFalse(timeoutScheduled)
+  }
+
+  func testBluetoothFullResetCompletesWhenMatchingDisconnectArrives() async {
+    let peripheralID = UUID()
+    let peripheral = NSObject()
+    let peripheralIdentity = ObjectIdentifier(peripheral)
+    let token = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: peripheralIdentity,
+      generation: 7,
+      resetNonce: UUID()
+    )
+    let cancelStarted = AsyncTestGate()
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, _ in
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let resultTask = Task {
+      await gate.reset(token: token, timeoutSeconds: 30) {
+        Task { await cancelStarted.open() }
+      }
+    }
+    await cancelStarted.wait()
+    await resetScheduled.wait()
+
+    XCTAssertEqual(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: peripheralIdentity
+      ),
+      token
+    )
+    let result = await resultTask.value
+    XCTAssertEqual(result, .succeeded)
+  }
+
+  func testBluetoothFullResetTimesOutWithoutDisconnect() async {
+    let peripheralID = UUID()
+    let peripheral = NSObject()
+    let token = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: ObjectIdentifier(peripheral),
+      generation: 11,
+      resetNonce: UUID()
+    )
+    var timeoutHandler: (() -> Void)?
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let resultTask = Task {
+      await gate.reset(token: token, timeoutSeconds: 30, cancelConnection: {})
+    }
+    await resetScheduled.wait()
+    XCTAssertNotNil(timeoutHandler)
+    timeoutHandler?()
+
+    let result = await resultTask.value
+    XCTAssertEqual(result, .failed)
+  }
+
+  func testBluetoothFullResetDisconnectReturnsCapturedAttemptGeneration() async {
+    let peripheralID = UUID()
+    let peripheral = NSObject()
+    let peripheralIdentity = ObjectIdentifier(peripheral)
+    let currentToken = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: peripheralIdentity,
+      generation: 20,
+      resetNonce: UUID()
+    )
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, _ in
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let resultTask = Task {
+      await gate.reset(token: currentToken, timeoutSeconds: 30, cancelConnection: {})
+    }
+    await resetScheduled.wait()
+    XCTAssertEqual(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: peripheralIdentity
+      ),
+      currentToken
+    )
+    let result = await resultTask.value
+    XCTAssertEqual(result, .succeeded)
+  }
+
+  func testBluetoothFullResetTimeoutKeepsDisconnectTombstoneUntilLateCallback() async {
+    let peripheralID = UUID()
+    let peripheral = NSObject()
+    let peripheralIdentity = ObjectIdentifier(peripheral)
+    let token = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: peripheralIdentity,
+      generation: 21,
+      resetNonce: UUID()
+    )
+    var timeoutHandler: (() -> Void)?
+    var cancelCount = 0
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let firstReset = Task {
+      await gate.reset(token: token, timeoutSeconds: 30) {
+        cancelCount += 1
+      }
+    }
+    await resetScheduled.wait()
+    timeoutHandler?()
+    let firstResult = await firstReset.value
+    XCTAssertEqual(firstResult, .failed)
+    XCTAssertTrue(gate.hasUnresolvedDisconnect)
+
+    let blockedReset = await gate.reset(
+      token: nil,
+      timeoutSeconds: 30,
+      cancelConnection: { cancelCount += 1 }
+    )
+    XCTAssertEqual(blockedReset, .failed)
+    XCTAssertEqual(cancelCount, 1)
+
+    XCTAssertEqual(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: peripheralIdentity
+      ),
+      token
+    )
+    XCTAssertFalse(gate.hasUnresolvedDisconnect)
+    let resetAfterDisconnect = await gate.reset(
+      token: nil,
+      timeoutSeconds: 30,
+      cancelConnection: {}
+    )
+    XCTAssertEqual(resetAfterDisconnect, .succeeded)
+  }
+
+  func testBluetoothFullResetRejectsOverlappingSameTokenWithoutReplacingWaiter() async {
+    let peripheral = NSObject()
+    let token = CameraVendorBluetoothResetToken(
+      peripheralID: UUID(),
+      peripheralIdentity: ObjectIdentifier(peripheral),
+      generation: 22,
+      resetNonce: UUID()
+    )
+    var timeoutHandlers: [() -> Void] = []
+    var cancelCount = 0
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandlers.append(handler)
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let firstReset = Task {
+      await gate.reset(token: token, timeoutSeconds: 30) {
+        cancelCount += 1
+      }
+    }
+    await resetScheduled.wait()
+
+    let overlappingReset = await gate.reset(
+      token: token,
+      timeoutSeconds: 30,
+      cancelConnection: { cancelCount += 1 }
+    )
+    XCTAssertEqual(overlappingReset, .failed)
+    XCTAssertEqual(timeoutHandlers.count, 1)
+    XCTAssertEqual(cancelCount, 1)
+
+    timeoutHandlers[0]()
+    let firstResult = await firstReset.value
+    XCTAssertEqual(firstResult, .failed)
+    XCTAssertTrue(gate.hasUnresolvedDisconnect)
+  }
+
+  func testBluetoothFullResetRejectsSameUUIDFromDifferentPeripheralObject() async {
+    let peripheralID = UUID()
+    let resetPeripheral = NSObject()
+    let callbackPeripheral = NSObject()
+    let resetIdentity = ObjectIdentifier(resetPeripheral)
+    let token = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: resetIdentity,
+      generation: 23,
+      resetNonce: UUID()
+    )
+    var timeoutHandler: (() -> Void)?
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let reset = Task {
+      await gate.reset(token: token, timeoutSeconds: 30, cancelConnection: {})
+    }
+    await resetScheduled.wait()
+    timeoutHandler?()
+    let timedOutResult = await reset.value
+    XCTAssertEqual(timedOutResult, .failed)
+
+    XCTAssertNil(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: ObjectIdentifier(callbackPeripheral)
+      )
+    )
+    XCTAssertTrue(gate.hasUnresolvedDisconnect)
+    XCTAssertEqual(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: resetIdentity
+      ),
+      token
+    )
+    XCTAssertFalse(gate.hasUnresolvedDisconnect)
+  }
+
+  func testBluetoothFullResetBlocksSameObjectNextGenerationUntilTombstoneConsumed() async {
+    let peripheralID = UUID()
+    let peripheral = NSObject()
+    let peripheralIdentity = ObjectIdentifier(peripheral)
+    let oldToken = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: peripheralIdentity,
+      generation: 24,
+      resetNonce: UUID()
+    )
+    let nextToken = CameraVendorBluetoothResetToken(
+      peripheralID: peripheralID,
+      peripheralIdentity: peripheralIdentity,
+      generation: 25,
+      resetNonce: UUID()
+    )
+    var timeoutHandler: (() -> Void)?
+    let resetScheduled = AsyncTestGate()
+    let gate = CameraVendorBluetoothFullResetGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await resetScheduled.open() }
+        return {}
+      }
+    )
+
+    let oldReset = Task {
+      await gate.reset(token: oldToken, timeoutSeconds: 30, cancelConnection: {})
+    }
+    await resetScheduled.wait()
+    timeoutHandler?()
+    let oldResetResult = await oldReset.value
+    XCTAssertEqual(oldResetResult, .failed)
+
+    let blockedNextReset = await gate.reset(
+      token: nextToken,
+      timeoutSeconds: 30,
+      cancelConnection: {}
+    )
+    XCTAssertEqual(blockedNextReset, .failed)
+    XCTAssertEqual(
+      gate.completeDisconnect(
+        peripheralID: peripheralID,
+        peripheralIdentity: peripheralIdentity
+      ),
+      oldToken
+    )
+    XCTAssertFalse(gate.hasUnresolvedDisconnect)
+  }
+
+  func testPhysicalSessionTerminationWaitCompletesAfterTransportClose() async {
+    var timeoutHandler: (() -> Void)?
+    var timeoutCancellationCount = 0
+    let timeoutScheduled = AsyncTestGate()
+    let gate = CameraVendorPhysicalSessionTerminationWaitGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await timeoutScheduled.open() }
+        return { timeoutCancellationCount += 1 }
+      }
+    )
+    gate.beginTermination()
+
+    let wait = Task {
+      await gate.wait(timeoutSeconds: 30)
+    }
+    await timeoutScheduled.wait()
+    XCTAssertNotNil(timeoutHandler)
+
+    gate.completeTermination()
+
+    let waitResult = await wait.value
+    XCTAssertEqual(waitResult, CameraCompatibilityLabResetResult.succeeded)
+    XCTAssertEqual(timeoutCancellationCount, 1)
+  }
+
+  func testPhysicalSessionTerminationWaitTimesOutAndIgnoresLateClose() async {
+    var timeoutHandler: (() -> Void)?
+    let timeoutScheduled = AsyncTestGate()
+    let gate = CameraVendorPhysicalSessionTerminationWaitGate(
+      timeoutScheduler: { _, handler in
+        timeoutHandler = handler
+        Task { await timeoutScheduled.open() }
+        return {}
+      }
+    )
+    gate.beginTermination()
+
+    let wait = Task {
+      await gate.wait(timeoutSeconds: 30)
+    }
+    await timeoutScheduled.wait()
+    timeoutHandler?()
+
+    let timedOutResult = await wait.value
+    XCTAssertEqual(timedOutResult, CameraCompatibilityLabResetResult.failed)
+    gate.completeTermination()
+    let lateWaitResult = await gate.wait(timeoutSeconds: 30)
+    XCTAssertEqual(lateWaitResult, CameraCompatibilityLabResetResult.succeeded)
+  }
+
+  func testCompatibilityLabRejectsInvalidOrUnboundedCandidateLists() throws {
+    let candidate = makeExperimentalPtpLabCandidate(
+      candidateID: "duplicate",
+      strategyID: "lab-ptp"
+    )
+    XCTAssertThrowsError(
+      try CameraCompatibilityLabCandidateCatalog(
+        candidates: [candidate, candidate],
+        emptyReason: nil
+      )
+    )
+    XCTAssertThrowsError(
+      try CameraCompatibilityLabCandidateCatalog(
+        candidates: (0...CameraCompatibilityLab.maximumCandidateCount).map { index in
+          makeExperimentalPtpLabCandidate(
+            candidateID: "candidate-\(index)",
+            strategyID: "lab-ptp-\(index)"
+          )
+        },
+        emptyReason: nil
+      )
+    )
+
+    let verified = PtpInitStrategyDefinition(
+      id: PtpInitStrategyID(rawValue: "verified-not-lab"),
+      packetVariants: PtpInitStrategyDefinition.currentWireBaseline.packetVariants,
+      ackParser: PtpInitStrategyDefinition.currentWireBaseline.ackParser,
+      startupDelaySeconds: 0,
+      retryTiming: PtpInitStrategyDefinition.currentWireBaseline.retryTiming,
+      supportStatus: .verified
+    )
+    XCTAssertThrowsError(
+      try CameraCompatibilityLabCandidateCatalog(
+        candidates: [CameraCompatibilityLabCandidate(
+          id: "verified-not-lab",
+          barrier: .ptpInitAcknowledged,
+          strategyDefinition: .ptpInit(verified),
+          evidence: CameraCompatibilityLabEvidence(
+            id: "evidence-verified-not-lab",
+            source: "same-device-capture"
+          ),
+          resetRequirement: .fullConnectionReset
+        )],
+        emptyReason: nil
+      )
+    )
+    XCTAssertThrowsError(
+      try CameraCompatibilityLabCandidateCatalog(
+        candidates: [CameraCompatibilityLabCandidate(
+          id: "missing-evidence",
+          barrier: .ptpInitAcknowledged,
+          strategyDefinition: .ptpInit(
+            PtpInitStrategyDefinition(
+              id: PtpInitStrategyID(rawValue: "missing-evidence"),
+              packetVariants: PtpInitStrategyDefinition.currentWireBaseline.packetVariants,
+              ackParser: PtpInitStrategyDefinition.currentWireBaseline.ackParser,
+              startupDelaySeconds: 0,
+              retryTiming: PtpInitStrategyDefinition.currentWireBaseline.retryTiming,
+              supportStatus: .experimental
+            )
+          ),
+          evidence: CameraCompatibilityLabEvidence(id: "", source: ""),
+          resetRequirement: .fullConnectionReset
+        )],
+        emptyReason: nil
+      )
+    )
+  }
+
+  func testProductionCompatibilityLabCandidateCatalogIsEmptyWithExplicitReason() {
+    let provider = CameraCompatibilityLabCandidateProvider.production
+    XCTAssertTrue(provider.catalog.candidates.isEmpty)
+    XCTAssertEqual(
+      provider.catalog.emptyReason,
+      .noRegisteredExperimentalStrategyDefinitions
+    )
+    XCTAssertTrue(provider.candidates(for: .ptpInitAcknowledged).isEmpty)
+    XCTAssertEqual(
+      provider.emptyReason(for: .ptpInitAcknowledged),
+      .noRegisteredExperimentalStrategyDefinitions
+    )
+  }
+
+  func testPreGattExperimentalFallbackDoesNotCreateCompatibilityLabCandidate() {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [],
+      modelName: "X-M5",
+      firmwareVersion: nil
+    )
+    let decision = FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    )
+
+    XCTAssertEqual(decision.plan.supportStatus, .experimental)
+    XCTAssertEqual(
+      decision.decisionTrace.last,
+      "experimental-fallback=red-family-current-ble-only"
+    )
+    XCTAssertTrue(
+      CameraCompatibilityLabCandidateProvider.production
+        .candidates(for: .reconnectPairedBle)
+        .isEmpty
+    )
+  }
+
+  func testLoaderEvaluatesCompatibilityLabOnlyAfterFormalRouteFailureWithoutCopyingRouteOwners() throws {
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let bridgeSource = try runnerSource("CameraVendorConnectFlowBridge.swift")
+    let labSource = try runnerSource(
+      "CameraCore/Connection/CameraCompatibilityLab.swift"
+    )
+
+    let failureRecord = try XCTUnwrap(
+      loaderSource.range(of: "let issue = orchestrator.recordFailure(routeError)")?.lowerBound
+    )
+    let labGate = try XCTUnwrap(
+      loaderSource.range(
+        of: "throw CameraVendorCompatibilityLabAttemptFailure(",
+        range: failureRecord..<loaderSource.endIndex
+      )?.lowerBound
+    )
+
+    XCTAssertLessThan(failureRecord, labGate)
+    XCTAssertTrue(
+      loaderSource.contains(
+        "compatibilityLabCandidateProvider: CameraCompatibilityLabCandidateProvider = .production"
+      )
+    )
+    XCTAssertFalse(loaderSource.contains("candidates: []"))
+    XCTAssertTrue(loaderSource.contains("compatibilityLabReset:"))
+    XCTAssertTrue(loaderSource.contains("loadGallerySessionAttempt("))
+    XCTAssertTrue(loaderSource.contains("forcedLabCandidate: candidate"))
+    XCTAssertTrue(loaderSource.contains("allowCompatibilityLab: false"))
+    XCTAssertFalse(loaderSource.contains("reset: { _ in .failed }"))
+    XCTAssertFalse(loaderSource.contains("executeProductionRoute: { _ in .failed }"))
+    XCTAssertTrue(bridgeSource.contains("galleryRuntimeService.terminateCameraCommunication("))
+    XCTAssertTrue(bridgeSource.contains("service.resetWirelessCameraFlow()"))
+    XCTAssertTrue(labSource.contains("candidateProviderReason="))
+    XCTAssertTrue(labSource.contains("evidenceID="))
+    XCTAssertTrue(labSource.contains("executeProductionRoute"))
+    XCTAssertFalse(labSource.contains("CameraConnectionOrchestrator("))
+    XCTAssertFalse(labSource.contains("FujifilmProtocolEngine("))
+    XCTAssertFalse(labSource.contains("FujifilmCameraSession("))
+  }
+
+  func testCompatibilityLabResetAwaitsBleAndPtpTeardownBeforeRetry() throws {
+    let bridgeSource = try runnerSource("CameraVendorConnectFlowBridge.swift")
+    let loaderSource = try runnerSource("CameraVendorGalleryMainlineSessionLoader.swift")
+    let bluetoothSource = try runnerSource("CameraVendorBluetoothService.swift")
+
+    XCTAssertTrue(
+      bridgeSource.contains(
+        "await self.galleryRuntimeService.terminateCameraCommunicationAndWait("
+      )
+    )
+    XCTAssertTrue(
+      bridgeSource.contains(
+        "return await self.service.resetWirelessCameraFlowAndWait()"
+      )
+    )
+    XCTAssertTrue(
+      bridgeSource.contains(
+        "guard await self.galleryRuntimeService.terminateCameraCommunicationAndWait("
+      )
+    )
+    XCTAssertTrue(
+      bridgeSource.contains(
+        ") == .succeeded else { return .failed }"
+      )
+    )
+    XCTAssertFalse(loaderSource.contains("forcedPlan:"))
+    XCTAssertTrue(loaderSource.contains("makeInitialDecision("))
+    XCTAssertTrue(bluetoothSource.contains("CameraVendorBluetoothFullResetGate"))
+    XCTAssertTrue(bluetoothSource.contains("func resetWirelessCameraFlow(force: Bool = true)"))
+    XCTAssertTrue(bluetoothSource.contains("func resetWirelessCameraFlowAndWait("))
+    let disconnectStart = try XCTUnwrap(
+      bluetoothSource.range(
+        of: "func centralManager(\n    _ central: CBCentralManager,\n    didDisconnectPeripheral peripheral: CBPeripheral"
+      )?.lowerBound
+    )
+    let disconnectBody = String(bluetoothSource[disconnectStart...])
+    let resetGate = try XCTUnwrap(
+      disconnectBody.range(of: "fullResetGate.completeDisconnect")?.lowerBound
+    )
+    let pairingProbe = try XCTUnwrap(
+      disconnectBody.range(of: "// Pairing probe: if the probe peripheral disconnected")?.lowerBound
+    )
+    XCTAssertLessThan(resetGate, pairingProbe)
+    XCTAssertTrue(String(disconnectBody[resetGate..<pairingProbe]).contains("return"))
+    XCTAssertFalse(
+      String(disconnectBody[resetGate..<pairingProbe]).contains(
+        "generation: wirelessConnectionGeneration"
+      )
+    )
+    XCTAssertTrue(
+      String(disconnectBody[resetGate..<pairingProbe]).contains(
+        "peripheralIdentity: ObjectIdentifier(peripheral)"
+      )
+    )
+    XCTAssertTrue(
+      String(disconnectBody[resetGate..<pairingProbe]).contains(
+        "resetToken.generation"
+      )
+    )
+    XCTAssertTrue(
+      String(disconnectBody[resetGate..<pairingProbe]).contains(
+        "guard !fullResetGate.hasUnresolvedDisconnect else"
+      )
+    )
+    XCTAssertTrue(
+      String(disconnectBody[resetGate..<pairingProbe]).contains(
+        "BLE_FULL_RESET_DISCONNECT_UNPROVEN"
+      )
+    )
+
+    let prepareStart = try XCTUnwrap(
+      bluetoothSource.range(of: "private func prepareConnectionAttempt(")?.lowerBound
+    )
+    let prepareBody = String(bluetoothSource[prepareStart...])
+    XCTAssertTrue(
+      prepareBody.contains("guard !fullResetGate.hasUnresolvedDisconnect")
+    )
+    XCTAssertTrue(
+      bluetoothSource.contains("let peripheralIdentity: ObjectIdentifier")
+    )
+    XCTAssertTrue(bluetoothSource.contains("let resetNonce: UUID"))
+    XCTAssertTrue(
+      bluetoothSource.contains("peripheralIdentity: ObjectIdentifier(peripheral)")
+    )
+    XCTAssertTrue(bluetoothSource.contains("resetNonce: UUID()"))
+  }
+
+  private func makeVerifiedFujifilmCompatibilityRule(
+    id: CameraCompatibilityRuleID,
+    selection: CameraStrategySelection = .currentWireBaseline
+  ) -> CameraCompatibilityRule {
+    CameraCompatibilityRule(
+      id: id,
+      priority: 200,
+      supportStatus: .verified,
+      compatibilityFamily: .red,
+      requiredServices: [FujifilmCompatibilityUUID.securePairService],
+      requiredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      responsePredicate: nil,
+      selection: selection
+    )
+  }
+
+  private func makePtpResponseError(
+    operationCode: UInt16,
+    responseCode: UInt16,
+    transactionID: UInt32
+  ) -> NSError {
+    do {
+      try CameraVendorPtpResponsePolicy.validateOK(
+        responseCode: responseCode,
+        operationName: "test-operation",
+        operationCode: operationCode,
+        transactionID: transactionID
+      )
+      XCTFail("Expected non-OK PTP response")
+      return NSError(domain: "RunnerTests", code: -1)
+    } catch let error as NSError {
+      return error
+    }
+  }
+
+  private func makeTestCameraConnectionPlan() -> CameraConnectionPlan {
+    let facts = CameraCompatibilityFacts(
+      compatibilityFamily: .red,
+      advertisedServices: [FujifilmCompatibilityUUID.securePairService],
+      discoveredCharacteristics: [
+        FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
+        FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
+      ],
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+    return FujifilmCompatibilityEnvironment.production.resolve(
+      protocolFacts: facts.protocolFacts
+    ).plan
+  }
+
+  private func makeCameraCompatibilityFacts(
+    for plan: CameraConnectionPlan,
+    observedIdentity: CameraObservedIdentity = CameraObservedIdentity(
+      modelName: "X-T5",
+      firmwareVersion: nil
+    )
+  ) -> CameraCompatibilityFacts {
+    CameraCompatibilityFacts(
+      observedIdentity: observedIdentity,
+      protocolFacts: plan.protocolFacts
+    )
+  }
+
+  private func connectionEvidenceThroughPtpInit(
+    plan: CameraConnectionPlan
+  ) throws -> [(IOSCameraConnectionStep, IOSCameraConnectionStepEvidence)] {
+    [
+      (.reconnectPairedBle, .bleIdentityVerified(cameraID: "X-T5")),
+      (
+        .transferAuthorization,
+        .officialWifiCredential(try XCTUnwrap(IOSCameraWifiCredential.official(
+          ssid: "FUJIFILM-X-T5",
+          passphrase: "secret",
+          bssid: nil,
+          source: .bleHandshake
+        )))
+      ),
+      (.activateCameraWifi, .cameraWifiActivationAcknowledged),
+      (.waitCameraWifiReady, .cameraWifiReady),
+      (.joinCameraWifi, .joinedCameraWifi(ssid: "FUJIFILM-X-T5")),
+      (
+        .ptpTransportConnected,
+        .ptpTransportConnected(host: "192.168.0.1", port: 55740)
+      ),
+      (
+        .ptpInitAcknowledged,
+        .ptpInitAcknowledged(
+          strategy: plan.ptpInitStrategy,
+          connectionNumber: 7,
+          transport: .cameraVendorLegacy
+        )
+      ),
+    ]
   }
 }

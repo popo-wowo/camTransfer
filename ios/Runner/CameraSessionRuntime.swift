@@ -80,6 +80,7 @@ struct CameraSessionRuntimeBinding: Equatable {
 
 enum CameraSessionPhase: Equatable {
   case idle
+  case sessionPrepared
   case galleryLoading
   case galleryReady
   case downloadingForeground
@@ -158,6 +159,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   private let gallerySessionActivator: CameraSessionRuntimeGallerySessionActivating?
   private let connectionController: CameraSessionRuntimeConnectionControlling?
   private let legacyResumeMigrator: CameraSessionRuntimeLegacyResumeMigrating?
+  private let userCancellationHardInterruptDelayNanoseconds: UInt64
   private(set) var presentation = CameraSessionPresentation.idle
   private var identity: CameraSessionIdentity?
   private var queuedDownloads: [CameraSessionQueuedDownload] = []
@@ -179,9 +181,11 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   private var hasBackgroundExecutionAuthority = false
   private var activitySessionID: UUID?
   private var activeTransportBinding: CameraSessionRuntimeBinding?
+  private(set) var activeFujifilmCameraSession: FujifilmCameraSession?
+  private var isCatalogTransportUsable = false
   private(set) var galleryPresentationPayload: CameraSessionRuntimeGalleryPresentationPayload?
   private var isQuickDownloadQuerySession = false
-  private var quickDownloadGalleryReadySession: IOSCameraGallerySession?
+  private var quickDownloadPreparedSession: IOSCameraGallerySession?
   private var galleryItemCount = 0
   private var gallerySession: CameraGallerySession?
   private var catalogQueryEngine: CameraCatalogQueryEngine?
@@ -211,7 +215,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     connectionWorker: CameraSessionRuntimeConnectionWorker? = nil,
     gallerySessionActivator: CameraSessionRuntimeGallerySessionActivating? = nil,
     connectionController: CameraSessionRuntimeConnectionControlling? = nil,
-    legacyResumeMigrator: CameraSessionRuntimeLegacyResumeMigrating? = nil
+    legacyResumeMigrator: CameraSessionRuntimeLegacyResumeMigrating? = nil,
+    userCancellationHardInterruptDelayNanoseconds: UInt64 = 2_000_000_000
   ) {
     self.transport = transport
     self.recoveryStore = recoveryStore
@@ -224,6 +229,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     self.gallerySessionActivator = gallerySessionActivator
     self.connectionController = connectionController
     self.legacyResumeMigrator = legacyResumeMigrator
+    self.userCancellationHardInterruptDelayNanoseconds =
+      userCancellationHardInterruptDelayNanoseconds
     connectionController?.onSnapshotChanged = { [weak self] snapshot in
       self?.onConnectionSnapshotChanged?(snapshot)
     }
@@ -237,6 +244,13 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   var activeCameraIdentity: CameraSessionIdentity? { identity }
+
+  func installFujifilmCameraSession(_ session: FujifilmCameraSession) {
+    if let activeFujifilmCameraSession, activeFujifilmCameraSession !== session {
+      activeFujifilmCameraSession.terminate(reason: "physical-session-superseded")
+    }
+    activeFujifilmCameraSession = session
+  }
 
   func submitGalleryFilter(
     rule: CameraMediaFilterRule,
@@ -327,6 +341,24 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     gallerySession?.updateHDPreviewVisibleHandles(handles)
   }
 
+  func updateGalleryHDPreviewSnapshot(
+    _ snapshot: NativeGalleryHDPreviewSnapshot,
+    expectedCatalogIdentity: CameraGalleryCatalogIdentity
+  ) async {
+    await gallerySession?.updateHDPreviewSnapshot(
+      snapshot,
+      expectedCatalogIdentity: expectedCatalogIdentity
+    )
+  }
+
+  func focusGalleryHDFullScreen(handle: Int) {
+    gallerySession?.focusHDFullScreen(handle: handle)
+  }
+
+  func restoreGalleryHDPreviewListFocus(visibleHandles: [Int]) {
+    gallerySession?.restoreHDPreviewListFocus(visibleHandles: visibleHandles)
+  }
+
   func retryGalleryHDPreview(handle: Int) {
     gallerySession?.retryHDPreview(handle: handle)
   }
@@ -363,6 +395,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       recoveryStore?.clear()
     }
     self.identity = identity
+    isCatalogTransportUsable = true
     activeDownloadSubmission = nil
     recoveredSnapshot = nil
     hasRequestedRecoveredConnection = false
@@ -489,6 +522,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   private func installCatalogPresentation(_ catalog: CameraGalleryPresentation) {
+    let wasGalleryLoading = presentation.phase == .galleryLoading
     if case .ready(let generation, let snapshotID) = catalog.state,
        let sessionEpoch = catalogSessionID {
       galleryCatalogIdentity = CameraGalleryCatalogIdentity(
@@ -517,6 +551,13 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       uniqueKeysWithValues: catalog.items.map { (UInt32($0.handle), $0) }
     )
     galleryItemCount = catalog.items.count
+    if wasGalleryLoading,
+       case .ready(let generation, let snapshotID) = catalog.state {
+      CameraVendorFileLogger.log(
+        "[OBS] GALLERY_READY generation=\(generation.rawValue) " +
+          "snapshotID=\(snapshotID.rawValue.uuidString) items=\(catalog.items.count)"
+      )
+    }
     publishPresentation()
     if case .ready = catalog.state, wasRecovering {
       send(.resumeRecoveredDownload(availableHandles: Set(catalog.items.map { UInt32($0.handle) })))
@@ -651,10 +692,10 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     record: IOSCameraRememberedCameraRecord,
     completion: @escaping (IOSCameraConnectFlowState) -> Void
   ) {
-    quickDownloadGalleryReadySession = nil
+    quickDownloadPreparedSession = nil
     connectionWorker?.enterRememberedGallery(record: record) { [weak self] state in
       guard let self else { return }
-      guard case .galleryReady = state else {
+      guard case .gallerySessionPrepared = state else {
         completion(state)
         return
       }
@@ -673,7 +714,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
         )
       } catch {
         completion(.failed(IOSCameraConnectionIssue(
-          step: .loadGallery,
+          step: .gallerySessionPrepared,
           reason: error.localizedDescription
         )))
       }
@@ -684,20 +725,20 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     record: IOSCameraRememberedCameraRecord,
     completion: @escaping (IOSCameraConnectFlowState) -> Void
   ) {
-    quickDownloadGalleryReadySession = nil
+    quickDownloadPreparedSession = nil
     connectionWorker?.enterRememberedGallery(record: record) { [weak self] state in
       guard let self else { return }
-      guard case let .galleryReady(session) = state else {
+      guard case let .gallerySessionPrepared(session) = state else {
         completion(state)
         return
       }
       do {
         self.galleryPresentationPayload = try self.activateRememberedQuickDownloadSession()
-        self.quickDownloadGalleryReadySession = session
+        self.quickDownloadPreparedSession = session
         completion(state)
       } catch {
         completion(.failed(IOSCameraConnectionIssue(
-          step: .loadGallery,
+          step: .gallerySessionPrepared,
           reason: error.localizedDescription
         )))
       }
@@ -709,7 +750,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   /// Activates the transport only after the runtime-owned connection worker has
-  /// produced a GalleryReady navigation event. Home receives the returned
+  /// produced a GallerySessionPrepared navigation event. Home receives the returned
   /// presentation payload solely to render the gallery.
   func activateRememberedGallerySession() throws -> CameraSessionRuntimeGalleryPresentationPayload {
     let (payload, identity) = try activateRememberedTransportSession()
@@ -722,7 +763,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     let (payload, identity) = try activateRememberedTransportSession()
     beginFreshConnectedSession(
       identity: identity,
-      phase: .galleryReady,
+      phase: .sessionPrepared,
       startsGalleryCatalog: false
     )
     galleryPresentationPayload = payload
@@ -769,6 +810,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
         if (recoveredSnapshot != nil || hasSameProcessRecovery),
            recoveryPeripheralID == identity.peripheralID {
           self.identity = identity
+          isCatalogTransportUsable = true
           configureCatalogRuntime()
           return
         }
@@ -828,7 +870,10 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
         (recoveryConnector as? CameraSessionRuntimeRecoveryCancelling)?
           .cancelRecoveryConnection(reason: "user-cancelled-download-recovery")
       }
-      let completionPolicy = activeDownloadSubmission?.completionPolicy ?? .returnToGallery
+      // User explicitly cancelled — always return to gallery regardless of the
+      // original submission's completionPolicy. The user wants to stay and operate,
+      // not disconnect.
+      let completionPolicy: CameraDownloadCompletionPolicy = .returnToGallery
       finishDownloadAdmission()
       releaseBackgroundExecution(reason: "user-cancelled-download")
       backgroundMaintainer?.stop(reason: "user-cancelled-download")
@@ -849,6 +894,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       logLifecycleTransition(event: "will-resign-active")
       guard identity != nil else { return }
       let needsFiniteBackgroundTask = isDownloadingPhase
+        || presentation.phase == .sessionPrepared
         || presentation.phase == .galleryLoading
         || presentation.phase == .galleryReady
       guard needsFiniteBackgroundTask else { return }
@@ -867,7 +913,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       isApplicationTransitioningToBackground = false
       logLifecycleTransition(event: "entered-background")
       guard identity != nil,
-            presentation.phase == .galleryLoading || presentation.phase == .galleryReady || isDownloadingPhase else {
+            presentation.phase == .sessionPrepared || presentation.phase == .galleryLoading ||
+              presentation.phase == .galleryReady || isDownloadingPhase else {
         return
       }
       backgroundMaintainer?.start(
@@ -909,7 +956,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       backgroundMaintainer?.stop(reason: "application-became-active")
       releaseBackgroundExecution(reason: "download-foreground")
       if identity != nil,
-         presentation.phase == .galleryLoading || presentation.phase == .galleryReady || isDownloadingPhase {
+         presentation.phase == .sessionPrepared || presentation.phase == .galleryLoading ||
+           presentation.phase == .galleryReady || isDownloadingPhase {
         (backgroundMaintainer as? CameraSessionRuntimeBackgroundExecutionPreparing)?
           .prepareBackgroundExecution()
       }
@@ -966,7 +1014,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
           reason: "transport-failed",
           transportMessage: error.localizedDescription
         )
-      } else if presentation.phase == .galleryLoading || presentation.phase == .galleryReady {
+      } else if presentation.phase == .sessionPrepared || presentation.phase == .galleryLoading ||
+                  presentation.phase == .galleryReady {
         let gallerySession = gallerySession
         let catalogSessionID = catalogSessionID
         let transportBinding = activeTransportBinding
@@ -977,6 +1026,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
                 self.activeTransportBinding == transportBinding else { return }
           self.transport.terminateCameraCommunication(reason: "catalog-transport-lost")
           self.activeTransportBinding = nil
+          self.isCatalogTransportUsable = false
         }
       }
 
@@ -1108,7 +1158,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       identity = nil
       galleryPresentationPayload = nil
       isQuickDownloadQuerySession = false
-      quickDownloadGalleryReadySession = nil
+      quickDownloadPreparedSession = nil
       activeDownloadSubmission = nil
       recoveredSnapshot = nil
       hasInterruptedRecoverably = false
@@ -1129,8 +1179,9 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   @discardableResult
   func submitDownload(_ submission: CameraDownloadSubmission) -> Bool {
     let isRecoverySubmission = submission.origin == .recovery && presentation.phase == .recovering
+    let isPreparedQuickDownload = isQuickDownloadQuerySession && presentation.phase == .sessionPrepared
     guard identity != nil,
-          presentation.phase == .galleryReady || isRecoverySubmission,
+          presentation.phase == .galleryReady || isPreparedQuickDownload || isRecoverySubmission,
           pendingTransportFailureCleanup == nil,
           activeDownloadSubmission == nil else {
       return false
@@ -1256,8 +1307,10 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     completionPolicy: CameraDownloadCompletionPolicy,
     reason: String
   ) async -> Bool {
+    let canRouteQuickDownloadTerminal = presentation.phase == .galleryReady ||
+      (isQuickDownloadQuerySession && presentation.phase == .sessionPrepared)
     guard identity != nil,
-          presentation.phase == .galleryReady,
+          canRouteQuickDownloadTerminal,
           activeDownloadSubmission == nil else {
       return false
     }
@@ -1318,8 +1371,28 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   func stopDownloadAndWait() async {
+    // Override completion policy before cancelling — once the user requests stop,
+    // we must return to gallery regardless of whether the transfer finishes
+    // normally (race) or gets cancelled.
+    activeDownloadSubmission = activeDownloadSubmission.map {
+      CameraDownloadSubmission(
+        id: $0.id,
+        requests: $0.requests,
+        origin: $0.origin,
+        completionPolicy: .returnToGallery
+      )
+    }
     send(.cancelDownloadByUser)
     guard presentation.phase == .cancelling else { return }
+    let hardInterruptTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      try? await Task.sleep(
+        nanoseconds: self.userCancellationHardInterruptDelayNanoseconds
+      )
+      guard !Task.isCancelled, self.presentation.phase == .cancelling else { return }
+      self.forceFinishUserCancelledDownloadAfterSoftCancellationTimeout()
+    }
+    defer { hardInterruptTask.cancel() }
     await withCheckedContinuation { continuation in
       guard presentation.phase == .cancelling else {
         continuation.resume()
@@ -1413,7 +1486,12 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   private var canSubmitCatalogCommand: Bool {
-    identity != nil && presentation.phase == .galleryReady && !hasDownloadLease
+    identity != nil &&
+      isCatalogTransportUsable &&
+      catalogSessionID != nil &&
+      (presentation.phase == .galleryReady ||
+        (isQuickDownloadQuerySession && presentation.phase == .sessionPrepared)) &&
+      !hasDownloadLease
   }
 
   private func validateCatalogCommand() throws {
@@ -1457,6 +1535,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       activeTransportBinding == cleanup.transportBinding
     if ownsCurrentSession {
       transport.cancelActiveTransfer(reason: cleanup.reason)
+      activeTransportBinding = nil
+      isCatalogTransportUsable = false
       releaseBackgroundExecution(reason: cleanup.reason)
       backgroundMaintainer?.stop(reason: cleanup.reason)
     }
@@ -1464,7 +1544,9 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     guard ownsCurrentSession else { return }
     defer { publishPresentation() }
     guard presentation.phase != .cancelling else {
-      let completionPolicy = activeDownloadSubmission?.completionPolicy ?? .returnToGallery
+      // User explicitly cancelled during transport failure cleanup —
+      // always return to gallery, not home.
+      let completionPolicy: CameraDownloadCompletionPolicy = .returnToGallery
       endActivity(reason: "user-cancelled-download")
       recoveryStore?.clear()
       queuedDownloads = []
@@ -1510,6 +1592,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
 
   private func finishRecoverableInterruption(reason: String) {
     transport.cancelActiveTransfer(reason: reason)
+    activeTransportBinding = nil
+    isCatalogTransportUsable = false
     releaseDownloadLease()
     releaseBackgroundExecution(reason: reason)
     backgroundMaintainer?.stop(reason: reason)
@@ -1580,6 +1664,8 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
 
   private func failInterruptedRecoveryPersistence(reason: String) {
     transport.cancelActiveTransfer(reason: reason)
+    activeTransportBinding = nil
+    isCatalogTransportUsable = false
     releaseDownloadLease()
     releaseBackgroundExecution(reason: reason)
     backgroundMaintainer?.stop(reason: reason)
@@ -1635,9 +1721,19 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     queuedDownloads = []
     recoveredSnapshot = nil
     hasInterruptedRecoverably = false
-    let completionPolicy = activeDownloadSubmission?.completionPolicy ?? .returnToGallery
+    // User explicitly cancelled — always return to gallery.
+    let completionPolicy: CameraDownloadCompletionPolicy = .returnToGallery
     activeDownloadSubmission = nil
     applyDownloadCompletionRouting(completionPolicy, reason: reason)
+  }
+
+  private func forceFinishUserCancelledDownloadAfterSoftCancellationTimeout() {
+    guard presentation.phase == .cancelling else { return }
+    let reason = "user-cancelled-download-timeout"
+    transport.cancelActiveTransfer(reason: reason)
+    _ = beginCatalogSessionTermination(reason: reason)
+    finishUserCancelledDownload(reason: reason)
+    publishPresentation()
   }
 
   private func startNextDownload(phase: CameraSessionPhase) {
@@ -1779,7 +1875,9 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     catalogGenerationFence = nil
     previousGenerationFence?.invalidate()
     transport.terminateCameraCommunication(reason: reason)
+    activeFujifilmCameraSession = nil
     activeTransportBinding = nil
+    isCatalogTransportUsable = false
     let terminationTask = Task { @MainActor in
       await previousQueryEngine?.invalidate()
       await previousSession?.invalidate()
@@ -1829,7 +1927,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       identity = nil
       galleryPresentationPayload = nil
       isQuickDownloadQuerySession = false
-      quickDownloadGalleryReadySession = nil
+      quickDownloadPreparedSession = nil
       pendingGalleryActivation = nil
       recoveredSnapshot = nil
       hasInterruptedRecoverably = false
@@ -1845,25 +1943,30 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
        beginGalleryActivationAfterQuickDownload() {
       return
     }
+    let hasUsableCatalogTransport = identity != nil &&
+      isCatalogTransportUsable &&
+      catalogSessionID != nil
     presentation = CameraSessionPresentation(
-      phase: identity == nil ? .idle : .galleryReady,
+      phase: hasUsableCatalogTransport ? .galleryReady :
+        (identity == nil ? .interrupted : .recovering),
       queuedHandles: [],
       inFlightHandle: nil,
-      catalog: identity == nil ? .unavailable : presentation.catalog
+      catalog: presentation.catalog
     )
     routeDownloadCompletionToGalleryIfPossible()
+    requestRecoveredConnectionIfNeeded()
   }
 
   private func beginGalleryActivationAfterQuickDownload() -> Bool {
     guard let payload = galleryPresentationPayload,
           identity != nil,
-          let session = quickDownloadGalleryReadySession else {
+          let session = quickDownloadPreparedSession else {
       return false
     }
     isQuickDownloadQuerySession = false
-    quickDownloadGalleryReadySession = nil
+    quickDownloadPreparedSession = nil
     pendingGalleryActivation = PendingGalleryActivation(
-      resultState: .galleryReady(session),
+      resultState: .gallerySessionPrepared(session),
       destination: .gallery(payload),
       completion: { _ in }
     )
@@ -1902,7 +2005,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     identity = nil
     galleryPresentationPayload = nil
     isQuickDownloadQuerySession = false
-    quickDownloadGalleryReadySession = nil
+    quickDownloadPreparedSession = nil
     activeDownloadSubmission = nil
     recoveredSnapshot = nil
     hasInterruptedRecoverably = false
@@ -1926,7 +2029,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     guard let pendingGalleryActivation else { return }
     self.pendingGalleryActivation = nil
     pendingGalleryActivation.completion(.failed(IOSCameraConnectionIssue(
-      step: .loadGallery,
+      step: .gallerySessionPrepared,
       reason: message
     )))
   }

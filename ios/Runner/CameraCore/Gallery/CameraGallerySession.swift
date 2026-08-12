@@ -67,6 +67,14 @@ final class CameraGallerySession {
       fetchPreview: fetchPreview,
       publish: { publication in
         callbacks.owner?.publishPreview(publication)
+      },
+      reportTransportFailure: { error in
+        let failure = CameraGalleryCatalogFailure(
+          message: error.localizedDescription,
+          restorationMessage: nil,
+          provesTransportLost: true
+        )
+        callbacks.owner?.onTransportFailure?(failure)
       }
     )
 
@@ -167,6 +175,26 @@ final class CameraGallerySession {
     hdPreviewPipeline.updateVisibleHandles(handles)
   }
 
+  func updateHDPreviewSnapshot(
+    _ snapshot: NativeGalleryHDPreviewSnapshot,
+    expectedCatalogIdentity: CameraGalleryCatalogIdentity
+  ) async {
+    guard !isCatalogSubmissionPending,
+          catalogIdentity == expectedCatalogIdentity else { return }
+    await hdPreviewPipeline.updateSnapshot(
+      catalogIdentity: expectedCatalogIdentity,
+      snapshot: snapshot
+    )
+  }
+
+  func focusHDFullScreen(handle: Int) {
+    hdPreviewPipeline.focusFullScreen(on: handle)
+  }
+
+  func restoreHDPreviewListFocus(visibleHandles: [Int]) {
+    hdPreviewPipeline.restoreListFocus(visibleHandles: visibleHandles)
+  }
+
   func retryHDPreview(handle: Int) {
     hdPreviewPipeline.retry(handle: handle)
   }
@@ -194,7 +222,7 @@ final class CameraGallerySession {
     pendingCatalogSubmissionID = submissionID
     await hdPreviewPipeline.prepareForCatalogChange()
     await queryEngine.clearMembershipCache()
-    await catalogRuntime.start(initial: filterIntent, submissionID: submissionID)
+    await catalogRuntime.reload(filterIntent, submissionID: submissionID)
   }
 
   @discardableResult

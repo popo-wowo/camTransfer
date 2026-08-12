@@ -12,6 +12,102 @@ enum CameraVendorPtpSessionPurpose {
   case reservedReceiveDiagnostic
 }
 
+enum CameraVendorPtpStrategyDispatcher {
+  static func validatePtpInitStrategy(_ strategy: PtpInitStrategyID) throws {
+    _ = try ptpInitDefinition(for: strategy)
+  }
+
+  static func ptpInitDefinition(
+    for strategy: PtpInitStrategyID,
+    environment: FujifilmCompatibilityEnvironment = .production
+  ) throws -> PtpInitStrategyDefinition {
+    try environment.strategyRegistry.ptpInitDefinition(for: strategy)
+  }
+
+  static func validateSessionNegotiationStrategy(
+    _ strategy: SessionNegotiationStrategyID
+  ) throws {
+    _ = try sessionNegotiationDefinition(for: strategy)
+  }
+
+  static func sessionNegotiationDefinition(
+    for strategy: SessionNegotiationStrategyID,
+    environment: FujifilmCompatibilityEnvironment = .production
+  ) throws -> SessionNegotiationStrategyDefinition {
+    try environment.strategyRegistry.sessionNegotiationDefinition(
+      for: strategy
+    )
+  }
+
+  static func validateGalleryBootstrapStrategy(
+    _ strategy: GalleryBootstrapStrategyID
+  ) throws {
+    _ = try galleryBootstrapDefinition(for: strategy)
+  }
+
+  static func galleryBootstrapDefinition(
+    for strategy: GalleryBootstrapStrategyID,
+    environment: FujifilmCompatibilityEnvironment = .production
+  ) throws -> GalleryBootstrapStrategyDefinition {
+    try environment.strategyRegistry.galleryBootstrapDefinition(
+      for: strategy
+    )
+  }
+}
+
+enum FujifilmSessionNegotiationStrategyExecutor {
+  static func execute(
+    definition: SessionNegotiationStrategyDefinition,
+    performNotRequired: () throws -> Void
+  ) rethrows {
+    switch definition.action {
+    case .notRequired:
+      try performNotRequired()
+    }
+  }
+}
+
+enum FujifilmGalleryBootstrapStrategyExecutorError: Swift.Error, Equatable {
+  case completionPredicateNotSatisfied(
+    strategyID: GalleryBootstrapStrategyID,
+    predicate: GalleryBootstrapCompletionPredicate
+  )
+}
+
+enum FujifilmGalleryBootstrapStrategyExecutor {
+  enum CompletionEvidence: Equatable {
+    case legacyReferenceAppGalleryModeConfirmed
+
+    func satisfies(_ predicate: GalleryBootstrapCompletionPredicate) -> Bool {
+      switch (self, predicate) {
+      case (.legacyReferenceAppGalleryModeConfirmed, .legacyReferenceAppGalleryModeConfirmed):
+        return true
+      case (.legacyReferenceAppGalleryModeConfirmed, .standardGalleryHandshakeCompleted):
+        return false
+      }
+    }
+  }
+
+  static func execute(
+    definition: GalleryBootstrapStrategyDefinition,
+    performCurrentLegacyReferenceAppGalleryMode: () throws -> Void
+  ) throws -> CompletionEvidence {
+    let evidence: CompletionEvidence
+    switch definition.action {
+    case .currentLegacyReferenceAppGalleryMode:
+      try performCurrentLegacyReferenceAppGalleryMode()
+      evidence = .legacyReferenceAppGalleryModeConfirmed
+    }
+    guard evidence.satisfies(definition.completionPredicate) else {
+      throw FujifilmGalleryBootstrapStrategyExecutorError.completionPredicateNotSatisfied(
+        strategyID: definition.id,
+        predicate: definition.completionPredicate
+      )
+    }
+    return evidence
+  }
+}
+
 struct CameraVendorSpecifiedObjectSnapshot {
   let declaredCount: UInt32?
   let dateGroups: [CameraVendorSpecifiedObjectDateGroup]
@@ -232,6 +328,7 @@ final class CameraVendorPtpSession {
   private let eventSocket = CameraVendorPtpSocket()
   private let originalTransferWorker = CameraVendorOriginalTransferWorker()
   private let commandLock = NSLock()
+  private let lifecycleLock = NSLock()
   private var connectionNumber: UInt32 = 0
   private var transactionID: UInt32 = 0
   private var isConnected = false
@@ -268,7 +365,7 @@ final class CameraVendorPtpSession {
   private var connectedClientName = CameraVendorHandshakeIdentityPolicy.fallbackConnectedDeviceName
   private var connectedPurpose: CameraVendorPtpSessionPurpose = .gallery
   private var priorityDownloadInterruptionGeneration: UInt64 = 0
-  private var originalDownloadBatchModeState = CameraVendorOriginalDownloadBatchModeState()
+  private var transferModeCoordinator = CameraVendorTransferModeCoordinator()
   private let networkServiceProfile: CameraVendorPtpNetworkServiceProfile = {
     #if DEBUG
     return CameraVendorDebugPtpNetworkServicePolicy.resolve(
@@ -299,34 +396,37 @@ final class CameraVendorPtpSession {
     return .enabled
     #endif
   }()
-  private let originalDownloadD226Lifetime: CameraVendorOriginalDownloadD226Lifetime = {
-    #if DEBUG
-    return CameraVendorDebugOriginalDownloadD226LifetimePolicy.resolve(
-      arguments: ProcessInfo.processInfo.arguments,
-      debugBuild: true
-    )
-    #else
-    return .batch
-    #endif
-  }()
   private var cameraVendorSpecifiedObjectHandles: [UInt32] = []
   private var cameraVendorSpecifiedObjectDateGroups: [CameraVendorSpecifiedObjectDateGroup] = []
   private var cameraVendorSpecifiedObjectHandlesByFormatMask: [UInt16: [UInt32]] = [:]
   private var cameraVendorCurrentSlotStatus: UInt8?
   private var didConfirmGalleryMode = false
   private var didPrepareLegacyGalleryLoad = false
+  private var boundPtpInitDefinition: PtpInitStrategyDefinition?
+  private var boundNegotiationDefinition: SessionNegotiationStrategyDefinition?
+  private var boundGalleryBootstrapDefinition: GalleryBootstrapStrategyDefinition?
+  private var boundConnectionPlanID: CameraConnectionPlanID?
 
   var hasExplicitGalleryModeEvidence: Bool {
     didConfirmGalleryMode
   }
 
-  func connect(
+  func connectTransportAndOpenSession(
     host: String = CameraVendorPtpConstants.defaultHost,
     clientName: String = CameraVendorHandshakeIdentityPolicy.fallbackConnectedDeviceName,
     commandConnectTimeout: TimeInterval = CameraVendorPtpConnectionStartupPolicy.commandConnectTimeoutSeconds,
     diagnosticHandler: ((String) -> Void)? = nil,
-    purpose: CameraVendorPtpSessionPurpose = .gallery
+    purpose: CameraVendorPtpSessionPurpose = .gallery,
+    ptpInitDefinition: PtpInitStrategyDefinition,
+    progressHandler: ((IOSCameraConnectionStep, IOSCameraConnectionStepEvidence) throws -> Void)? = nil
   ) throws {
+    let ptpInitStrategy = ptpInitDefinition.id
+    _ = try FujifilmProtocolStrategyRegistry(ptpInitDefinitions: [ptpInitDefinition])
+    boundPtpInitDefinition = ptpInitDefinition
+    boundNegotiationDefinition = nil
+    boundGalleryBootstrapDefinition = nil
+    boundConnectionPlanID = nil
+
     disconnect()
     transactionID = 0
     didConfirmGalleryMode = false
@@ -350,12 +450,28 @@ final class CameraVendorPtpSession {
       socketBufferProfile: socketBufferProfile,
       tcpNoDelayPolicy: tcpNoDelayPolicy
     )
-    let initResult = try performInitHandshake(host: host, clientName: clientName)
+    try progressHandler?(
+      .ptpTransportConnected,
+      .ptpTransportConnected(host: host, port: CameraVendorPtpConstants.commandPort)
+    )
+    let initResult = try performInitHandshake(
+      host: host,
+      clientName: clientName,
+      strategy: ptpInitDefinition
+    )
     connectionNumber = initResult.connectionNumber
     operationTransport = initResult.operationTransport
     report("收到 PTP INIT_COMMAND_ACK，连接号 \(connectionNumber)")
-    report("[OBS] PTP_INIT_ACK connectionNumber=\(connectionNumber) transport=\(operationTransport == .cameraVendorLegacy ? "cameraVendorLegacy" : "standard")")
+    report("[OBS] PTP_INIT_ACK direction=cameraToApp connectionNumber=\(connectionNumber) transport=\(operationTransport == .cameraVendorLegacy ? "cameraVendorLegacy" : "standard")")
     report("PTP 命令格式: \(operationTransport == .cameraVendorLegacy ? "CameraVendor legacy" : "standard PTP/IP")")
+    try progressHandler?(
+      .ptpInitAcknowledged,
+      .ptpInitAcknowledged(
+        strategy: ptpInitStrategy,
+        connectionNumber: connectionNumber,
+        transport: operationTransport == .cameraVendorLegacy ? .cameraVendorLegacy : .standardPtpIp
+      )
+    )
 
     // CameraVendor does NOT use standard InitEventRequest before OpenSession.
     // NewCameraVendorInitEventRequestPacket returns nil in the Go implementation.
@@ -368,11 +484,78 @@ final class CameraVendorPtpSession {
     )
     report("PTP Session 已打开")
     report("[OBS] PTP_OPEN_SESSION_OK")
+    try progressHandler?(
+      .ptpSessionOpened,
+      .ptpSessionOpened(sessionID: "\(connectedClientName)-ptp")
+    )
 
-    switch (operationTransport, purpose) {
+    isConnected = true
+    #if DEBUG
+    physicalSessionSequence &+= 1
+    #endif
+    report("PTP transport and OpenSession complete, purpose=\(purpose)")
+  }
+
+  func negotiateGalleryFunction(
+    definition: SessionNegotiationStrategyDefinition,
+    connectionPlanID: CameraConnectionPlanID?,
+    progressHandler: ((IOSCameraConnectionStep, IOSCameraConnectionStepEvidence) throws -> Void)? = nil
+  ) throws {
+    guard isConnected else {
+      throw NSError(
+        domain: "CameraVendorPtpSession",
+        code: NSURLErrorNotConnectedToInternet,
+        userInfo: [NSLocalizedDescriptionKey: "Function negotiation requires an open PTP session"]
+      )
+    }
+    try FujifilmSessionNegotiationStrategyExecutor.execute(
+      definition: definition,
+      performNotRequired: {
+      report("[OBS] PTP_FUNCTION_NEGOTIATION strategy=\(definition.id.rawValue)")
+      if let connectionPlanID {
+        try progressHandler?(
+          .functionNegotiated,
+          .functionNegotiated(planID: connectionPlanID, strategy: definition.id)
+        )
+      }
+      }
+    )
+    boundNegotiationDefinition = definition
+    boundConnectionPlanID = connectionPlanID
+  }
+
+  func prepareGallerySession(
+    definition: GalleryBootstrapStrategyDefinition,
+    connectionPlanID: CameraConnectionPlanID?,
+    progressHandler: ((IOSCameraConnectionStep, IOSCameraConnectionStepEvidence) throws -> Void)? = nil
+  ) throws {
+    guard isConnected else {
+      throw NSError(
+        domain: "CameraVendorPtpSession",
+        code: NSURLErrorNotConnectedToInternet,
+        userInfo: [NSLocalizedDescriptionKey: "Gallery bootstrap requires an open PTP session"]
+      )
+    }
+    switch (operationTransport, connectedPurpose) {
     case (.cameraVendorLegacy, .gallery):
-      try confirmCameraVendorLegacyReferenceAppGalleryMode()
-      didConfirmGalleryMode = true
+      let completionEvidence = try FujifilmGalleryBootstrapStrategyExecutor.execute(
+        definition: definition,
+        performCurrentLegacyReferenceAppGalleryMode: {
+          try confirmCameraVendorLegacyReferenceAppGalleryMode()
+        }
+      )
+      if let connectionPlanID {
+        try progressHandler?(
+          .gallerySessionPrepared,
+          .gallerySessionPrepared(
+            planID: connectionPlanID,
+            strategy: definition.id
+          )
+        )
+      }
+      didConfirmGalleryMode = completionEvidence.satisfies(definition.completionPredicate)
+      boundGalleryBootstrapDefinition = definition
+      boundConnectionPlanID = connectionPlanID
     case (.cameraVendorLegacy, .reservedReceiveDiagnostic):
       try performCameraVendorReservedReceiveDiagnosticHandshake()
     case (.standardPtpIp, .gallery):
@@ -385,13 +568,8 @@ final class CameraVendorPtpSession {
         userInfo: [NSLocalizedDescriptionKey: "Reserved Receive 诊断需要 CameraVendor legacy PTP 连接"]
       )
     }
-
-    isConnected = true
-    #if DEBUG
-    physicalSessionSequence &+= 1
-    #endif
-    report("PTP 连接完成，purpose=\(purpose)")
-    report("[OBS] PTP_HANDSHAKE_OK purpose=\(purpose)")
+    report("PTP 连接完成，purpose=\(connectedPurpose)")
+    report("[OBS] PTP_HANDSHAKE_OK purpose=\(connectedPurpose)")
   }
 
   func interruptInFlightOperationForPriorityDownload() {
@@ -406,6 +584,7 @@ final class CameraVendorPtpSession {
     commandSocket.close()
     eventSocket.close()
     isConnected = false
+    transferModeCoordinator.invalidate()
   }
 
   func invalidateInFlightOperationForPriorityDownload(reason: String) {
@@ -415,11 +594,14 @@ final class CameraVendorPtpSession {
     commandSocket.close()
     eventSocket.close()
     isConnected = false
+    transferModeCoordinator.invalidate()
   }
 
   func requestActiveDownloadCancellation(reason: String) {
     activeDownloadCancellation.request()
-    report("[OBS] PTP_ACTIVE_DOWNLOAD_SOFT_CANCEL_REQUESTED reason=\(reason)")
+    report(
+      "[OBS] PTP_ACTIVE_DOWNLOAD_SOFT_CANCELLATION_REQUESTED reason=\(reason)"
+    )
   }
 
   private func throwIfActiveDownloadCancelled(since generation: UInt64) throws {
@@ -433,42 +615,27 @@ final class CameraVendorPtpSession {
   }
 
   func beginPriorityDownloadBatch(generation: UInt64) {
-    originalDownloadBatchModeState.begin(lifetime: originalDownloadD226Lifetime)
     report(
       "[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_BEGIN " +
-      "d226Lifetime=\(originalDownloadD226Lifetime.label) " +
+      "transferPurpose=\(transferModeCoordinator.currentPurpose.label) " +
       "session=\(debugPhysicalSessionLabel) generation=\(generation)"
     )
   }
 
   func finishPriorityDownloadBatchOnCommandLane() {
-    let actions = originalDownloadBatchModeState.actionsForEndingBatch(
-      lifetime: originalDownloadD226Lifetime
-    )
     guard isConnected else {
+      transferModeCoordinator.invalidate()
       report("[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_RESET_SKIPPED_DISCONNECTED")
       report("[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_FINISH")
       return
     }
-    if originalDownloadD226Lifetime == .session, actions.isEmpty {
+    do {
+      _ = try resetTransferMode(reason: "priority-download-batch-finish")
+    } catch {
       report(
-        "[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_D226_RESET_SUPPRESSED " +
-        "branch=d226-session-lifetime session=\(debugPhysicalSessionLabel)"
+        "[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_MODE_RESET_FAILED " +
+        "error=\(error.localizedDescription)"
       )
-    }
-    for action in actions {
-      guard action == .reset else { continue }
-      do {
-        _ = try setCameraVendorImageForceCompression(
-          0,
-          reason: "priority-download-batch-finish"
-        )
-      } catch {
-        report(
-          "[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_MODE_RESET_FAILED " +
-          "error=\(error.localizedDescription)"
-        )
-      }
     }
     report("[OBS] PTP_PRIORITY_DOWNLOAD_BATCH_FINISH")
   }
@@ -479,50 +646,53 @@ final class CameraVendorPtpSession {
     handle: UInt32,
     reason: String
   ) throws -> Bool {
-    let actions = originalDownloadBatchModeState.actionsForPreparing(mode)
-    do {
-      for action in actions {
-        switch action {
-        case .reset:
-          _ = try setCameraVendorImageForceCompression(
-            0,
-            reason: "\(reason)-mode-switch-reset"
-          )
-        case .prepare(let preparedMode):
-          for property in CameraVendorDownloadModePolicy.prepareProperties(mode: preparedMode) {
-            try setCameraVendorDownloadModeProperty(
-              property,
-              handle: handle,
-              mode: preparedMode,
-              reason: reason
-            )
-          }
-        }
-      }
-      return actions.contains { action in
-        if case .prepare = action { return true }
-        return false
-      }
-    } catch {
-      originalDownloadBatchModeState.resetForSessionEnd()
-      throw error
-    }
+    try prepareTransferMode(
+      physicalPurpose(for: mode),
+      handle: handle,
+      reason: reason
+    )
   }
 
   func ensureConnectedForPriorityDownload() throws {
     guard !isConnected else { return }
+    guard let ptpInitDefinition = boundPtpInitDefinition,
+          let negotiationDefinition = boundNegotiationDefinition,
+          let galleryBootstrapDefinition = boundGalleryBootstrapDefinition else {
+      throw NSError(
+        domain: "CameraVendorPtpSession",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "Priority download reconnect requires an explicitly bound Strategy snapshot"
+        ]
+      )
+    }
+    let connectionPlanID = boundConnectionPlanID
+    let reconnectDiagnosticHandler = diagnosticHandler
     var lastError: Error?
-    for attempt in 1...CameraVendorPtpConnectionStartupPolicy.maxAttempts {
+    for attempt in 1...ptpInitDefinition.retryTiming.connectionMaxAttempts {
       report("[OBS] PTP_PRIORITY_DOWNLOAD_RECONNECT_BEGIN clientName=\(connectedClientName) attempt=\(attempt)")
       commandLock.lock()
       commandLock.unlock()
       guard !isConnected else { return }
       do {
-        try connect(
+        if ptpInitDefinition.startupDelaySeconds > 0 {
+          Thread.sleep(forTimeInterval: ptpInitDefinition.startupDelaySeconds)
+        }
+        try connectTransportAndOpenSession(
           host: connectedHost,
           clientName: connectedClientName,
-          diagnosticHandler: diagnosticHandler,
-          purpose: connectedPurpose
+          diagnosticHandler: reconnectDiagnosticHandler,
+          purpose: connectedPurpose,
+          ptpInitDefinition: ptpInitDefinition
+        )
+        try negotiateGalleryFunction(
+          definition: negotiationDefinition,
+          connectionPlanID: connectionPlanID
+        )
+        try prepareGallerySession(
+          definition: galleryBootstrapDefinition,
+          connectionPlanID: connectionPlanID
         )
         report("[OBS] PTP_PRIORITY_DOWNLOAD_RECONNECT_COMPLETE attempt=\(attempt)")
         return
@@ -535,11 +705,14 @@ final class CameraVendorPtpSession {
         }
 
         lastError = error
-        guard CameraVendorPtpConnectionStartupPolicy.shouldRetry(afterFailedAttempt: attempt) else {
+        guard attempt < ptpInitDefinition.retryTiming.connectionMaxAttempts else {
           break
         }
 
-        let delay = CameraVendorPtpConnectionStartupPolicy.retryDelaySeconds(afterFailedAttempt: attempt)
+        let delay = retryDelaySeconds(
+          afterFailedAttempt: attempt,
+          backoff: ptpInitDefinition.retryTiming.connectionRetryBackoff
+        )
         report(
           "[OBS] PTP_PRIORITY_DOWNLOAD_RECONNECT_RETRY " +
           "attempt=\(attempt) delay=\(String(format: "%.1f", delay)) " +
@@ -553,6 +726,18 @@ final class CameraVendorPtpSession {
       code: 12,
       userInfo: [NSLocalizedDescriptionKey: "优先下载重连多次失败"]
     )
+  }
+
+  private func retryDelaySeconds(
+    afterFailedAttempt attempt: Int,
+    backoff: CameraConnectionRetryBackoffID
+  ) -> TimeInterval {
+    switch backoff {
+    case .currentLinearHalfSecond:
+      return CameraVendorPtpConnectionStartupPolicy.retryDelaySeconds(
+        afterFailedAttempt: attempt
+      )
+    }
   }
 
   private func performStandardGalleryHandshake() throws {
@@ -603,6 +788,10 @@ final class CameraVendorPtpSession {
       data: modeData
     )
     report("图库浏览模式已设置")
+
+    // Reset D226/D227 from any previous abnormal exit (crash, user kill, etc.)
+    // so the camera doesn't remain in forced-compression transfer mode.
+    try resetCameraVendorCompressionMode()
   }
 
   private func confirmCameraVendorLegacyReferenceAppGalleryMode() throws {
@@ -651,29 +840,16 @@ final class CameraVendorPtpSession {
       code: CameraVendorDevicePropCode.referenceAppGalleryObjectContext,
       name: "CameraVendor/ReferenceApp factory D212 #2 (14 bytes)"
     )
-    let galleryReadyMarker = CameraVendorPtpDataParser.cameraVendorGalleryContextValue(
-      for: CameraVendorDevicePropCode.referenceAppGalleryReadyMarker,
-      in: initialContext
-    )
     reportCameraVendorGalleryContextMarker(initialContext)
     report("[OBS] PTP_FACTORY_D212_2 bytes=\(initialContext.count) hex=\(initialContext.map { String(format: "%02x", $0) }.joined())")
 
     try requestCameraVendorCardSlotStatus()
 
-    report("[OBS] PTP_GALLERY_BOOTSTRAP_9054")
-    let didPrimeCurrentImage = primeCameraVendorCurrentImageContextIfNeeded(
-      stage: "gallery-bootstrap",
-      galleryReadyMarker: galleryReadyMarker
-    )
-    report("[OBS] PTP_GALLERY_BOOTSTRAP_9055")
-    primeCameraVendorCurrentThumbnailContextIfNeeded(
-      stage: "gallery-bootstrap",
-      imagePrimeSucceeded: didPrimeCurrentImage
-    )
-    report("[OBS] PTP_GALLERY_BOOTSTRAP_9050")
-    try requestCameraVendorSearchModeDescAll()
+    report("[OBS] PTP_GALLERY_BOOTSTRAP_9054_SKIPPED reason=optional-current-image-prime")
+    report("[OBS] PTP_GALLERY_BOOTSTRAP_9055_SKIPPED reason=optional-current-thumbnail-prime")
+    report("[OBS] PTP_GALLERY_BOOTSTRAP_9050_SKIPPED reason=unused-search-mode-description")
     report("[OBS] PTP_GALLERY_BOOTSTRAP_D22B")
-    requestCameraVendorCurrentObjectHandleSnapshot(stage: "gallery-bootstrap")
+    try requestCameraVendorCurrentObjectHandleSnapshot(stage: "gallery-bootstrap")
 
     let context3 = try readCameraVendorDeviceProperty(
       code: CameraVendorDevicePropCode.referenceAppGalleryObjectContext,
@@ -1506,11 +1682,12 @@ final class CameraVendorPtpSession {
     }
   }
 
-  private func requestCameraVendorCurrentObjectHandleSnapshot(stage: String) {
-    if CameraVendorCatalogWireRequestPolicy.shouldReadCurrentObjectHandleViaObjectPropList,
-       let objectPropListHandle = try? readCameraVendorCurrentObjectHandleViaObjectPropList(),
-       objectPropListHandle != 0 {
-      report("[OBS] PTP_CURRENT_OBJECT_HANDLE_SNAPSHOT stage=\(stage) source=objectPropList value=0x\(String(format: "%08X", objectPropListHandle))")
+  private func requestCameraVendorCurrentObjectHandleSnapshot(stage: String) throws {
+    if CameraVendorCatalogWireRequestPolicy.shouldReadCurrentObjectHandleViaObjectPropList {
+      let objectPropListHandle = try readCameraVendorCurrentObjectHandleViaObjectPropList()
+      if let objectPropListHandle, objectPropListHandle != 0 {
+        report("[OBS] PTP_CURRENT_OBJECT_HANDLE_SNAPSHOT stage=\(stage) source=objectPropList value=0x\(String(format: "%08X", objectPropListHandle))")
+      }
     }
     do {
       if let propHandle = try readCameraVendorCurrentObjectHandle(), propHandle != 0 {
@@ -1518,6 +1695,7 @@ final class CameraVendorPtpSession {
       }
     } catch {
       report("[OBS] PTP_CURRENT_OBJECT_HANDLE_SNAPSHOT_FAILED stage=\(stage) error=\(error.localizedDescription)")
+      throw error
     }
   }
 
@@ -1550,29 +1728,140 @@ final class CameraVendorPtpSession {
     report("[OBS] PTP_SET_SEARCH_MODE_OBJECT_FORMAT label=\(label) response=0x\(String(format: "%04X", response.responseCode))")
   }
 
-  func resetCameraVendorCompressionMode() throws {
-    report("按 ReferenceApp resetCompressionMode 写入 ImageForceCompression (0xD226 = 0)")
-    let forceResponse = try setCameraVendorImageForceCompression(0, reason: "resetCompressionMode")
-    report("[OBS] PTP_SET_IMAGE_FORCE_COMPRESSION_ZERO response=0x\(String(format: "%04X", forceResponse.responseCode))")
-
-    report("按 ReferenceApp resetCompressionMode 写入 ImageCompressionRealInfo (0xD227 = 0)")
-    let realInfoResponse = try sendCommandWithData(
-      operationCode: UInt16(CameraVendorPtpOperationCode.setDevicePropValue),
-      parameters: [CameraVendorDevicePropCode.imageCompressionRealInfo],
-      data: littleEndianData(UInt32(0))
-    )
-    report("[OBS] PTP_SET_IMAGE_COMPRESSION_REAL_INFO_ZERO response=0x\(String(format: "%04X", realInfoResponse.responseCode))")
+  private func physicalPurpose(
+    for mode: CameraVendorTransferDownloadMode
+  ) -> CameraVendorPhysicalTransferPurpose {
+    switch mode {
+    case .compressed: return .compressedDownload
+    case .original: return .originalDownload
+    }
   }
 
   @discardableResult
-  private func setCameraVendorImageForceCompression(_ mode: UInt32, reason: String) throws -> CameraVendorOperationResponse {
-    report("写入 ImageForceCompression (0xD226 = \(mode)) reason=\(reason)")
+  private func prepareTransferMode(
+    _ purpose: CameraVendorPhysicalTransferPurpose,
+    handle: UInt32? = nil,
+    reason: String
+  ) throws -> Bool {
+    let before = transferModeCoordinator.currentPurpose
+    let actions = transferModeCoordinator.actionsForPreparing(purpose)
+    report(
+      "[OBS] PTP_TRANSFER_MODE_PREPARE before=\(before.label) requested=\(purpose.label) " +
+      "actions=\(actions.count) reason=\(reason)"
+    )
+    do {
+      for action in actions {
+        switch action {
+        case .setProperty(let property):
+          _ = try setCameraVendorTransferModeProperty(
+            property,
+            handle: handle,
+            purpose: purpose,
+            reason: reason
+          )
+        }
+      }
+      transferModeCoordinator.recordPreparationSucceeded(purpose)
+      report(
+        "[OBS] PTP_TRANSFER_MODE_READY requested=\(purpose.label) " +
+        "actual=\(transferModeCoordinator.currentPurpose.label) reason=\(reason)"
+      )
+      return !actions.isEmpty
+    } catch {
+      transferModeCoordinator.recordPreparationFailed()
+      report(
+        "[OBS] PTP_TRANSFER_MODE_PREPARE_FAILED requested=\(purpose.label) " +
+        "actual=\(transferModeCoordinator.currentPurpose.label) reason=\(reason) " +
+        "error=\(error.localizedDescription)"
+      )
+      throw error
+    }
+  }
+
+  @discardableResult
+  private func resetTransferMode(
+    reason: String,
+    handle: UInt32? = nil
+  ) throws -> Bool {
+    let before = transferModeCoordinator.currentPurpose
+    let actions = transferModeCoordinator.actionsForReset()
+    report(
+      "[OBS] PTP_TRANSFER_MODE_PREPARE before=\(before.label) requested=reset " +
+      "actions=\(actions.count) reason=\(reason)"
+    )
+    do {
+      for action in actions {
+        switch action {
+        case .setProperty(let property):
+          _ = try setCameraVendorTransferModeProperty(
+            property,
+            handle: handle,
+            purpose: .reset,
+            reason: reason
+          )
+        }
+      }
+      transferModeCoordinator.recordResetSucceeded()
+      report(
+        "[OBS] PTP_TRANSFER_MODE_READY requested=reset actual=reset reason=\(reason)"
+      )
+      return !actions.isEmpty
+    } catch {
+      transferModeCoordinator.recordResetFailed()
+      report(
+        "[OBS] PTP_TRANSFER_MODE_RESET_FAILED before=\(before.label) reason=\(reason) " +
+        "error=\(error.localizedDescription)"
+      )
+      throw error
+    }
+  }
+
+  func resetCameraVendorCompressionMode() throws {
+    do {
+      report("按 ReferenceApp resetCompressionMode 写入 ImageForceCompression (0xD226 = 0)")
+      _ = try resetTransferMode(reason: "resetCompressionMode")
+
+      report("按 ReferenceApp resetCompressionMode 写入 ImageCompressionRealInfo (0xD227 = 0)")
+      let realInfoResponse = try sendCommandWithData(
+        operationCode: UInt16(CameraVendorPtpOperationCode.setDevicePropValue),
+        parameters: [CameraVendorDevicePropCode.imageCompressionRealInfo],
+        data: littleEndianData(UInt32(0))
+      )
+      report("[OBS] PTP_SET_IMAGE_COMPRESSION_REAL_INFO_ZERO response=0x\(String(format: "%04X", realInfoResponse.responseCode))")
+    } catch {
+      transferModeCoordinator.recordResetFailed()
+      throw error
+    }
+  }
+
+  @discardableResult
+  private func setCameraVendorTransferModeProperty(
+    _ property: CameraVendorDownloadModeProperty,
+    handle: UInt32?,
+    purpose: CameraVendorPhysicalTransferPurpose,
+    reason: String
+  ) throws -> CameraVendorOperationResponse {
     let response = try sendCommandWithData(
       operationCode: UInt16(CameraVendorPtpOperationCode.setDevicePropValue),
-      parameters: [CameraVendorDevicePropCode.imageForceCompression],
-      data: littleEndianData(UInt16(mode))
+      parameters: [property.code],
+      data: CameraVendorDownloadModePolicy.payload(for: property)
     )
-    report("[OBS] PTP_SET_IMAGE_FORCE_COMPRESSION mode=\(mode) reason=\(reason) response=0x\(String(format: "%04X", response.responseCode))")
+    report(
+      "[OBS] PTP_TRANSFER_MODE_PROPERTY " +
+      "handle=\(handle.map { String(format: "0x%08X", $0) } ?? "none") " +
+      "purpose=\(purpose.label) reason=\(reason) " +
+      "prop=0x\(String(format: "%04X", property.code)) value=\(property.value) " +
+      "width=\(property.width) response=0x\(String(format: "%04X", response.responseCode))"
+    )
+    if purpose == .compressedDownload || purpose == .originalDownload {
+      report(
+        "[OBS] PTP_DOWNLOAD_MODE_PROPERTY " +
+        "handle=\(handle.map { String(format: "0x%08X", $0) } ?? "none") " +
+        "mode=\(purpose.label) reason=\(reason) " +
+        "prop=0x\(String(format: "%04X", property.code)) value=\(property.value) " +
+        "width=\(property.width) response=0x\(String(format: "%04X", response.responseCode))"
+      )
+    }
     return response
   }
 
@@ -1583,18 +1872,12 @@ final class CameraVendorPtpSession {
     mode: CameraVendorTransferDownloadMode,
     reason: String
   ) throws -> CameraVendorOperationResponse {
-    let response = try sendCommandWithData(
-      operationCode: UInt16(CameraVendorPtpOperationCode.setDevicePropValue),
-      parameters: [property.code],
-      data: CameraVendorDownloadModePolicy.payload(for: property)
+    try setCameraVendorTransferModeProperty(
+      property,
+      handle: handle,
+      purpose: physicalPurpose(for: mode),
+      reason: reason
     )
-    report(
-      "[OBS] PTP_DOWNLOAD_MODE_PROPERTY " +
-      "handle=0x\(String(format: "%08X", handle)) mode=\(mode) reason=\(reason) " +
-      "prop=0x\(String(format: "%04X", property.code)) value=\(property.value) " +
-      "width=\(property.width) response=0x\(String(format: "%04X", response.responseCode))"
-    )
-    return response
   }
 
   private func requestCameraVendorCardSlotStatus() throws {
@@ -1677,7 +1960,7 @@ final class CameraVendorPtpSession {
       Thread.sleep(forTimeInterval: CameraVendorSpecifiedObjectEmptySnapshotRecoveryPolicy.retryDelaySeconds)
       try requestCameraVendorSearchModeDescAll()
       if CameraVendorCatalogWireRequestPolicy.shouldReadCurrentObjectHandleBeforeSpecifiedList {
-        requestCameraVendorCurrentObjectHandleSnapshot(stage: "\(stage)-empty-recovery")
+        try requestCameraVendorCurrentObjectHandleSnapshot(stage: "\(stage)-empty-recovery")
       }
     }
   }
@@ -1713,13 +1996,14 @@ final class CameraVendorPtpSession {
       code: CameraVendorDevicePropCode.specifiedObjectHandles,
       name: "CameraVendor/ReferenceApp SpecifiedObjectHandles (0xD621)"
     )
-    let hex = data.map { String(format: "%02x", $0) }.joined(separator: "")
     let handles = CameraVendorPtpDataParser.uint32Array(from: data)
     cameraVendorSpecifiedObjectHandles = handles
     report(
-      "[OBS] PTP_SPECIFIED_OBJECT_HANDLES stage=\(stage) bytes=\(data.count) handles=" +
-      handles.map { String(format: "0x%08X", $0) }.joined(separator: ",") +
-      " hex=\(hex)"
+      CameraDiagnosticPayloadSummary.specifiedHandles(
+        stage: stage,
+        rawData: data,
+        handles: handles
+      )
     )
     return handles
   }
@@ -1735,7 +2019,17 @@ final class CameraVendorPtpSession {
       parameters: [code],
       timingHandler: timingHandler
     )
-    report("\(name): \(data.map { String(format: "%02x", $0) }.joined(separator: " "))")
+    if code != CameraVendorDevicePropCode.specifiedObjectHandles {
+      report(
+        "[OBS] PTP_DEVICE_PROPERTY_DATA direction=cameraToApp " +
+        "code=\(String(format: "0x%08X", code)) name=\(name) " +
+        CameraDiagnosticPayloadSummary.controlSignal(
+          name: "payload",
+          direction: .cameraToApp,
+          data: data
+        )
+      )
+    }
     return data
   }
 
@@ -1811,7 +2105,8 @@ final class CameraVendorPtpSession {
 
   private func performInitHandshake(
     host: String,
-    clientName: String
+    clientName: String,
+    strategy: PtpInitStrategyDefinition
   ) throws -> (connectionNumber: UInt32, operationTransport: CameraVendorPtpOperationTransport) {
     let clientIP = getWifiIPv4Address()
     report("客户端 IP: \(clientIP ?? "nil")")
@@ -1819,13 +2114,15 @@ final class CameraVendorPtpSession {
     report("[OBS] PTP_INIT_CONTEXT clientIP=\(clientIP ?? "nil") clientName=\(clientName)")
 
     let attempts = CameraVendorOfficialGalleryPtpInitPolicy.initAttempts(
+      packetVariants: strategy.packetVariants,
       clientName: clientName,
-      clientIP: clientIP
+      clientIP: clientIP,
+      timeout: strategy.retryTiming.perPacketAckTimeoutSeconds
     )
 
     var lastError: Error?
     for (index, attempt) in attempts.enumerated() {
-      if index > 0 {
+      if index > 0, strategy.retryTiming.reconnectSocketBetweenPacketVariants {
         report("重新建立 PTP socket，尝试 \(attempt.name) INIT")
         commandSocket.close()
         try commandSocket.connect(
@@ -1843,7 +2140,8 @@ final class CameraVendorPtpSession {
         let connectionNumber = try sendInitCommandRequest(
           packet: attempt.packet,
           variantName: attempt.name,
-          timeout: attempt.timeout
+          timeout: attempt.timeout,
+          ackParser: strategy.ackParser
         )
         return (connectionNumber, .cameraVendorLegacy)
       } catch {
@@ -1862,15 +2160,34 @@ final class CameraVendorPtpSession {
   private func sendInitCommandRequest(
     packet: Data,
     variantName: String,
-    timeout: TimeInterval
+    timeout: TimeInterval,
+    ackParser: PtpInitAckParserID = .currentLegacyTypeAndConnectionNumber
   ) throws -> UInt32 {
     report("发送 \(variantName) PTP INIT_COMMAND_REQUEST (\(packet.count) bytes)")
-    report("\(variantName) INIT hex: \(packet.map { String(format: "%02x", $0) }.joined(separator: " "))")
-    report("[OBS] PTP_INIT_REQUEST variant=\(variantName) bytes=\(packet.count)")
+    report(
+      "[OBS] PTP_INIT_REQUEST direction=appToCamera variant=\(variantName) " +
+      CameraDiagnosticPayloadSummary.controlSignal(
+        name: "packet",
+        direction: .appToCamera,
+        data: packet
+      )
+    )
     try commandSocket.write(packet)
     Thread.sleep(forTimeInterval: 0.05)
     report("等待 \(variantName) PTP INIT_COMMAND_ACK (超时 \(Int(timeout))s)")
     let initAck = try readPacket(from: commandSocket, timeout: timeout)
+    report(
+      "[OBS] PTP_INIT_ACK_PACKET direction=cameraToApp variant=\(variantName) type=\(initAck.type) " +
+      CameraDiagnosticPayloadSummary.controlSignal(
+        name: "payload",
+        direction: .cameraToApp,
+        data: initAck.payload
+      )
+    )
+    switch ackParser {
+    case .currentLegacyTypeAndConnectionNumber:
+      break
+    }
     if initAck.type == CameraVendorPtpPacketType.initFail {
       let reason = initAck.payload.count >= 4
         ? "0x\(String(initAck.payload.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }, radix: 16))"
@@ -2285,27 +2602,88 @@ final class CameraVendorPtpSession {
 
   func previewImageWithInfo(handle: UInt32) throws -> CameraVendorPreviewImageFetchResult {
     report("[OBS] PTP_PREVIEW_IMAGE_REQUEST handle=0x\(String(format: "%08X", handle))")
-    try setCameraVendorImageForceCompression(1, reason: "previewImage")
+    try prepareTransferMode(
+      .screenPreview,
+      handle: handle,
+      reason: "previewImage"
+    )
     defer {
       do {
-        try setCameraVendorImageForceCompression(0, reason: "previewImageReset")
+        try resetTransferMode(reason: "previewImageReset", handle: handle)
       } catch {
         report("[OBS] PTP_PREVIEW_IMAGE_RESET_FAILED handle=0x\(String(format: "%08X", handle)) error=\(error.localizedDescription)")
       }
     }
-    let previewInfo = try objectInfo(handle: handle)
-    guard CameraVendorPreviewImageReadPolicy.supports(
-      formatLabel: previewInfo.formatLabel,
-      compressedSize: previewInfo.compressedSize
+    let originalInfo = try objectInfo(handle: handle)
+    var companionInfo: CameraVendorCameraObjectInfo?
+    if let companionHandle = CameraVendorPreviewImageSourcePolicy.companionCandidateHandle(
+      for: originalInfo
+    ) {
+      do {
+        companionInfo = try objectInfo(handle: companionHandle)
+      } catch {
+        report(
+          "[OBS] PTP_RAW_PREVIEW_COMPANION_REJECTED " +
+          "rawHandle=0x\(String(format: "%08X", handle)) " +
+          "candidateHandle=0x\(String(format: "%08X", companionHandle)) " +
+          "reason=object-info-read-failed error=\(error.localizedDescription)"
+        )
+      }
+    }
+    guard let source = CameraVendorPreviewImageSourcePolicy.source(
+      originalInfo: originalInfo,
+      companionInfo: companionInfo
     ) else {
       throw NSError(
         domain: "CameraVendorPtpSession",
         code: 22,
-        userInfo: [NSLocalizedDescriptionKey: "Compressed preview size unavailable handle=\(handle) size=\(previewInfo.compressedSize)"]
+        userInfo: [NSLocalizedDescriptionKey: "Compressed preview size unavailable handle=\(handle) size=\(originalInfo.compressedSize)"]
       )
     }
-    let data = try readPreviewObject(handle: handle, size: previewInfo.compressedSize)
-    let image = CameraVendorImageDataNormalizer.imageData(from: data)
+
+    let image: Data
+    let sourceDescription: String
+    switch source {
+    case .compressedObject(let previewHandle, let previewSize):
+      if previewHandle != handle, let companionInfo {
+        report(
+          "[OBS] PTP_RAW_PREVIEW_COMPANION_SELECTED " +
+          "rawHandle=0x\(String(format: "%08X", handle)) " +
+          "companionHandle=0x\(String(format: "%08X", previewHandle)) " +
+          "rawFilename=\(originalInfo.filename) companionFilename=\(companionInfo.filename) " +
+          "companionFormat=\(companionInfo.formatLabel) companionSize=\(previewSize)"
+        )
+      }
+      let data = try readPreviewObject(handle: previewHandle, size: previewSize)
+      image = CameraVendorImageDataNormalizer.imageData(from: data)
+      sourceDescription =
+        "compressedObject sourceHandle=0x\(String(format: "%08X", previewHandle)) " +
+        "rawBytes=\(data.count) readSize=\(previewSize)"
+    case .standardThumbnail(let thumbnailHandle):
+      if let companionInfo {
+        report(
+          "[OBS] PTP_RAW_PREVIEW_COMPANION_REJECTED " +
+          "rawHandle=0x\(String(format: "%08X", handle)) " +
+          "candidateHandle=0x\(String(format: "%08X", UInt32(clamping: companionInfo.handle))) " +
+          "reason=metadata-mismatch rawFilename=\(originalInfo.filename) " +
+          "candidateFilename=\(companionInfo.filename) candidateFormat=\(companionInfo.formatLabel) " +
+          "candidateSize=\(companionInfo.compressedSize)"
+        )
+      }
+      report(
+        "[OBS] PTP_RAW_PREVIEW_THUMB_FALLBACK " +
+        "handle=0x\(String(format: "%08X", thumbnailHandle)) " +
+        "filename=\(originalInfo.filename) rawSize=\(originalInfo.compressedSize)"
+      )
+      let thumbnail = try readStandardThumbnailObjectWithInfo(handle: thumbnailHandle)
+      image = normalizedThumbnailData(
+        thumbnail.data,
+        handle: thumbnailHandle,
+        source: "rawPreviewStandardGetThumb"
+      )
+      sourceDescription = "standardThumbnail sourceHandle=0x\(String(format: "%08X", thumbnailHandle))"
+    }
+
     guard CameraVendorPreviewImageValidationPolicy.isValidPreviewImageData(image) else {
       throw NSError(
         domain: "CameraVendorPtpSession",
@@ -2317,10 +2695,9 @@ final class CameraVendorPtpSession {
     }
     report(
       "[OBS] PTP_PREVIEW_IMAGE_COMPRESSED handle=0x\(String(format: "%08X", handle)) " +
-      "rawBytes=\(data.count) imageBytes=\(image.count) readSize=\(previewInfo.compressedSize) " +
-      "object=\(previewInfo.formatLabel)"
+      "imageBytes=\(image.count) \(sourceDescription) object=\(originalInfo.formatLabel)"
     )
-    return CameraVendorPreviewImageFetchResult(data: image, objectInfo: previewInfo)
+    return CameraVendorPreviewImageFetchResult(data: image, objectInfo: originalInfo)
   }
 
   private func readObjectSample(handle: UInt32, byteCount: UInt32) throws -> Data {
@@ -2845,15 +3222,18 @@ final class CameraVendorPtpSession {
       defer {
         if shouldResetForceCompression {
           do {
-            try setCameraVendorImageForceCompression(0, reason: "download-reset")
+            try resetTransferMode(reason: "download-reset", handle: handle)
           } catch {
             report("[OBS] PTP_DOWNLOAD_RESET_FORCE_COMPRESSION_FAILED error=\(error.localizedDescription)")
           }
         }
       }
       if CameraVendorOriginalDownloadPolicy.shouldSetForceCompressionBeforeStandardGetObject {
-        try setCameraVendorImageForceCompression(2, reason: "download")
-        shouldResetForceCompression = true
+        shouldResetForceCompression = try prepareTransferMode(
+          .originalDownload,
+          handle: handle,
+          reason: "download"
+        )
       } else {
         report("[OBS] PTP_DOWNLOAD_SKIP_FORCE_COMPRESSION_BEFORE_GET_OBJECT")
       }
@@ -2889,7 +3269,10 @@ final class CameraVendorPtpSession {
       }
       if shouldResetForceCompression {
         do {
-          try setCameraVendorImageForceCompression(0, reason: "download-partial-fallback-reset")
+          try resetTransferMode(
+            reason: "download-partial-fallback-reset",
+            handle: handle
+          )
         } catch {
           report("[OBS] PTP_DOWNLOAD_RESET_FORCE_COMPRESSION_ZERO_FAILED error=\(error.localizedDescription)")
         }
@@ -2904,11 +3287,11 @@ final class CameraVendorPtpSession {
         formatLabel: "UNKNOWN",
         cachedExpectedSize: cachedExpectedSize
       ) {
-        try setCameraVendorImageForceCompression(
-          CameraVendorOriginalDownloadPolicy.referenceAppFileDownloadForceCompressionMode,
+        shouldResetForceCompression = try prepareTransferMode(
+          .originalDownload,
+          handle: handle,
           reason: "download-partial-fallback-prepare"
         )
-        shouldResetForceCompression = true
       }
       if CameraVendorOriginalDownloadPolicy.shouldReadCompressionCutOffBeforeFreshFileInfo(
         formatLabel: "UNKNOWN",
@@ -2934,7 +3317,10 @@ final class CameraVendorPtpSession {
         report("[OBS] PTP_DOWNLOAD_SKIP_REAL_INFO_ONE reason=reference-app-fast-start")
       }
 
-      let freshInfo = try objectInfo(handle: handle)
+      let freshInfo = try objectInfo(
+        handle: handle,
+        readTimeout: CameraVendorPartialObjectRequestPolicy.fileDownloadReadTimeoutSeconds
+      )
       if CameraVendorOriginalDownloadPolicy.shouldReadCompressionCutOffAfterFreshFileInfo(
         formatLabel: freshInfo.formatLabel,
         cachedExpectedSize: cachedExpectedSize
@@ -2978,21 +3364,16 @@ final class CameraVendorPtpSession {
     var freshInfoMs = 0
     var readMs = 0
     var normalizeMs = 0
-    var resetProperties: [CameraVendorDownloadModeProperty] = []
+    var shouldResetTransferMode = false
     defer {
-      for resetProperty in resetProperties.reversed() {
+      if shouldResetTransferMode {
         do {
-          try setCameraVendorDownloadModeProperty(
-            resetProperty,
-            handle: handle,
-            mode: downloadMode,
-            reason: "download-data-reset"
-          )
+          try resetTransferMode(reason: "download-data-reset", handle: handle)
         } catch {
           report(
             "[OBS] PTP_DOWNLOAD_DATA_RESET_MODE_FAILED " +
             "handle=0x\(String(format: "%08X", handle)) mode=\(downloadMode) " +
-            "prop=0x\(String(format: "%04X", resetProperty.code)) error=\(error.localizedDescription)"
+            "error=\(error.localizedDescription)"
           )
         }
       }
@@ -3020,17 +3401,11 @@ final class CameraVendorPtpSession {
       } else {
         report("[OBS] PTP_DOWNLOAD_DATA_SKIP_D235_CONTEXT reason=data-download-uses-object-info-size")
       }
-      for prepareProperty in CameraVendorDownloadModePolicy.prepareProperties(mode: downloadMode) {
-        try setCameraVendorDownloadModeProperty(
-          prepareProperty,
-          handle: handle,
-          mode: downloadMode,
-          reason: "download-data-prepare"
-        )
-        if let resetProperty = CameraVendorDownloadModePolicy.resetProperty(for: prepareProperty) {
-          resetProperties.append(resetProperty)
-        }
-      }
+      shouldResetTransferMode = try prepareTransferMode(
+        physicalPurpose(for: downloadMode),
+        handle: handle,
+        reason: "download-data-prepare"
+      )
       prepMs = Int(Date().timeIntervalSince(prepStartedAt) * 1000)
       let shouldUseCachedInfo = CameraVendorOriginalDownloadPolicy.shouldUseCachedObjectInfoForDataDownload(
         formatLabel: formatLabel,
@@ -3046,7 +3421,10 @@ final class CameraVendorPtpSession {
         sizeSource = "cached-object-info"
       } else {
         let freshInfoStartedAt = Date()
-        let freshInfo = try objectInfo(handle: handle)
+        let freshInfo = try objectInfo(
+          handle: handle,
+          readTimeout: CameraVendorPartialObjectRequestPolicy.fileDownloadReadTimeoutSeconds
+        )
         freshInfoMs = Int(Date().timeIntervalSince(freshInfoStartedAt) * 1000)
         info = freshInfo
         let sizeResolution = CameraVendorDownloadSizeSourcePolicy.resolution(
@@ -3126,7 +3504,10 @@ final class CameraVendorPtpSession {
         "handle=0x\(String(format: "%08X", handle)) mode=\(downloadMode) " +
         "prepared=\(didPrepareBatchMode)"
       )
-      let freshInfo = try objectInfo(handle: handle)
+      let freshInfo = try objectInfo(
+        handle: handle,
+        readTimeout: CameraVendorPartialObjectRequestPolicy.fileDownloadReadTimeoutSeconds
+      )
       let info = freshInfo.mergingMissingDownloadMetadata(from: matchingCachedInfo)
       let downloadFormatLabel = info.formatLabel
       let downloadFilename = info.filename
@@ -3217,6 +3598,7 @@ final class CameraVendorPtpSession {
   }
 
   func disconnect() {
+    lifecycleLock.lock()
     if isConnected {
       _ = try? sendCommand(operationCode: UInt16(CameraVendorPtpOperationCode.closeSession))
     }
@@ -3224,8 +3606,9 @@ final class CameraVendorPtpSession {
     eventSocket.close()
     isConnected = false
     didConfirmGalleryMode = false
-    originalDownloadBatchModeState.resetForSessionEnd()
+    transferModeCoordinator.invalidate()
     diagnosticHandler = nil
+    lifecycleLock.unlock()
   }
 
   func keepAlive(readTimeout: TimeInterval = 3) throws {
@@ -3276,8 +3659,16 @@ final class CameraVendorPtpSession {
           parameters: parameters
         )
       }
+      reportPtpCommandSend(
+        operationCode: operationCode,
+        parameters: parameters,
+        transactionID: transactionID,
+        packet: packet
+      )
       try commandSocket.write(packet)
-      return try readCameraVendorOperationResponse(validatesOK: false)
+      let response = try readCameraVendorOperationResponse(validatesOK: false)
+      reportPtpCommandResponse(operationCode: operationCode, response: response)
+      return response
     }
   }
 
@@ -3288,41 +3679,53 @@ final class CameraVendorPtpSession {
   ) throws -> CameraVendorOperationResponse {
     try withSerializedCommand {
       transactionID += 1
+      let commandPacket: Data
+      let dataPacket: Data
       switch operationTransport {
       case .standardPtpIp:
-        // First packet: command with DataPhase = DataOut.
-        try commandSocket.write(
-          CameraVendorPtpPacketBuilder.buildOperationRequest(
-            operationCode: operationCode,
-            transactionID: transactionID,
-            parameters: parameters,
-            dataPhase: 2
-          )
+        commandPacket = CameraVendorPtpPacketBuilder.buildOperationRequest(
+          operationCode: operationCode,
+          transactionID: transactionID,
+          parameters: parameters,
+          dataPhase: 2
         )
-        try commandSocket.write(
-          CameraVendorPtpPacketBuilder.buildCameraVendorDataOutRequest(
-            operationCode: operationCode,
-            transactionID: transactionID,
-            data: data
-          )
+        dataPacket = CameraVendorPtpPacketBuilder.buildCameraVendorDataOutRequest(
+          operationCode: operationCode,
+          transactionID: transactionID,
+          data: data
         )
       case .cameraVendorLegacy:
-        try commandSocket.write(
-          CameraVendorPtpPacketBuilder.buildCameraVendorLegacyOperationRequest(
-            operationCode: operationCode,
-            transactionID: transactionID,
-            parameters: parameters
-          )
+        commandPacket = CameraVendorPtpPacketBuilder.buildCameraVendorLegacyOperationRequest(
+          operationCode: operationCode,
+          transactionID: transactionID,
+          parameters: parameters
         )
-        try commandSocket.write(
-          CameraVendorPtpPacketBuilder.buildCameraVendorLegacyDataOutRequest(
-            operationCode: operationCode,
-            transactionID: transactionID,
-            data: data
-          )
+        dataPacket = CameraVendorPtpPacketBuilder.buildCameraVendorLegacyDataOutRequest(
+          operationCode: operationCode,
+          transactionID: transactionID,
+          data: data
         )
       }
-      return try readCameraVendorOperationResponse()
+      reportPtpCommandSend(
+        operationCode: operationCode,
+        parameters: parameters,
+        transactionID: transactionID,
+        packet: commandPacket
+      )
+      report(
+        "[OBS] PTP_DATA_OUT_SEND direction=appToCamera operation=0x\(String(format: "%04X", operationCode)) " +
+        "transaction=\(transactionID) " +
+        CameraDiagnosticPayloadSummary.controlSignal(
+          name: "packet",
+          direction: .appToCamera,
+          data: dataPacket
+        )
+      )
+      try commandSocket.write(commandPacket)
+      try commandSocket.write(dataPacket)
+      let response = try readCameraVendorOperationResponse()
+      reportPtpCommandResponse(operationCode: operationCode, response: response)
+      return response
     }
   }
 
@@ -3429,7 +3832,8 @@ final class CameraVendorPtpSession {
           from: commandSocket,
           fileHandle: fileHandle,
           timeout: readTimeout,
-          prefixByteCount: max(0, 64 - prefix.count)
+          prefixByteCount: max(0, 64 - prefix.count),
+          transactionID: transactionID
         )
         totalBytes += packet.byteCount
         if packet.byteCount > 0 {
@@ -3492,6 +3896,12 @@ final class CameraVendorPtpSession {
           parameters: parameters
         )
       }
+      reportPtpCommandSend(
+        operationCode: operationCode,
+        parameters: parameters,
+        transactionID: transactionID,
+        packet: request
+      )
       try commandSocket.write(request)
 
       switch operationTransport {
@@ -3520,6 +3930,7 @@ final class CameraVendorPtpSession {
             }
           case CameraVendorPtpPacketType.operationResponse:
             let response = try parseOperationResponsePayload(packet.payload)
+            reportPtpCommandResponse(operationCode: operationCode, response: response)
             try CameraVendorPtpResponsePolicy.validateOK(
               responseCode: response.responseCode,
               operationName: String(format: "PTP operation 0x%04X", operationCode)
@@ -3566,6 +3977,7 @@ final class CameraVendorPtpSession {
             continue
           case CameraVendorPtpPacketType.operationResponse:
             let response = try parseOperationResponsePayload(controlPacket.payload)
+            reportPtpCommandResponse(operationCode: operationCode, response: response)
             try CameraVendorPtpResponsePolicy.validateOK(
               responseCode: response.responseCode,
               operationName: String(format: "PTP operation 0x%04X", operationCode)
@@ -3618,6 +4030,12 @@ final class CameraVendorPtpSession {
           parameters: parameters
         )
       }
+      reportPtpCommandSend(
+        operationCode: operationCode,
+        parameters: parameters,
+        transactionID: transactionID,
+        packet: request
+      )
       try commandSocket.write(request)
 
       var received = Data()
@@ -3641,10 +4059,17 @@ final class CameraVendorPtpSession {
           report("收到数据包 type=\(packet.type), 当前数据大小=\(received.count)")
         case CameraVendorPtpPacketType.operationResponse:
           let response = try parseOperationResponsePayload(packet.payload)
+          reportPtpCommandResponse(operationCode: operationCode, response: response)
           report("操作响应: responseCode=0x\(String(response.responseCode, radix: 16)), 总数据大小=\(received.count)")
+          try CameraVendorPtpResponsePolicy.validateTransactionID(
+            response: response.transactionID,
+            expected: transactionID
+          )
           try CameraVendorPtpResponsePolicy.validateOK(
             responseCode: response.responseCode,
-            operationName: String(format: "PTP operation 0x%04X", operationCode)
+            operationName: String(format: "PTP operation 0x%04X", operationCode),
+            operationCode: operationCode,
+            transactionID: response.transactionID
           )
           let responseCompleteAt = Date()
           if let timingHandler {
@@ -3712,6 +4137,42 @@ final class CameraVendorPtpSession {
       )
     }
     return response
+  }
+
+  private func reportPtpCommandSend(
+    operationCode: UInt16,
+    parameters: [UInt32],
+    transactionID: UInt32,
+    packet: Data
+  ) {
+    let parameterText = parameters.isEmpty
+      ? "none"
+      : parameters.map { String(format: "0x%08X", $0) }.joined(separator: ",")
+    report(
+      "[OBS] PTP_COMMAND_SEND direction=appToCamera " +
+      "operation=0x\(String(format: "%04X", operationCode)) " +
+      "transaction=\(transactionID) parameters=\(parameterText) " +
+      CameraDiagnosticPayloadSummary.controlSignal(
+        name: "packet",
+        direction: .appToCamera,
+        data: packet
+      )
+    )
+  }
+
+  private func reportPtpCommandResponse(
+    operationCode: UInt16,
+    response: CameraVendorOperationResponse
+  ) {
+    let parameterText = response.params.isEmpty
+      ? "none"
+      : response.params.map { String(format: "0x%08X", $0) }.joined(separator: ",")
+    report(
+      "[OBS] PTP_COMMAND_RESPONSE direction=cameraToApp " +
+      "operation=0x\(String(format: "%04X", operationCode)) " +
+      "transaction=\(response.transactionID) response=0x\(String(format: "%04X", response.responseCode)) " +
+      "parameters=\(parameterText)"
+    )
   }
 
   private func readOperationPacket(
@@ -3816,7 +4277,8 @@ final class CameraVendorPtpSession {
     from socket: CameraVendorPtpSocket,
     fileHandle: FileHandle,
     timeout: TimeInterval,
-    prefixByteCount: Int
+    prefixByteCount: Int,
+    transactionID: UInt32? = nil
   ) throws -> (
     controlPacket: CameraVendorPtpPacket?,
     byteCount: Int,
@@ -3826,12 +4288,18 @@ final class CameraVendorPtpSession {
     fileWriteMs: Int,
     receiveCadence: CameraVendorPtpReceiveCadenceSummary
   ) {
+    let transactionLabel = transactionID.map(String.init) ?? "none"
     let requestWaitStartedAt = Date()
+    report("[OBS] PTP_ORIGINAL_LEGACY_HEADER_WAIT transaction=\(transactionLabel)")
     let header = try socket.readExactly(4, timeout: timeout)
     guard header.count == 4 else {
       throw NSError(domain: "CameraVendorPtpSession", code: 5, userInfo: [NSLocalizedDescriptionKey: "CameraVendor legacy PTP 包头读取失败"])
     }
     let length = header.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+    report(
+      "[OBS] PTP_ORIGINAL_LEGACY_HEADER_RECEIVED " +
+      "transaction=\(transactionLabel) length=\(length)"
+    )
     guard length >= 6 else {
       throw NSError(domain: "CameraVendorPtpSession", code: 5, userInfo: [NSLocalizedDescriptionKey: "CameraVendor legacy PTP 包长度异常 \(length)"])
     }
@@ -3845,11 +4313,19 @@ final class CameraVendorPtpSession {
       }
       _ = try socket.readExactly(6, timeout: timeout)
       let requestToFirstByteMs = Int(Date().timeIntervalSince(requestWaitStartedAt) * 1000)
+      report(
+        "[OBS] PTP_ORIGINAL_LEGACY_PAYLOAD_BEGIN " +
+        "transaction=\(transactionLabel) bytes=\(payloadLength - 8)"
+      )
       let result = try socket.readExactlyToFile(
         payloadLength - 8,
         fileHandle: fileHandle,
         timeout: timeout,
         prefixByteCount: prefixByteCount
+      )
+      report(
+        "[OBS] PTP_ORIGINAL_LEGACY_PAYLOAD_END " +
+        "transaction=\(transactionLabel) bytes=\(result.byteCount)"
       )
       return (
         nil,
@@ -3943,7 +4419,10 @@ final class CameraVendorPtpSession {
 
   private func report(_ message: String) {
     guard CameraVendorPtpDiagnosticLogPolicy.shouldEmit(message) else { return }
-    CameraVendorGalleryDiagnostics.log(message)
-    diagnosticHandler?(message)
+    if let diagnosticHandler {
+      diagnosticHandler(message)
+    } else {
+      CameraVendorGalleryDiagnostics.log(message)
+    }
   }
 }
