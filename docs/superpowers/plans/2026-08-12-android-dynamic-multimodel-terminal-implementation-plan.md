@@ -152,7 +152,7 @@
 
 - [x] Step 8.1: Run testDebugUnitTest, assembleDebug, lintDebug separately using wrapper if available, otherwise local Gradle 8.9. Summarize XML tests/failures/errors/skipped and record each exit code.
 - [x] Step 8.2: Verify app/build/outputs/apk/debug/app-debug.apk, compute SHA-256, record absolute path, versionCode/versionName, branch and commit.
-- [ ] Step 8.3: Run adb devices -l; adb install -r; dumpsys package com.camtransfer; force-stop; monkey launch; capture redacted Runtime/crash logs. **Blocked on 2026-08-13: `adb devices -l` returned no attached device; no installation/startup claim is made.**
+- [x] Step 8.3: Run adb devices -l; adb install -r; dumpsys package com.camtransfer; force-stop; monkey launch; capture redacted Runtime/crash logs. **Completed on Xiaomi 23127PN0CC / Android 16: streamed install succeeded, v0.6(8) confirmed, cold launch succeeded, Runtime Service bound, and no app FATAL/ANR was found in the captured startup window.**
 - [x] Step 8.4: Record real-camera matrix: model, firmware, Android device/OS, app SHA, every connection barrier, Catalog counts/snapshot identity, thumbnail/HD/manual/Quick Download routes, disconnect/recovery, and 已验证/失败/未验证. No Android camera log means 未验证.
 
 ## Self-review

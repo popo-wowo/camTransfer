@@ -102,14 +102,28 @@ APK 的生成时间晚于最终代码 HEAD，产物与本次最终 `assembleDebu
 
 ## Android 设备验证
 
-`adb devices -l` 返回空设备列表。因此没有可执行目标，以下命令未运行：
+连接设备（serial 已从报告中省略）：
 
-- `adb install -r app-debug.apk`
-- `dumpsys package com.camtransfer`
-- `am force-stop` / cold launch / monkey launch
-- Runtime、crash 与 persistent diagnostic logcat capture
+- Manufacturer：Xiaomi
+- Model：`23127PN0CC`
+- Device codename：`houji`
+- Android：`16` / API `36`
+- OS build：`OS3.0.303.0.WNCCNXM`
 
-结论：APK 真机安装、启动及 `CameraRuntimeService` 生命周期为**未验证**。这不是自动化测试成功可以替代的证据。
+安装与启动结果：
+
+- `adb install -r app-debug.apk`：exit `0`，`Performing Streamed Install` / `Success`。
+- 设备端包名：`com.camtransfer`
+- 设备端版本：versionCode `8`、versionName `0.6`
+- `lastUpdateTime=2026-08-13 11:04:49`
+- Launcher：`com.camtransfer/.MainActivity`
+- force-stop 后 `am start -W -n com.camtransfer/.MainActivity`：`Status: ok`、`LaunchState: COLD`。
+- 冷启动 `TotalTime=512ms`、`WaitTime=515ms`。
+- 冷启动后应用 PID 存在，`MainActivity` 为 `topResumedActivity` / `ResumedActivity`。
+- `CameraRuntimeService` 存在有效 `ServiceRecord`，绑定到同一应用进程，`createdFromFg=true`。
+- 清空 logcat 后启动并等待约 5 秒，未检出 `FATAL EXCEPTION`、`Process: com.camtransfer` crash、`ANR in com.camtransfer` 或 Activity startup failure。
+
+结论：APK 覆盖安装、包版本、冷启动、前台 Activity 和 Runtime Service 绑定已在上述 Xiaomi Android 16 真机验证。未执行相机配对/连接，因此该证据不证明 BLE、Wi-Fi、PTP、Catalog 或媒体链路成功。
 
 ## 真实相机矩阵
 
@@ -117,15 +131,15 @@ APK 的生成时间晚于最终代码 HEAD，产物与本次最终 `assembleDebu
 
 | Camera | Firmware | Android device / OS | APK SHA | Connection barriers | Catalog | Thumbnail / HD | Manual / Quick Download | Disconnect / Recovery | 结果 |
 |---|---|---|---|---|---|---|---|---|---|
-| X-T5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
-| X-M5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
-| X-E5 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：无 Android 真机日志 |
-| 其他动态兼容机型 | 未提供 | 未连接 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：不得由模型名或 iOS 证据推断成功 |
+| X-T5 | 未提供 | Xiaomi 23127PN0CC / Android 16 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：未执行相机连接 |
+| X-M5 | 未提供 | Xiaomi 23127PN0CC / Android 16 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：未执行相机连接 |
+| X-E5 | 未提供 | Xiaomi 23127PN0CC / Android 16 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：未执行相机连接 |
+| 其他动态兼容机型 | 未提供 | Xiaomi 23127PN0CC / Android 16 | `c20592c…a2cf` | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证：不得由模型名或 iOS 证据推断成功 |
 
 真实验收时必须为每次运行记录相机型号/固件、Android 设备/OS、APK SHA、Plan/rule、每个 barrier、Catalog count/snapshot identity、thumbnail/HD/manual/Quick Download 路径、断连恢复和脱敏 persistent diagnostics。
 
 ## 最终结论
 
 - Android 终态架构、生产 owner 收口、Quick Download/Filter 迁移、legacy 删除和自动化门禁已完成。
-- 可安装 debug APK 已生成并绑定最终代码 HEAD。
-- 因 `adb` 无设备，真机安装/启动与真实相机多机型连接仍是明确的外部未验证项；在取得 Android 设备日志前不得宣称连接成功。
+- debug APK 已绑定最终代码 HEAD，并在 Xiaomi 23127PN0CC / Android 16 上完成覆盖安装、版本核对和冷启动验证。
+- 真实相机多机型连接仍是明确的未验证项；在取得 BLE/Wi-Fi/PTP/Catalog 和媒体路径日志前不得宣称相机连接成功。
