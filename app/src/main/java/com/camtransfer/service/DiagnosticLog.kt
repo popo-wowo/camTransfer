@@ -55,7 +55,11 @@ object DiagnosticLog {
         event: CameraRuntimeLogEvent,
         throwable: Throwable? = null,
     ) {
-        append(context, "CameraRuntime", event.render(), throwable)
+        append(
+            context = context,
+            tag = "CameraRuntime",
+            message = DiagnosticRuntimeLogPolicy.render(event, throwable),
+        )
     }
 
     fun appendFileSummary(context: Context, files: List<CameraFile>) {
@@ -248,20 +252,44 @@ object DiagnosticDeviceInfoPolicy {
 
 object DiagnosticCrashLogPolicy {
     fun entry(threadName: String, throwable: Throwable): String =
-        DiagnosticLogRedactor.redacted(
-            "Uncaught crash thread=$threadName\n${throwable.stackTraceToString()}"
-        )
+        "Uncaught crash thread=${DiagnosticSafeValuePolicy.identifier(threadName)} " +
+            "errorType=${DiagnosticSafeValuePolicy.throwableType(throwable)}"
+}
+
+object DiagnosticRuntimeLogPolicy {
+    fun render(event: CameraRuntimeLogEvent, throwable: Throwable? = null): String = buildString {
+        append(event.render())
+        throwable?.let {
+            append(" errorType=")
+            append(DiagnosticSafeValuePolicy.throwableType(it))
+        }
+    }
+}
+
+private object DiagnosticSafeValuePolicy {
+    private val safeIdentifier = Regex("[A-Za-z0-9_.:-]{1,96}")
+    private val safeErrorType = Regex("[A-Za-z][A-Za-z0-9]{0,95}")
+
+    fun identifier(value: String): String = value.takeIf(safeIdentifier::matches) ?: "unknown"
+
+    fun throwableType(throwable: Throwable): String =
+        throwable.javaClass.simpleName.takeIf(safeErrorType::matches) ?: "Throwable"
 }
 
 object DiagnosticLogRedactor {
     private val patterns = listOf(
         Regex(
+            """(?i)\b(wifi(?:Password|Passphrase|Psk)|psk|preSharedKey|networkKey|ble(?:Payload|Secret|Key)|pairingSecret|bondingKey|gattValue|ltk|irk|csrk)\s*([=:：])(\s*)([^\s,\n\r]+)"""
+        ),
+        Regex("""(?i)(?:/Users/[^\s,\n\r]+|/data/(?:user|data)/[^\s,\n\r]+|/storage/emulated/[^\s,\n\r]+|[A-Z]:\\Users\\[^\s,\n\r]+)"""),
+        Regex("""(?m)^\s*(?:at\s+|Caused by:|Suppressed:).*$"""),
+        Regex(
             """(?i)\b([a-z][a-z0-9_-]*token|set-cookie|cookie|csrf(?:[-_]?token)?|authorization|customer[_-]?note)\s*([=:：])(\s*)([^\n\r]+)"""
         ),
         Regex("""(?i)(/s/)([A-Za-z0-9._~-]{8,})"""),
         Regex("""(?i)(密码\s*[:：]\s*)([^\n\r]+)"""),
-        Regex("""(?i)(passphrase\s*[=:：]\s*)([^\n\r]+)"""),
-        Regex("""(?i)(password\s*[=:：]\s*)([^\n\r]+)"""),
+        Regex("""(?i)(\bpassphrase\s*[=:：]\s*)([^\n\r]+)"""),
+        Regex("""(?i)(\bpassword\s*[=:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)\b(filename|name|ssid|device|camera|serial|address|bluetoothAddress|path)\s*([=:：])(\s*)([^\s,\n\r]+)"""),
         Regex("""(?i)(正在连接\s*WiFi\s*[:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)(正在等待手机加入相机\s*Wi-?Fi\s*[:：]\s*)([^\s,\n\r]+)"""),
@@ -276,11 +304,18 @@ object DiagnosticLogRedactor {
         patterns.fold(text) { current, pattern ->
             pattern.replace(current) { match ->
                 when {
+                    match.value.trimStart().let {
+                        it.startsWith("at ") || it.startsWith("Caused by:") || it.startsWith("Suppressed:")
+                    } -> "    [redacted-stack]"
+                    match.value.startsWith("/Users/") ||
+                        match.value.startsWith("/data/") ||
+                        match.value.startsWith("/storage/") ||
+                        Regex("""^[A-Z]:\\Users\\""").containsMatchIn(match.value) -> "[redacted-path]"
+                    match.groupValues.size >= 5 && match.groupValues[2].isNotEmpty() ->
+                        match.groupValues[1] + match.groupValues[2] + match.groupValues[3] + "[redacted]"
                     match.groupValues.size >= 3 &&
                         match.groupValues[1].contains(Regex("""(?i)pass|password|密码""")) ->
                         match.groupValues[1] + "********"
-                    match.groupValues.size >= 5 && match.groupValues[2].isNotEmpty() ->
-                        match.groupValues[1] + match.groupValues[2] + match.groupValues[3] + "[redacted]"
                     match.groupValues.size >= 3 && match.groupValues[1].isNotEmpty() ->
                         match.groupValues[1] + "[redacted]"
                     else -> "[redacted]"
