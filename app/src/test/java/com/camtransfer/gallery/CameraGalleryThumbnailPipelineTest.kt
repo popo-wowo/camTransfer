@@ -272,7 +272,6 @@ class CameraGalleryThumbnailPipelineTest {
             sessionID = session.sessionID,
             catalogGeneration = 7,
             snapshotID = UUID.randomUUID(),
-            queryFingerprint = "all",
         ),
     )
 

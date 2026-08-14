@@ -240,7 +240,6 @@ class CameraGalleryHDPreviewPipelineTest {
         sessionID = UUID.randomUUID(),
         catalogGeneration = 1,
         snapshotID = UUID.randomUUID(),
-        queryFingerprint = "all",
     )
 
     private fun media(identity: CameraCatalogIdentity, handle: Long) = CameraMediaReference(

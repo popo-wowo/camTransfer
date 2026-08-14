@@ -317,6 +317,5 @@ class CameraRuntimeSnapshotTest {
             sessionID = session.sessionID,
             catalogGeneration = 1,
             snapshotID = UUID.randomUUID(),
-            queryFingerprint = "all-media",
         )
 }

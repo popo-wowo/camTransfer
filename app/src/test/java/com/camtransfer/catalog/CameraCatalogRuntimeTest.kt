@@ -141,6 +141,26 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
+    fun failedPostCommitPublicationCanRollbackToPreviousInstalledGallery() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val previous = runtime.installGallerySnapshot(runtime.query(gateway, "first"))
+        val resolution = runtime.query(gateway, "second")
+        val prepared = runtime.prepareGallerySnapshot(resolution)
+        val installed = runtime.installGallerySnapshot(resolution, prepared)
+
+        assertTrue(runtime.rollbackGalleryInstallation(installed, previous))
+
+        assertEquals(previous, runtime.publishedGallery.value)
+        val replacement = runtime.installGallerySnapshot(runtime.query(gateway, "retry"))
+        assertEquals(previous.identity.catalogGeneration + 1, replacement.identity.catalogGeneration)
+    }
+
+    @Test
     fun revokingPublishedGalleryImmediatelyMakesHeldIdentityStale() = runBlocking {
         val session = sessionIdentity()
         val runtime = CameraCatalogRuntime()

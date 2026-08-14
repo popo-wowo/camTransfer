@@ -23,6 +23,4 @@ data class CameraGallerySnapshot(
     val failedMetadataCount: Int = 0,
     val metadataComplete: Boolean = resolvedMetadataCount + failedMetadataCount >= totalHandles,
     val metadataRevision: Long = 0,
-    @Deprecated("Use metadataRevision")
-    val snapshotRevision: Int = metadataRevision.toInt(),
 )

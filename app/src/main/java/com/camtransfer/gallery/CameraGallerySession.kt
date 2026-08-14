@@ -129,7 +129,7 @@ class CameraGallerySession(
         if (next.identity.cameraID != current.cameraID ||
             next.identity.sessionID != current.sessionID ||
             next.identity.catalogGeneration != current.catalogGeneration ||
-            next.snapshotRevision <= snapshot.snapshotRevision
+            next.metadataRevision <= snapshot.metadataRevision
         ) return false
         _currentSnapshot.value = next
         return true

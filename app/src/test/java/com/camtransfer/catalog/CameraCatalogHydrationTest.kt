@@ -20,6 +20,39 @@ import org.junit.Test
 class CameraCatalogHydrationTest {
 
     @Test
+    fun supersededResolutionCannotAdmitMetadataHydration() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val first = runtime.query(
+            gateway = catalogGateway(session, listOf(placeholder(session, 7))),
+            queryFingerprint = "quick:first",
+            kind = CatalogCandidateKind.EPHEMERAL,
+        )
+        runtime.query(
+            gateway = catalogGateway(session, listOf(placeholder(session, 9))),
+            queryFingerprint = "quick:second",
+            kind = CatalogCandidateKind.EPHEMERAL,
+        )
+        var reads = 0
+
+        val failure = runCatching {
+            runtime.hydrateSelectedMedia(
+                gatewayIdentity = session,
+                readObjectInfo = {
+                    reads += 1
+                    CameraObjectDetails("resolved.JPG", 10, format = 0x3801)
+                },
+                resolution = first,
+                orderedHandles = listOf(7),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertEquals(0, reads)
+    }
+
+    @Test
     fun hydratesSelectedPlaceholdersInSelectionOrderBeforeDownloadAdmission() = runBlocking {
         val session = sessionIdentity()
         val snapshot = CameraGallerySnapshot(
@@ -110,6 +143,16 @@ class CameraCatalogHydrationTest {
 
         override suspend fun readThumbnail(media: CameraMediaReference) = error("unused")
         override suspend fun readPreview(media: CameraMediaReference) = error("unused")
+    }
+
+    private fun catalogGateway(
+        session: CameraSessionIdentity,
+        media: List<CameraMediaReference>,
+    ) = object : com.camtransfer.media.CatalogMediaGateway {
+        override val identity = session
+        override val capabilities = com.camtransfer.media.CameraMediaCapabilities.wifiPtpDefaults()
+        override suspend fun queryCatalog(query: com.camtransfer.media.CameraCatalogQuery) =
+            com.camtransfer.media.CameraCatalogSnapshot(query.identity, media)
     }
 
     private fun sessionIdentity() = CameraSessionIdentity(

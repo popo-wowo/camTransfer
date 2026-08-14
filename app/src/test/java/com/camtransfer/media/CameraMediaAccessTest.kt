@@ -1,6 +1,6 @@
 package com.camtransfer.media
 
-import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
@@ -26,11 +26,10 @@ class CameraMediaAccessTest {
 
         catalog.gateway.queryCatalog(
             CameraCatalogQuery(
-                CameraCatalogIdentity(
+                CameraCatalogQueryIdentity(
                     cameraID = session.identity.cameraID,
                     sessionID = session.identity.sessionID,
-                    catalogGeneration = 1,
-                    snapshotID = UUID.randomUUID(),
+                    queryID = UUID.randomUUID(),
                     queryFingerprint = "all",
                 ),
             ),

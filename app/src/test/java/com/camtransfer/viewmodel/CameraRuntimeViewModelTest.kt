@@ -56,7 +56,6 @@ class CameraRuntimeViewModelTest {
             sessionID = session.sessionID,
             catalogGeneration = 1,
             snapshotID = UUID.randomUUID(),
-            queryFingerprint = "all",
         )
         val legacyLooksReady = CameraRuntimeSnapshot.initial().copy(
             session = CameraSessionState.TransportReady(session),
@@ -353,7 +352,6 @@ class CameraRuntimeViewModelTest {
             sessionID = identity.sessionID,
             catalogGeneration = 2,
             snapshotID = UUID.randomUUID(),
-            queryFingerprint = "all-media",
         )
 
         assertEquals(

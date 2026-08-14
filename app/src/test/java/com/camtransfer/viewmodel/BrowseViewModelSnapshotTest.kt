@@ -39,7 +39,7 @@ class BrowseViewModelSnapshotTest {
     fun immutablePresentationProjectsCatalogAndCachedThumbnailsWithoutCameraSession() = runTest(dispatcher) {
         val session = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 1)
         val first = media(session, 1, "DSCF0001.JPG")
-        val identity = CameraCatalogIdentity(session.cameraID, session.sessionID, 1, UUID.randomUUID(), "all")
+        val identity = CameraCatalogIdentity(session.cameraID, session.sessionID, 1, UUID.randomUUID())
         val intents = RecordingGalleryIntents()
         val viewModel = BrowseViewModel()
 
@@ -127,7 +127,7 @@ class BrowseViewModelSnapshotTest {
     private fun presentation(): Pair<CameraGalleryPresentation, CameraMediaReference> {
         val session = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 1)
         val media = media(session, 1, "DSCF0001.JPG")
-        val identity = CameraCatalogIdentity(session.cameraID, session.sessionID, 1, UUID.randomUUID(), "all")
+        val identity = CameraCatalogIdentity(session.cameraID, session.sessionID, 1, UUID.randomUUID())
         return CameraGalleryPresentation(
             catalog = CameraGallerySnapshot(identity, listOf(media)),
             thumbnails = CameraGalleryThumbnailPipelineState(),

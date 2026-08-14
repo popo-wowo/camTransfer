@@ -55,15 +55,6 @@ data class CameraCatalogIdentity(
         require(catalogGeneration > 0) { "catalogGeneration must be positive" }
     }
 
-    @Deprecated("Installed Gallery identity no longer contains query identity")
-    constructor(
-        cameraID: String,
-        sessionID: UUID,
-        catalogGeneration: Long,
-        snapshotID: UUID,
-        @Suppress("UNUSED_PARAMETER") queryFingerprint: String,
-    ) : this(cameraID, sessionID, catalogGeneration, snapshotID)
-
     fun belongsTo(session: CameraSessionIdentity): Boolean =
         cameraID == session.cameraID && sessionID == session.sessionID
 }

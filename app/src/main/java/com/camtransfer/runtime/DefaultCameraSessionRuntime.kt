@@ -1,6 +1,7 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.catalog.CameraCatalogRuntime
+import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.catalog.CatalogCandidateKind
 import com.camtransfer.download.CameraDownloadRuntime
 import com.camtransfer.download.DownloadBatchOrigin
@@ -60,6 +61,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal typealias GalleryAccessPreparer = suspend (
+    com.camtransfer.media.ActiveCameraSession,
+    String,
+) -> CameraMediaAccess<GalleryMediaGateway>
+
+internal typealias MetadataExpansionPreparer = suspend (
+    GalleryMediaGateway,
+    CameraGallerySnapshot,
+    (CameraGallerySnapshot) -> Unit,
+) -> Job
+
 object CameraRuntimeMediaKey {
     fun forMedia(media: CameraMediaReference, mediaVariant: String = "original"): String {
         require(mediaVariant.isNotBlank()) { "mediaVariant must not be blank" }
@@ -68,7 +80,7 @@ object CameraRuntimeMediaKey {
     }
 }
 
-class DefaultCameraSessionRuntime(
+class DefaultCameraSessionRuntime internal constructor(
     private val journal: RuntimeJournal,
     private val mutation: SessionMutationCoordinator,
     private val sink: DownloadSink,
@@ -84,6 +96,8 @@ class DefaultCameraSessionRuntime(
     private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(),
     private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal),
     private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal),
+    private val galleryAccessPreparer: GalleryAccessPreparer? = null,
+    private val metadataExpansionPreparer: MetadataExpansionPreparer? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : CameraSessionRuntime, ActiveSessionChildren {
@@ -495,6 +509,10 @@ class DefaultCameraSessionRuntime(
         previous: CameraCatalogIdentity? = previousCatalogIdentity(),
     ): String {
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
+        val previousSnapshot = catalogRuntime.publishedGallery.value
+        val previousGallery = _gallerySession.value
+        val previousIntents = _galleryIntents.value
+        val previousMode = _galleryMode.value
         val catalogAccess = session.acquireCatalogReplacementAccess("catalog:${command.queryFingerprint}") {
             cancelMetadataExpansion()
             _gallerySession.value?.suspendMediaPipelines()
@@ -516,19 +534,15 @@ class DefaultCameraSessionRuntime(
         } finally {
             catalogAccess.release()
         }
-        val published = try {
-            catalogRuntime.installGallerySnapshot(resolution)
+        val prepared = catalogRuntime.prepareGallerySnapshot(resolution)
+        val newGalleryAccess = try {
+            prepareGalleryAccess(session, "gallery:${prepared.identity.snapshotID}")
         } catch (error: Throwable) {
             withContext(NonCancellable) { restoreGalleryAdmission(session) }
             throw error
         }
-        _gallerySession.value?.cancelMediaPipelines()
-        clearGalleryPublication()
-        publish(CameraRuntimeEvent.CatalogValidated(session.identity, published.identity))
-        val newGalleryAccess = session.acquireGalleryAccess("gallery:${published.identity.snapshotID}")
-        galleryAccess = newGalleryAccess
         val gallery = CameraGallerySession(
-            snapshot = published,
+            snapshot = prepared,
             gateway = newGalleryAccess.gateway,
             isCurrentCatalog = catalogRuntime::isCurrentPublished,
             requestDisconnect = { reason ->
@@ -536,7 +550,7 @@ class DefaultCameraSessionRuntime(
                     send(
                         CameraRuntimeCommandEnvelope(
                             commandID = UUID.randomUUID(),
-                            idempotencyKey = "gallery-exit:${published.identity.snapshotID}",
+                            idempotencyKey = "gallery-exit:${prepared.identity.snapshotID}",
                             payloadFingerprint = reason.ifBlank { "gallery-exit" },
                             command = CameraRuntimeCommand.Disconnect(reason),
                         ),
@@ -545,11 +559,48 @@ class DefaultCameraSessionRuntime(
             },
             scope = scope,
         )
-        _galleryMode.value = CameraGalleryMode.THUMBNAILS
-        _gallerySession.value = gallery
-        _galleryIntents.value = galleryIntentGateway(session.identity, published.identity, gallery)
-        startMetadataExpansion(newGalleryAccess.gateway)
-        publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
+        val preparedMetadata = try {
+            prepareMetadataExpansion(newGalleryAccess.gateway, prepared, gallery::publishSnapshot)
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                newGalleryAccess.release()
+                restoreGalleryAdmission(session)
+            }
+            throw error
+        }
+        val published = try {
+            catalogRuntime.installGallerySnapshot(resolution, prepared)
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                preparedMetadata.cancelAndJoin()
+                newGalleryAccess.release()
+                restoreGalleryAdmission(session)
+            }
+            throw error
+        }
+        try {
+            galleryAccess = newGalleryAccess
+            _galleryMode.value = CameraGalleryMode.THUMBNAILS
+            _gallerySession.value = gallery
+            _galleryIntents.value = galleryIntentGateway(session.identity, published.identity, gallery)
+            metadataExpansionJob = preparedMetadata
+            publish(CameraRuntimeEvent.CatalogValidated(session.identity, published.identity))
+            publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
+            preparedMetadata.start()
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                preparedMetadata.cancelAndJoin()
+                catalogRuntime.rollbackGalleryInstallation(published, previousSnapshot)
+                galleryAccess = null
+                _gallerySession.value = previousGallery
+                _galleryIntents.value = previousIntents
+                _galleryMode.value = previousMode
+                newGalleryAccess.release()
+                restoreGalleryAdmission(session)
+            }
+            throw error
+        }
+        previousGallery?.let { old -> scope.launch { old.cancelMediaPipelines() } }
         return published.identity.snapshotID.toString()
     }
 
@@ -946,6 +997,25 @@ class DefaultCameraSessionRuntime(
             publish(CameraRuntimeEvent.CatalogFailedRecoverable(session, previous))
         }
     }
+
+    private suspend fun prepareGalleryAccess(
+        session: com.camtransfer.media.ActiveCameraSession,
+        ownerID: String,
+    ): CameraMediaAccess<GalleryMediaGateway> =
+        galleryAccessPreparer?.invoke(session, ownerID) ?: session.acquireGalleryAccess(ownerID)
+
+    private suspend fun prepareMetadataExpansion(
+        gateway: GalleryMediaGateway,
+        snapshot: CameraGallerySnapshot,
+        onSnapshot: (CameraGallerySnapshot) -> Unit,
+    ): Job = metadataExpansionPreparer?.invoke(gateway, snapshot, onSnapshot)
+        ?: catalogRuntime.startMetadataExpansion(
+            gateway = gateway,
+            snapshot = snapshot,
+            onSnapshot = onSnapshot,
+            scope = scope,
+            start = CoroutineStart.LAZY,
+        )
 
     private suspend fun restoreGalleryAdmission(
         session: com.camtransfer.media.ActiveCameraSession,

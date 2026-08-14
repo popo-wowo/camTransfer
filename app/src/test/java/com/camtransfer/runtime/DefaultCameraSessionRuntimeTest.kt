@@ -99,7 +99,6 @@ class DefaultCameraSessionRuntimeTest {
             sessionID = staleSession.sessionID,
             catalogGeneration = 1,
             snapshotID = UUID.randomUUID(),
-            queryFingerprint = "stale",
         )
 
         val afterConnection = CameraRuntimeReducer.reduce(
@@ -550,6 +549,70 @@ class DefaultCameraSessionRuntimeTest {
         assertTrue(previousGallery === runtime.gallerySession.value)
         assertTrue(previousGallery.loadThumbnail(operations.media))
         assertArrayEquals(byteArrayOf(7), previousGallery.thumbnails.value[1])
+        runtime.close()
+    }
+
+    @Test
+    fun galleryAdmissionFailureAfterAuthoritativeQueryRestoresPreviousGallery() = runBlocking {
+        val operations = FakeOperations()
+        val catalogRuntime = com.camtransfer.catalog.CameraCatalogRuntime()
+        var galleryPreparations = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+            catalogRuntime = catalogRuntime,
+            galleryAccessPreparer = { session, ownerID ->
+                galleryPreparations += 1
+                if (galleryPreparations == 2) error("gallery admission failed")
+                session.acquireGalleryAccess(ownerID)
+            },
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "admission-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("first"), "admission-first", "first"))
+        val previousGallery = requireNotNull(runtime.gallerySession.value)
+        val previousIdentity = previousGallery.snapshot.identity
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "admission-second", "second"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(CameraCatalogState.PublishedGallerySnapshot(previousIdentity), runtime.snapshot.value.catalog)
+        assertEquals(previousIdentity, catalogRuntime.publishedGallery.value?.identity)
+        assertTrue(previousGallery === runtime.gallerySession.value)
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(previousGallery.loadThumbnail(operations.media))
+        runtime.close()
+    }
+
+    @Test
+    fun metadataPreparationFailureAfterAuthoritativeQueryRestoresPreviousGallery() = runBlocking {
+        val operations = FakeOperations()
+        val catalogRuntime = com.camtransfer.catalog.CameraCatalogRuntime()
+        var metadataPreparations = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+            catalogRuntime = catalogRuntime,
+            metadataExpansionPreparer = { _, _, _ ->
+                metadataPreparations += 1
+                if (metadataPreparations == 2) error("metadata preparation failed")
+                kotlinx.coroutines.Job().apply { complete() }
+            },
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "metadata-prepare-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("first"), "metadata-prepare-first", "first"))
+        val previousGallery = requireNotNull(runtime.gallerySession.value)
+        val previousIdentity = previousGallery.snapshot.identity
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "metadata-prepare-second", "second"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(CameraCatalogState.PublishedGallerySnapshot(previousIdentity), runtime.snapshot.value.catalog)
+        assertEquals(previousIdentity, catalogRuntime.publishedGallery.value?.identity)
+        assertTrue(previousGallery === runtime.gallerySession.value)
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(previousGallery.loadThumbnail(operations.media))
         runtime.close()
     }
 

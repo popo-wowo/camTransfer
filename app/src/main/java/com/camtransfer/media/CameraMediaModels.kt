@@ -67,37 +67,13 @@ data class CameraMediaReference(
 data class CameraCatalogQuery(
     val identity: CameraCatalogQueryIdentity,
 ) {
-    @Deprecated("Use CameraCatalogQueryIdentity")
-    constructor(identity: com.camtransfer.runtime.CameraCatalogIdentity) : this(
-        CameraCatalogQueryIdentity(
-            cameraID = identity.cameraID,
-            sessionID = identity.sessionID,
-            queryID = identity.snapshotID,
-            queryFingerprint = "legacy-query",
-        ),
-    )
-
     val fingerprint: String get() = identity.queryFingerprint
 }
 
 data class CameraCatalogSnapshot(
     val identity: CameraCatalogQueryIdentity,
     val media: List<CameraMediaReference>,
-) {
-    @Deprecated("Use CameraCatalogQueryIdentity")
-    constructor(
-        identity: com.camtransfer.runtime.CameraCatalogIdentity,
-        media: List<CameraMediaReference>,
-    ) : this(
-        CameraCatalogQueryIdentity(
-            cameraID = identity.cameraID,
-            sessionID = identity.sessionID,
-            queryID = identity.snapshotID,
-            queryFingerprint = "legacy-query",
-        ),
-        media,
-    )
-}
+)
 
 data class CameraObjectDetails(
     val filename: String,

@@ -83,7 +83,7 @@ class CameraGallerySessionTest {
         val replacement = fixture.snapshot.copy(
             identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
             media = listOf(fixture.media, added),
-            snapshotRevision = 1,
+            metadataRevision = 1,
         )
 
         fixture.gallery.publishSnapshot(replacement)
@@ -96,12 +96,12 @@ class CameraGallerySessionTest {
     }
 
     @Test
-    fun newerSnapshotRevisionReplacesCurrentButOldRevisionCannotRollBack() {
+    fun newerMetadataRevisionReplacesCurrentButOldRevisionCannotRollBack() {
         val fixture = fixture()
         val newer = fixture.snapshot.copy(
             identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
             resolvedMetadataCount = 1,
-            snapshotRevision = 1,
+            metadataRevision = 1,
         )
 
         assertTrue(fixture.gallery.publishSnapshot(newer))
@@ -123,7 +123,6 @@ class CameraGallerySessionTest {
                 sessionID = session.sessionID,
                 catalogGeneration = 1,
                 snapshotID = UUID.randomUUID(),
-                queryFingerprint = "all",
             ),
             media = listOf(media),
         )
