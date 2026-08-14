@@ -23,12 +23,16 @@ import com.camtransfer.persistence.DownloadedMediaJournalRecord
 import com.camtransfer.persistence.RoomRuntimeJournal
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -50,6 +54,73 @@ class QuickDownloadUseCaseTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun productionSelectionEmitsRuleMatchAndRoutingTelemetryWithQueryCorrelation() = runBlocking {
+        val session = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val catalogRuntime = CameraCatalogRuntime(
+            queryIDFactory = { UUID.fromString("00000000-0000-0000-0000-000000000333") },
+            telemetry = sink,
+        )
+        catalogRuntime.beginSession(session)
+
+        QuickDownloadUseCase(journal, telemetry = sink).select(
+            catalogRuntime = catalogRuntime,
+            gateway = FakeCatalogGateway(session, listOf(media(session, 1, "DSCF0001.JPG", 0x3801))),
+            rule = CameraMediaFilterRule(formats = setOf(CameraMediaFormat.JPG)),
+            queryFingerprint = "quick:telemetry",
+        )
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.QUICK_RULE_EVALUATED,
+                CameraRuntimeEvent.QUICK_MATCHED,
+                CameraRuntimeEvent.QUICK_ROUTED,
+            ),
+            sink.events.filter { it.event.name.startsWith("QUICK_") }.map { it.event },
+        )
+        assertTrue(sink.events.filter { it.event.name.startsWith("QUICK_") }.all {
+            it.correlations.queryID?.value == "00000000-0000-0000-0000-000000000333"
+        })
+    }
+
+    @Test
+    fun productionSelectionEmitsNoMatchTelemetry() = runBlocking {
+        val session = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val catalogRuntime = CameraCatalogRuntime(telemetry = sink)
+        catalogRuntime.beginSession(session)
+
+        QuickDownloadUseCase(journal, telemetry = sink).select(
+            catalogRuntime,
+            FakeCatalogGateway(session, emptyList()),
+            CameraMediaFilterRule(),
+            "quick:none",
+        )
+
+        assertEquals(1, sink.events(CameraRuntimeEvent.QUICK_NO_MATCH).size)
+    }
+
+    @Test
+    fun telemetryFailureDoesNotChangeProductionSelection() = runBlocking {
+        val session = sessionIdentity()
+        val catalogRuntime = CameraCatalogRuntime()
+        catalogRuntime.beginSession(session)
+        val selected = media(session, 1, "DSCF0001.JPG", 0x3801)
+
+        val selection = QuickDownloadUseCase(
+            journal,
+            telemetry = CameraRuntimeTelemetrySink { throw IllegalStateException("sink unavailable") },
+        ).select(
+            catalogRuntime,
+            FakeCatalogGateway(session, listOf(selected)),
+            CameraMediaFilterRule(),
+            "quick:sink-failure",
+        )
+
+        assertEquals(listOf(selected), selection.media)
+    }
 
     @Test
     fun selectsFromEphemeralCandidateWithoutInstallingGallery() = runBlocking {

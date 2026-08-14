@@ -11,6 +11,8 @@ import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +35,40 @@ class CameraGalleryThumbnailPipelineTest {
     @After
     fun tearDown() {
         scope.cancel()
+    }
+
+    @Test
+    fun productionLoadDecodeAndFailurePathsEmitCorrelatedTelemetry() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val gateway = RecordingGateway(session) { handle ->
+            if (handle == 2L) throw IllegalStateException("private transport detail")
+            jpeg(handle)
+        }
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            classifyFailure = { CameraMediaFailureDisposition.ITEM },
+            decodeRuntime = decodeRuntime { it == fence },
+            telemetry = sink,
+        )
+
+        pipeline.submitViewport(fence, listOf(media(session, 1), media(session, 2)))
+        await { 1L in pipeline.state.value.loadedHandles && 2L in pipeline.state.value.failedHandles }
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.THUMBNAIL_ENCODED,
+                CameraRuntimeEvent.THUMBNAIL_DECODED,
+                CameraRuntimeEvent.THUMBNAIL_FAILED,
+            ),
+            sink.events.map { it.event },
+        )
+        assertTrue(sink.events.all { it.correlations.catalogID?.value == fence.snapshotID.toString() })
+        assertTrue(sink.events.none { it.render().contains("private transport detail") })
+        pipeline.cancelAndJoin()
     }
 
     @Test
