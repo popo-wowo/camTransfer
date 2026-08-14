@@ -5,6 +5,7 @@ import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraTransportTelemetrySource
 import com.camtransfer.download.DownloadRecoveryPolicy
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.model.CameraFile
@@ -13,6 +14,10 @@ import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -23,6 +28,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VendorWifiTransportOperationsTest {
+
+    @Test
+    fun transportAdapterExposesTheInjectedRuntimeSinkAndRealSessionContext() {
+        val identity = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val context = CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+            generation = identity.generation,
+            executionState = CameraRuntimeExecutionState.GALLERY_READY,
+        )
+
+        val source = VendorWifiTransportOperations(
+            identity = identity,
+            port = FakeVendorWifiMediaPort(emptyList()),
+            telemetry = sink,
+            telemetryContext = context,
+        ) as CameraTransportTelemetrySource
+
+        assertSame(sink, source.telemetry)
+        assertSame(context, source.telemetryContext)
+        assertEquals(identity.sessionID.toString(), source.telemetryContext.sessionID.value)
+        assertEquals(identity.generation, source.telemetryContext.generation)
+    }
 
     @Test
     fun catalogQueryPreservesRuntimeOwnedIdentityAndLoadsVendorCatalogBeforeListing() = runBlocking {

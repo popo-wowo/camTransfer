@@ -1,5 +1,13 @@
 package com.camtransfer.runtime.connection
 
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -23,6 +31,93 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FujifilmProtocolEngineContractTest {
+    @Test
+    fun protocolEngineEmitsTypedBarrierCauseWithInjectedRuntimeContext() = runTest {
+        val attempt = testAttempt()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val context = telemetryContext(attempt)
+        val backend = backendProxy { method ->
+            when (method) {
+                "discover" -> FujifilmDiscoveredEndpointResult(1, TestBackendHandle)
+                else -> error("unexpected backend method: $method")
+            }
+        }
+        val engine = DefaultFujifilmProtocolEngine(backend, sink, context)
+
+        engine.discover(attempt)
+
+        assertEquals(
+            listOf(CameraRuntimeEvent.CONNECTION_BARRIER_STARTED, CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED),
+            sink.events.map { it.event },
+        )
+        assertTrue(sink.events.all { it.context === context })
+        assertTrue(sink.events.all { it.owner == CameraRuntimeOwner.PROTOCOL_ENGINE })
+        assertTrue(sink.events.all { it.evidence.commandType?.value == "DISCOVERING" })
+        assertEquals(CameraRuntimeOutcome.SUCCESS, sink.events.last().evidence.outcome)
+        assertEquals(1, sink.events.mapNotNull { it.correlations.commandID }.distinct().size)
+    }
+
+    @Test
+    fun unresolvedFactsAreRejectedWithTypedEvidenceBeforeBackendAndWithoutFactPayloads() = runTest {
+        val attempt = testAttempt(
+            requiredFacts = setOf(CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY),
+            facts = CameraCompatibilityFacts(modelName = "credential-secret-model"),
+        )
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val backend = backendProxy { method -> throw AssertionError("backend must not run: $method") }
+        val engine = DefaultFujifilmProtocolEngine(backend, sink, telemetryContext(attempt))
+
+        val failure = runCatching { engine.discover(attempt) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalArgumentException)
+        val rejected = sink.events(CameraRuntimeEvent.CONNECTION_BARRIER_FAILED).single()
+        assertEquals(CameraRuntimeOutcome.REJECTED, rejected.evidence.outcome)
+        assertEquals("UNRESOLVED_REQUIRED_FACTS", rejected.evidence.errorType?.value)
+        assertEquals("DISCOVERING", rejected.evidence.commandType?.value)
+        assertFalse(rejected.render().contains("credential-secret-model"))
+    }
+
+    @Test
+    fun protocolTelemetrySinkFailureDoesNotChangeBackendResult() = runTest {
+        val attempt = testAttempt()
+        val backend = backendProxy { method ->
+            when (method) {
+                "discover" -> FujifilmDiscoveredEndpointResult(1, TestBackendHandle)
+                else -> error("unexpected backend method: $method")
+            }
+        }
+        val engine = DefaultFujifilmProtocolEngine(
+            backend,
+            CameraRuntimeTelemetrySink { throw IllegalStateException("sink unavailable") },
+            telemetryContext(attempt),
+        )
+
+        val discovered = engine.discover(attempt)
+
+        assertEquals(1, discovered.evidence.endpointCount)
+    }
+
+    @Test
+    fun protocolBackendFailureUsesTypedCommandCauseWithoutRenderingWireMessage() = runTest {
+        val attempt = testAttempt()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val backend = backendProxy { method ->
+            if (method == "discover") throw java.io.UncheckedIOException(
+                java.io.EOFException("raw protocol bytes and credentials"),
+            )
+            error("unexpected backend method: $method")
+        }
+        val engine = DefaultFujifilmProtocolEngine(backend, sink, telemetryContext(attempt))
+
+        val failure = runCatching { engine.discover(attempt) }.exceptionOrNull()
+
+        assertTrue(failure is java.io.UncheckedIOException)
+        val failed = sink.events(CameraRuntimeEvent.CONNECTION_BARRIER_FAILED).single()
+        assertEquals(CameraRuntimeOutcome.FAILED, failed.evidence.outcome)
+        assertEquals("IO_FAILURE", failed.evidence.errorType?.value)
+        assertEquals("DISCOVERING", failed.evidence.commandType?.value)
+        assertFalse(failed.render().contains("raw protocol bytes"))
+    }
     @Test
     fun engineRejectsUnresolvedRequiredFactsBeforeCallingBackend() = runTest {
         val backend = Proxy.newProxyInstance(
@@ -377,6 +472,20 @@ class FujifilmProtocolEngineContractTest {
         ).plan
         return FujifilmConnectionAttempt(identity, facts, plan)
     }
+
+    private fun telemetryContext(attempt: FujifilmConnectionAttempt) = CameraRuntimeTelemetryContext(
+        sessionID = CameraRuntimeCorrelationID.of(attempt.expectedIdentity.sessionID.toString()),
+        generation = attempt.expectedIdentity.generation,
+        executionState = CameraRuntimeExecutionState.CONNECTING,
+    )
+
+    private fun backendProxy(result: (String) -> Any?): FujifilmProtocolEngineBackend =
+        Proxy.newProxyInstance(
+            FujifilmProtocolEngineBackend::class.java.classLoader,
+            arrayOf(FujifilmProtocolEngineBackend::class.java),
+        ) { _, method, _ -> result(method.name) } as FujifilmProtocolEngineBackend
+
+    private data object TestBackendHandle : FujifilmBackendHandle
 
     private data class TestConnectionResource(
         override val resourceID: String,

@@ -3,6 +3,12 @@ package com.camtransfer.media
 import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import com.camtransfer.testing.FakeTransportScript
 import java.io.OutputStream
 import java.io.EOFException
@@ -20,6 +26,119 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraMediaSchedulerTest {
+
+    @Test
+    fun schedulerEmitsTypedAdmissionAndCommandEventsWithOneRuntimeContext() = runBlocking {
+        val identity = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val context = telemetryContext(identity)
+        val operations = TelemetryStubTransportOperations(sink, context)
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+        )
+        val access = session.acquireGalleryAccess("telemetry-gallery")
+
+        access.gateway.readThumbnail(mediaReference(42, identity.sessionID))
+        access.release()
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.MEDIA_ADMISSION_REQUESTED,
+                CameraRuntimeEvent.MEDIA_ADMISSION_GRANTED,
+                CameraRuntimeEvent.MEDIA_ADMISSION_RELEASED,
+            ),
+            sink.events.map { it.event },
+        )
+        assertTrue(sink.events.all { it.context === context })
+        assertTrue(sink.events.all { it.evidence.handle == 42L })
+        assertTrue(sink.events.all { it.evidence.commandType?.value == "READ_THUMBNAIL" })
+        assertEquals(CameraRuntimeOutcome.SUCCESS, sink.events.last().evidence.outcome)
+        assertEquals(1, sink.events.mapNotNull { it.correlations.commandID }.distinct().size)
+    }
+
+    @Test
+    fun fatalTransportTelemetryPrecedesAuthoritativeFailurePublicationAndCarriesTypedCause() = runBlocking {
+        val identity = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val causalOrder = mutableListOf<String>()
+        val context = telemetryContext(identity)
+        val original = EOFException("secret wire payload must not be rendered")
+        val operations = TelemetryStubTransportOperations(sink, context, failure = original)
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+            onTransportLost = { causalOrder += "failure-published" },
+        )
+        sink.onEmit = { event -> causalOrder += event.event.name }
+
+        val propagated = runCatching {
+            session.acquireGalleryAccess("fatal-telemetry").gateway.readThumbnail(
+                mediaReference(43, identity.sessionID),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(propagated is EOFException)
+        assertEquals(original.message, propagated?.message)
+        assertTrue(causalOrder.indexOf(CameraRuntimeEvent.TRANSPORT_LOST.name) < causalOrder.indexOf("failure-published"))
+        val lost = sink.events(CameraRuntimeEvent.TRANSPORT_LOST).single()
+        assertEquals("READ_THUMBNAIL", lost.evidence.commandType?.value)
+        assertEquals("END_OF_STREAM", lost.evidence.errorType?.value)
+        assertEquals("WIFI_PTP", lost.evidence.transport?.value)
+        assertEquals(43L, lost.evidence.handle)
+        assertFalse(lost.render().contains(original.message.orEmpty()))
+    }
+
+    @Test
+    fun telemetrySinkFailureDoesNotChangeMediaCommandControlFlow() = runBlocking {
+        val identity = sessionIdentity()
+        val context = telemetryContext(identity)
+        val operations = TelemetryStubTransportOperations(
+            telemetry = com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink {
+                throw IllegalStateException("sink unavailable")
+            },
+            telemetryContext = context,
+        )
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+        )
+
+        val bytes = session.acquireGalleryAccess("throwing-sink").gateway.readThumbnail(
+            mediaReference(44, identity.sessionID),
+        )
+
+        assertEquals(44, bytes.single().toInt())
+    }
+
+    @Test
+    fun staleLeaseEmitsTypedAdmissionRejectionBeforeAnyTransportCommand() = runBlocking {
+        val identity = sessionIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val operations = TelemetryStubTransportOperations(sink, telemetryContext(identity))
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+        )
+        val access = session.acquireGalleryAccess("released-gallery")
+        access.release()
+
+        val failure = runCatching {
+            access.gateway.readThumbnail(mediaReference(45, identity.sessionID))
+        }.exceptionOrNull()
+
+        assertTrue(failure is CameraMediaAdmissionDenied)
+        assertEquals(
+            listOf(CameraRuntimeEvent.MEDIA_ADMISSION_REQUESTED, CameraRuntimeEvent.MEDIA_ADMISSION_REJECTED),
+            sink.events.map { it.event },
+        )
+        assertEquals("ADMISSION_DENIED", sink.events.last().evidence.errorType?.value)
+        assertEquals(CameraRuntimeOutcome.REJECTED, sink.events.last().evidence.outcome)
+    }
 
     @Test
     fun visibleThumbnailRunsBeforeQueuedDetails() = runBlocking {
@@ -452,6 +571,26 @@ class CameraMediaSchedulerTest {
         override suspend fun close(reason: String): PhysicalCleanupOutcome =
             PhysicalCleanupOutcome.CLOSED
     }
+
+    private class TelemetryStubTransportOperations(
+        override val telemetry: com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink,
+        override val telemetryContext: CameraRuntimeTelemetryContext,
+        private val failure: Throwable? = null,
+    ) : StubTransportOperations(), CameraTransportTelemetrySource {
+        override suspend fun readThumbnail(
+            context: CameraCommandContext,
+            media: CameraMediaReference,
+        ): ByteArray {
+            failure?.let { throw it }
+            return byteArrayOf(media.locator.objectHandle.toByte())
+        }
+    }
+
+    private fun telemetryContext(identity: CameraSessionIdentity) = CameraRuntimeTelemetryContext(
+        sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+        generation = identity.generation,
+        executionState = CameraRuntimeExecutionState.GALLERY_READY,
+    )
 
     private object NoOpDownloadSink : CameraDownloadSink {
         override suspend fun <T> withOutputStream(

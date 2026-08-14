@@ -19,6 +19,17 @@ import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.protocol.PtpInitRejectedException
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import com.camtransfer.service.CameraVendorCameraIdentityPolicy
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
@@ -1059,11 +1070,20 @@ private data class PtpSessionResource(
 
 internal class DefaultFujifilmProtocolEngine(
     private val backend: FujifilmProtocolEngineBackend,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    private val telemetryContext: CameraRuntimeTelemetryContext? = null,
 ) : FujifilmProtocolEngine {
-    override suspend fun discover(attempt: FujifilmConnectionAttempt): DiscoveredEndpoint {
+    init {
+        require(telemetryContext != null || telemetry === CameraRuntimeTelemetrySink.NONE) {
+            "protocol telemetry requires the owning Runtime context"
+        }
+    }
+
+    override suspend fun discover(attempt: FujifilmConnectionAttempt): DiscoveredEndpoint =
+        command(attempt, CameraConnectionBarrier.DISCOVERING) {
         requireResolvedFacts(attempt)
         val result = backend.discover(attempt)
-        return DiscoveredEndpoint(
+        DiscoveredEndpoint(
             attempt.fence(),
             CameraConnectionEvidence.DiscoveryCompleted(revision(attempt), rule(attempt), result.endpointCount),
             result.handle,
@@ -1073,7 +1093,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun resolveIdentity(
         discovered: DiscoveredEndpoint,
         attempt: FujifilmConnectionAttempt,
-    ): ResolvedCamera = from(discovered, attempt) {
+    ): ResolvedCamera = from(discovered, attempt, CameraConnectionBarrier.IDENTITY_RESOLVED) {
         val result = backend.resolveIdentity(discovered.engineHandle, attempt)
         ResolvedCamera(
             attempt.fence(),
@@ -1087,7 +1107,7 @@ internal class DefaultFujifilmProtocolEngine(
     }
 
     override suspend fun reconnectOrPair(camera: ResolvedCamera, attempt: FujifilmConnectionAttempt): BleSession =
-        from(camera, attempt) {
+        from(camera, attempt, CameraConnectionBarrier.PAIRED_OR_RECONNECTED) {
             val result = backend.reconnectOrPair(camera.engineHandle, attempt)
             attempt.acquired(result.resource)
             BleSession(
@@ -1105,7 +1125,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun authorizeTransfer(
         ble: BleSession,
         attempt: FujifilmConnectionAttempt,
-    ): TransferAuthorization = from(ble, attempt) {
+    ): TransferAuthorization = from(ble, attempt, CameraConnectionBarrier.TRANSFER_AUTHORIZED) {
         val result = backend.authorizeTransfer(ble.engineHandle, attempt)
         TransferAuthorization(
             attempt.fence(),
@@ -1123,7 +1143,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun activateWirelessGallery(
         authorization: TransferAuthorization,
         attempt: FujifilmConnectionAttempt,
-    ): CameraAccessPoint = from(authorization, attempt) {
+    ): CameraAccessPoint = from(authorization, attempt, CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY) {
         val result = backend.activateWirelessGallery(authorization.engineHandle, attempt)
         CameraAccessPoint(
             attempt.fence(),
@@ -1137,7 +1157,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun joinCameraWifi(
         accessPoint: CameraAccessPoint,
         attempt: FujifilmConnectionAttempt,
-    ): WifiBinding = from(accessPoint, attempt) {
+    ): WifiBinding = from(accessPoint, attempt, CameraConnectionBarrier.WIFI_BOUND) {
         val result = backend.joinCameraWifi(accessPoint.engineHandle, attempt)
         attempt.acquired(result.resource)
         WifiBinding(
@@ -1155,7 +1175,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun openPtpTransport(
         wifi: WifiBinding,
         attempt: FujifilmConnectionAttempt,
-    ): PtpTransport = from(wifi, attempt) {
+    ): PtpTransport = from(wifi, attempt, CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED) {
         val result = backend.openPtpTransport(wifi.engineHandle, attempt)
         attempt.acquired(result.resource)
         PtpTransport(
@@ -1172,7 +1192,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun initializePtp(
         transport: PtpTransport,
         attempt: FujifilmConnectionAttempt,
-    ): InitializedPtp = from(transport, attempt) {
+    ): InitializedPtp = from(transport, attempt, CameraConnectionBarrier.PTP_INIT_ACKNOWLEDGED) {
         val result = backend.initializePtp(transport.engineHandle, attempt)
         InitializedPtp(
             attempt.fence(),
@@ -1186,7 +1206,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun openCameraSession(
         initialized: InitializedPtp,
         attempt: FujifilmConnectionAttempt,
-    ): OpenCameraSession = from(initialized, attempt) {
+    ): OpenCameraSession = from(initialized, attempt, CameraConnectionBarrier.PTP_SESSION_OPENED) {
         val result = backend.openCameraSession(initialized.engineHandle, attempt)
         attempt.acquired(result.resource)
         OpenCameraSession(
@@ -1200,7 +1220,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun inspectGalleryFunction(
         session: OpenCameraSession,
         attempt: FujifilmConnectionAttempt,
-    ): NegotiatedGalleryFunction = from(session, attempt) {
+    ): NegotiatedGalleryFunction = from(session, attempt, CameraConnectionBarrier.FUNCTION_NEGOTIATED) {
         val result = backend.inspectGalleryFunction(session.engineHandle, attempt)
         NegotiatedGalleryFunction(
             attempt.fence(),
@@ -1214,7 +1234,7 @@ internal class DefaultFujifilmProtocolEngine(
     override suspend fun prepareGallerySession(
         function: NegotiatedGalleryFunction,
         attempt: FujifilmConnectionAttempt,
-    ): FujifilmPreparedGallerySession = from(function, attempt) {
+    ): FujifilmPreparedGallerySession = from(function, attempt, CameraConnectionBarrier.GALLERY_SESSION_PREPARED) {
         val result = backend.prepareGallerySession(function.engineHandle, attempt)
         attempt.acquired(result.resource)
         FujifilmPreparedGallerySession(
@@ -1235,11 +1255,52 @@ internal class DefaultFujifilmProtocolEngine(
     private suspend fun <T> from(
         input: FujifilmAttemptBound,
         attempt: FujifilmConnectionAttempt,
+        barrier: CameraConnectionBarrier,
         block: suspend () -> T,
-    ): T {
+    ): T = command(attempt, barrier) {
         input.fence.requireInputFor(attempt.expectedIdentity)
         requireResolvedFacts(attempt)
-        return block()
+        block()
+    }
+
+    private suspend fun <T> command(
+        attempt: FujifilmConnectionAttempt,
+        barrier: CameraConnectionBarrier,
+        block: suspend () -> T,
+    ): T {
+        val commandID = CameraRuntimeCorrelationID.of(UUID.randomUUID().toString())
+        emitProtocolEvent(
+            event = CameraRuntimeEvent.CONNECTION_BARRIER_STARTED,
+            attempt = attempt,
+            barrier = barrier,
+            commandID = commandID,
+            outcome = CameraRuntimeOutcome.ACCEPTED,
+        )
+        return try {
+            block().also {
+                emitProtocolEvent(
+                    event = CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED,
+                    attempt = attempt,
+                    barrier = barrier,
+                    commandID = commandID,
+                    outcome = CameraRuntimeOutcome.SUCCESS,
+                )
+            }
+        } catch (error: Throwable) {
+            emitProtocolEvent(
+                event = CameraRuntimeEvent.CONNECTION_BARRIER_FAILED,
+                attempt = attempt,
+                barrier = barrier,
+                commandID = commandID,
+                outcome = when (error) {
+                    is kotlinx.coroutines.CancellationException -> CameraRuntimeOutcome.CANCELLED
+                    is FujifilmInputFenceException, is FujifilmUnresolvedFactsException -> CameraRuntimeOutcome.REJECTED
+                    else -> CameraRuntimeOutcome.FAILED
+                },
+                errorType = protocolErrorType(error),
+            )
+            throw error
+        }
     }
 
     private fun requireResolvedFacts(attempt: FujifilmConnectionAttempt) {
@@ -1247,12 +1308,54 @@ internal class DefaultFujifilmProtocolEngine(
             attempt.facts,
             attempt.plan.requiredFacts,
         )
-        require(unresolved.isEmpty()) {
-            "connection plan requires unresolved compatibility facts: ${unresolved.joinToString()}"
+        if (unresolved.isNotEmpty()) {
+            throw FujifilmUnresolvedFactsException(
+                "connection plan requires unresolved compatibility facts: ${unresolved.joinToString()}",
+            )
         }
     }
+
+    private fun emitProtocolEvent(
+        event: CameraRuntimeEvent,
+        attempt: FujifilmConnectionAttempt,
+        barrier: CameraConnectionBarrier,
+        commandID: CameraRuntimeCorrelationID,
+        outcome: CameraRuntimeOutcome,
+        errorType: CameraRuntimeDiagnosticCode? = null,
+    ) {
+        val context = telemetryContext ?: return
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.create(
+                event = event,
+                context = context,
+                owner = CameraRuntimeOwner.PROTOCOL_ENGINE,
+                evidence = CameraRuntimeLogEvidence(
+                    outcome = outcome,
+                    transport = CameraRuntimeDiagnosticCode.of(attempt.expectedIdentity.transport.name),
+                    commandType = CameraRuntimeDiagnosticCode.of(barrier.name),
+                    errorType = errorType,
+                ),
+                correlations = CameraRuntimeCorrelationIDs(commandID = commandID),
+            )
+        )
+    }
+
+    private fun protocolErrorType(error: Throwable): CameraRuntimeDiagnosticCode =
+        CameraRuntimeDiagnosticCode.of(
+            when (error) {
+                is FujifilmInputFenceException -> error.kind.name
+                is FujifilmUnresolvedFactsException -> "UNRESOLVED_REQUIRED_FACTS"
+                is kotlinx.coroutines.CancellationException -> "CANCELLED"
+                is SocketTimeoutException, is TimeoutCancellationException -> "TIMEOUT"
+                is FujifilmPtpInitWireException -> "PTP_INIT_WIRE_FAILURE"
+                is java.io.IOException, is java.io.UncheckedIOException -> "IO_FAILURE"
+                else -> "COMMAND_FAILED"
+            },
+        )
 
     private fun revision(attempt: FujifilmConnectionAttempt) = attempt.plan.revision
     private fun rule(attempt: FujifilmConnectionAttempt) =
         requireNotNull(attempt.plan.matchedRuleId) { "production engine requires a matched compatibility rule" }
 }
+
+private class FujifilmUnresolvedFactsException(message: String) : IllegalArgumentException(message)
