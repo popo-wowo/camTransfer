@@ -393,7 +393,15 @@ class CameraCatalogRuntime(
     private fun immutableMediaSnapshot(
         media: Collection<com.camtransfer.media.CameraMediaReference>,
     ): List<com.camtransfer.media.CameraMediaReference> =
-        Collections.unmodifiableList(ArrayList(media))
+        Collections.unmodifiableList(
+            media.mapTo(ArrayList(media.size)) { reference ->
+                reference.copy(
+                    identity = reference.identity.copy(),
+                    locator = reference.locator.copy(),
+                    formatHints = Collections.unmodifiableSet(LinkedHashSet(reference.formatHints)),
+                )
+            },
+        )
 
     private companion object {
         const val DEFAULT_METADATA_BATCH_SIZE = 12

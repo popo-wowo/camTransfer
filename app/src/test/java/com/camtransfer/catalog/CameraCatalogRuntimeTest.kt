@@ -1,5 +1,6 @@
 package com.camtransfer.catalog
 
+import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraCatalogSnapshot
 import com.camtransfer.media.CameraMediaCapabilities
@@ -22,6 +23,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Test
 
 class CameraCatalogRuntimeTest {
@@ -145,6 +147,90 @@ class CameraCatalogRuntimeTest {
 
         assertTrue(mutation is UnsupportedOperationException)
         assertEquals(listOf(1L, 2L), transaction.snapshot.media.map { it.locator.objectHandle })
+    }
+
+    @Test
+    fun resolutionDeepCopiesMediaAndSealsNestedFormatHints() = runBlocking {
+        val session = sessionIdentity()
+        val sourceHints = linkedSetOf(CameraFileFormatHint.JPG)
+        val source = media(session, 1).copy(formatHints = sourceHints)
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val resolution = runtime.query(
+            FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, listOf(source)) },
+            "all",
+        )
+        val published = resolution.media.single()
+        val originalQuery = resolution.query
+        val originalIdentity = published.identity
+
+        sourceHints += CameraFileFormatHint.RAW
+        val nestedMutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (published.formatHints as MutableSet<CameraFileFormatHint>) += CameraFileFormatHint.HEIF
+        }.exceptionOrNull()
+
+        assertNotSame(source, published)
+        assertNotSame(source.identity, published.identity)
+        assertNotSame(source.locator, published.locator)
+        assertEquals(setOf(CameraFileFormatHint.JPG), published.formatHints)
+        assertTrue(nestedMutation is UnsupportedOperationException)
+        assertEquals(originalQuery, resolution.query)
+        assertEquals(originalIdentity, published.identity)
+    }
+
+    @Test
+    fun transactionAndMetadataReplacementSealNestedFormatHintsAndKeepRevisionIdentityStable() = runBlocking {
+        val session = sessionIdentity()
+        val sourceHints = linkedSetOf(CameraFileFormatHint.JPG)
+        val detailsHints = linkedSetOf(CameraFileFormatHint.RAW)
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val transaction = runtime.prepareGalleryInstallation(
+            runtime.query(
+                FakeCatalogGateway(session) { query ->
+                    CameraCatalogSnapshot(query.identity, listOf(media(session, 1).copy(formatHints = sourceHints)))
+                },
+                "all",
+            ),
+        )
+        val transactionMutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (transaction.snapshot.media.single().formatHints as MutableSet<CameraFileFormatHint>).clear()
+        }.exceptionOrNull()
+        val initial = runtime.commitGalleryInstallation(transaction)
+        runtime.startMetadataExpansion(
+            gateway = object : com.camtransfer.media.GalleryMediaGateway {
+                override val identity = session
+                override suspend fun readObjectInfo(media: CameraMediaReference) =
+                    com.camtransfer.media.CameraObjectDetails(
+                        filename = "resolved.JPG",
+                        size = 10,
+                        formatHints = detailsHints,
+                    )
+                override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+                override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+            },
+            snapshot = initial,
+            batchSize = 1,
+        ).join()
+        val replacement = requireNotNull(runtime.publishedGallery.value)
+        val replacementIdentity = replacement.identity
+        val replacementRevision = replacement.metadataRevision
+
+        sourceHints += CameraFileFormatHint.VIDEO
+        detailsHints += CameraFileFormatHint.HEIF
+        val replacementMutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (replacement.media.single().formatHints as MutableSet<CameraFileFormatHint>) +=
+                CameraFileFormatHint.EXTENDED_STILL_CANDIDATE
+        }.exceptionOrNull()
+
+        assertTrue(transactionMutation is UnsupportedOperationException)
+        assertTrue(replacementMutation is UnsupportedOperationException)
+        assertEquals(setOf(CameraFileFormatHint.JPG, CameraFileFormatHint.RAW), replacement.media.single().formatHints)
+        assertEquals(replacementIdentity, replacement.identity)
+        assertEquals(replacementRevision, replacement.metadataRevision)
     }
 
     @Test

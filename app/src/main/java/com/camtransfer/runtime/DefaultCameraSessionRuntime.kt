@@ -91,10 +91,14 @@ internal class PreparedMetadataExpansion private constructor(
         started = true
         beforeStart()
         val created = jobFactory()
-        require(!created.isActive && !created.isCompleted && !created.isCancelled) {
-            "metadata expansion job factory must create a lazy unstarted job"
+        if (created.isActive || created.isCompleted || created.isCancelled) {
+            withContext(NonCancellable) { created.cancelAndJoin() }
+            throw IllegalArgumentException("metadata expansion job factory must create a lazy unstarted job")
         }
-        check(created.start()) { "metadata expansion job was already started" }
+        if (!created.start()) {
+            withContext(NonCancellable) { created.cancelAndJoin() }
+            error("metadata expansion job was already started")
+        }
         job = created
         return created
     }

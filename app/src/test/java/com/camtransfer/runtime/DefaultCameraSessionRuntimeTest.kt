@@ -52,6 +52,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -104,14 +105,31 @@ class DefaultCameraSessionRuntimeTest {
 
     @Test
     fun preparedMetadataRejectsFactoryThatReturnsStartedOrCompletedJob() = runBlocking {
-        val active = kotlinx.coroutines.Job()
+        val activeStarted = CompletableDeferred<Unit>()
+        val activeTerminated = CompletableDeferred<Unit>()
+        val active = CoroutineScope(Dispatchers.Default).launch {
+            activeStarted.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                activeTerminated.complete(Unit)
+            }
+        }
+        activeStarted.await()
         val activePrepared = PreparedMetadataExpansion.fromLazyJobFactory { active }
         assertTrue(runCatching { activePrepared.start() }.isFailure)
-        active.cancel()
+        withTimeout(2_000) { activeTerminated.await() }
+        assertTrue(active.isCancelled)
+        assertTrue(active.isCompleted)
 
         val completed = kotlinx.coroutines.Job().apply { complete() }
         val completedPrepared = PreparedMetadataExpansion.fromLazyJobFactory { completed }
         assertTrue(runCatching { completedPrepared.start() }.isFailure)
+
+        val cancelled = kotlinx.coroutines.Job().apply { cancel() }
+        val cancelledPrepared = PreparedMetadataExpansion.fromLazyJobFactory { cancelled }
+        assertTrue(runCatching { cancelledPrepared.start() }.isFailure)
+        assertTrue(cancelled.isCompleted)
     }
 
     @Test
