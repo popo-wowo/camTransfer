@@ -2,6 +2,18 @@ package com.camtransfer.runtime.connection
 
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -45,6 +57,7 @@ class CameraConnectionOrchestrator(
     private val timeoutPolicy: CameraConnectionTimeoutPolicy,
     private val endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = ::productionBleEndpointRouteTimeoutMillis,
     private val onExecutionChanged: (CameraConnectionExecutionSnapshot) -> Unit = {},
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
 ) {
     private val expectedIdentity = CameraSessionIdentity(
         sessionID = connectionSessionID,
@@ -57,6 +70,9 @@ class CameraConnectionOrchestrator(
         if (resources.isNotEmpty()) engine.cleanup(resources.asReversed(), reason)
     }
     private val connectStarted = AtomicBoolean(false)
+    private val telemetryStartedBarriers = mutableSetOf<CameraConnectionBarrier>()
+    private val telemetryCompletedBarriers = mutableSetOf<CameraConnectionBarrier>()
+    private var telemetryFailureEmitted = false
 
     val executionState: CameraConnectionExecutionState
 
@@ -666,7 +682,68 @@ class CameraConnectionOrchestrator(
         publishExecution()
     }
 
-    private fun publishExecution() = onExecutionChanged(executionState.snapshot())
+    private fun publishExecution() {
+        val snapshot = executionState.snapshot()
+        CameraConnectionBarrier.entries.forEach { barrier ->
+            if (barrier in snapshot.completedBarriers && telemetryCompletedBarriers.add(barrier)) {
+                telemetry.emitSafely(barrierEvent(CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED, barrier))
+            }
+        }
+        snapshot.firstFailure?.let { failure ->
+            if (!telemetryFailureEmitted) {
+                telemetryFailureEmitted = true
+                telemetry.emitSafely(
+                    barrierEvent(
+                        event = CameraRuntimeEvent.CONNECTION_BARRIER_FAILED,
+                        barrier = failure.barrier,
+                        outcome = CameraRuntimeOutcome.FAILED,
+                        errorType = CameraRuntimeDiagnosticCode.of(failure.kind.name),
+                    )
+                )
+            }
+        }
+        snapshot.currentBarrier?.takeIf { snapshot.firstFailure == null }?.let { barrier ->
+            if (telemetryStartedBarriers.add(barrier)) {
+                telemetry.emitSafely(barrierEvent(CameraRuntimeEvent.CONNECTION_BARRIER_STARTED, barrier))
+            }
+        }
+        onExecutionChanged(snapshot)
+    }
+
+    private fun barrierEvent(
+        event: CameraRuntimeEvent,
+        barrier: CameraConnectionBarrier,
+        outcome: CameraRuntimeOutcome = if (event == CameraRuntimeEvent.CONNECTION_BARRIER_STARTED) {
+            CameraRuntimeOutcome.ACCEPTED
+        } else {
+            CameraRuntimeOutcome.SUCCESS
+        },
+        errorType: CameraRuntimeDiagnosticCode? = null,
+    ) = CameraRuntimeLogEvent.create(
+        event = event,
+        context = CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(expectedIdentity.sessionID.toString()),
+            generation = expectedIdentity.generation,
+            executionState = when {
+                event == CameraRuntimeEvent.CONNECTION_BARRIER_FAILED -> CameraRuntimeExecutionState.FAILED
+                barrier == CameraConnectionBarrier.PREPARED_CAMERA_SESSION &&
+                    event == CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED ->
+                    CameraRuntimeExecutionState.SESSION_PREPARED
+                else -> CameraRuntimeExecutionState.CONNECTING
+            },
+        ),
+        owner = CameraRuntimeOwner.CONNECTION_ORCHESTRATOR,
+        evidence = CameraRuntimeLogEvidence(
+            outcome = outcome,
+            commandType = CameraRuntimeDiagnosticCode.of(barrier.name),
+            errorType = errorType,
+        ),
+        correlations = CameraRuntimeCorrelationIDs(
+            commandID = CameraRuntimeCorrelationID.of(
+                "${expectedIdentity.sessionID}:${barrier.name}",
+            ),
+        ),
+    )
 
     private suspend fun cleanupAttemptFailure(
         failure: Throwable,

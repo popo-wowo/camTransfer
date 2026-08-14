@@ -11,6 +11,9 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -29,6 +32,40 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CameraConnectionOrchestratorTest {
+    @Test
+    fun productionConnectionEmitsEachBarrierTransitionWithStableCorrelation() = runTest {
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val orchestrator = orchestrator(ScriptedEngine(), telemetry = sink)
+
+        orchestrator.connect().close("done")
+
+        assertEquals(CameraRuntimeEvent.CONNECTION_BARRIER_STARTED, sink.events.first().event)
+        assertEquals(CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED, sink.events.last().event)
+        assertEquals(
+            CameraConnectionBarrier.entries.size,
+            sink.events(CameraRuntimeEvent.CONNECTION_BARRIER_COMPLETED).size,
+        )
+        assertEquals(
+            CameraConnectionBarrier.entries.size,
+            sink.events(CameraRuntimeEvent.CONNECTION_BARRIER_STARTED).size,
+        )
+        assertTrue(sink.events.all { it.context.generation == 7L })
+        assertTrue(sink.events.all { it.correlations.commandID != null })
+    }
+
+    @Test
+    fun productionConnectionEmitsBarrierFailureWithoutFailureDetail() = runTest {
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val orchestrator = orchestrator(ScriptedEngine(failAt = "authorizeTransfer"), telemetry = sink)
+
+        expectConnectionFailure { orchestrator.connect() }
+
+        val failed = sink.events(CameraRuntimeEvent.CONNECTION_BARRIER_FAILED).single()
+        assertEquals("TRANSFER_AUTHORIZED", failed.evidence.commandType?.value)
+        assertTrue(failed.evidence.errorType != null)
+        assertFalse(failed.render().contains("authorizeTransfer failed"))
+    }
+
     @Test
     fun rememberedEndpointPlanAuditsDirectAddressThenOfficialScanFallbackWithoutHiddenEngineRetry() = runTest {
         val engine = ScriptedEngine(
@@ -946,6 +983,7 @@ class CameraConnectionOrchestratorTest {
         useBaselineRetryPolicy: Boolean = false,
         retryPolicy: CameraConnectionRetryPolicy? = null,
         endpointTimeoutMillis: (BleEndpointStrategyID) -> Long = { timeoutPolicy.attemptTimeoutMillis },
+        telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
     ): CameraConnectionOrchestrator {
         val registry = registry(retryAttempts, retryBackoffMillis, useBaselineRetryPolicy, retryPolicy)
         return CameraConnectionOrchestrator(
@@ -958,6 +996,7 @@ class CameraConnectionOrchestratorTest {
             engine = engine,
             timeoutPolicy = timeoutPolicy,
             endpointTimeoutMillis = endpointTimeoutMillis,
+            telemetry = telemetry,
         )
     }
 

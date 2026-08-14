@@ -8,6 +8,18 @@ import com.camtransfer.media.CameraPreviewVariant
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import java.util.LinkedHashMap
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -76,6 +88,7 @@ class CameraGalleryThumbnailPipeline(
     private val onTerminalFailure: suspend (CameraGalleryThumbnailTerminalFailure) -> Unit = {},
     private val decodeRuntime: CameraGalleryDecodeRuntime,
     private val maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
 ) {
     init {
         require(maxCacheEntries > 0) { "maxCacheEntries must be positive" }
@@ -222,6 +235,16 @@ class CameraGalleryThumbnailPipeline(
                         throw cancelled
                     } catch (error: Throwable) {
                         val disposition = classifyFailure(error)
+                        telemetry.emitSafely(
+                            thumbnailEvent(
+                                event = CameraRuntimeEvent.THUMBNAIL_FAILED,
+                                fence = request.fence,
+                                handle = handle,
+                                outcome = CameraRuntimeOutcome.FAILED,
+                                errorType = CameraRuntimeDiagnosticCode.of("ENCODED_READ_FAILED"),
+                                retryDisposition = CameraRuntimeDiagnosticCode.of(disposition.name),
+                            )
+                        )
                         val terminal = mutex.withLock {
                             val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
                                 isFenceCurrent(request.fence)
@@ -261,6 +284,15 @@ class CameraGalleryThumbnailPipeline(
                         }
                         continue
                     }
+                    telemetry.emitSafely(
+                        thumbnailEvent(
+                            event = CameraRuntimeEvent.THUMBNAIL_ENCODED,
+                            fence = request.fence,
+                            handle = handle,
+                            outcome = CameraRuntimeOutcome.SUCCESS,
+                            bytes = bytes.size.toLong(),
+                        )
+                    )
 
                     val decoded = decodeRuntime.decode(
                         request.fence.catalog,
@@ -269,6 +301,20 @@ class CameraGalleryThumbnailPipeline(
                         bytes,
                     )
                     if (decoded !is CameraDecodedState.DecodedReady) {
+                        val errorType = when (decoded) {
+                            is CameraDecodedState.Failed -> decoded.kind.name
+                            is CameraDecodedState.DegradedDecoded -> "DEGRADED_DECODE"
+                            is CameraDecodedState.DecodedReady -> error("handled above")
+                        }
+                        telemetry.emitSafely(
+                            thumbnailEvent(
+                                event = CameraRuntimeEvent.THUMBNAIL_FAILED,
+                                fence = request.fence,
+                                handle = handle,
+                                outcome = CameraRuntimeOutcome.FAILED,
+                                errorType = CameraRuntimeDiagnosticCode.of(errorType),
+                            )
+                        )
                         mutex.withLock {
                             val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
                                 isFenceCurrent(request.fence)
@@ -285,7 +331,7 @@ class CameraGalleryThumbnailPipeline(
                         continue
                     }
 
-                    mutex.withLock {
+                    val published = mutex.withLock {
                         val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
                             isFenceCurrent(request.fence)
                         _state.value = if (current) {
@@ -323,6 +369,18 @@ class CameraGalleryThumbnailPipeline(
                         } else {
                             _state.value.copy(inFlightHandle = null)
                         }
+                        current
+                    }
+                    if (published) {
+                        telemetry.emitSafely(
+                            thumbnailEvent(
+                                event = CameraRuntimeEvent.THUMBNAIL_DECODED,
+                                fence = request.fence,
+                                handle = handle,
+                                outcome = CameraRuntimeOutcome.SUCCESS,
+                                bytes = bytes.size.toLong(),
+                            )
+                        )
                     }
                 }
             }
@@ -342,6 +400,34 @@ class CameraGalleryThumbnailPipeline(
             "thumbnail gateway belongs to a different session/generation"
         }
     }
+
+    private fun thumbnailEvent(
+        event: CameraRuntimeEvent,
+        fence: CameraGalleryThumbnailFence,
+        handle: Long,
+        outcome: CameraRuntimeOutcome,
+        bytes: Long? = null,
+        errorType: CameraRuntimeDiagnosticCode? = null,
+        retryDisposition: CameraRuntimeDiagnosticCode? = null,
+    ) = CameraRuntimeLogEvent.create(
+        event = event,
+        context = CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(fence.session.sessionID.toString()),
+            generation = fence.session.generation,
+            executionState = CameraRuntimeExecutionState.GALLERY_READY,
+        ),
+        owner = CameraRuntimeOwner.THUMBNAIL_PIPELINE,
+        evidence = CameraRuntimeLogEvidence(
+            handle = handle,
+            outcome = outcome,
+            bytes = bytes,
+            errorType = errorType,
+            retryDisposition = retryDisposition,
+        ),
+        correlations = CameraRuntimeCorrelationIDs(
+            catalogID = CameraRuntimeCorrelationID.of(fence.snapshotID.toString()),
+        ),
+    )
 
     private data class ViewportRequest(
         val fence: CameraGalleryThumbnailFence,

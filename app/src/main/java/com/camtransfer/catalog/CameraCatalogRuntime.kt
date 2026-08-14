@@ -7,6 +7,17 @@ import com.camtransfer.protocol.PtpObjectFormat
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import java.util.Collections
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +48,7 @@ private class RuntimeCameraCatalogInstallation(
 class CameraCatalogRuntime(
     private val snapshotIDFactory: () -> UUID = UUID::randomUUID,
     private val queryIDFactory: () -> UUID = UUID::randomUUID,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
 ) {
     private val mutex = Mutex()
     private var session: CameraSessionIdentity? = null
@@ -91,6 +103,14 @@ class CameraCatalogRuntime(
                 ),
             )
         }
+        telemetry.emitSafely(
+            catalogEvent(
+                event = CameraRuntimeEvent.CATALOG_QUERY_STARTED,
+                identity = gateway.identity,
+                executionState = CameraRuntimeExecutionState.CATALOG_LOADING,
+                queryID = query.identity.queryID,
+            )
+        )
 
         val transportSnapshot = gateway.queryCatalog(query)
         check(transportSnapshot.identity == query.identity) {
@@ -102,7 +122,7 @@ class CameraCatalogRuntime(
             media = immutableMediaSnapshot(transportSnapshot.media),
             kind = kind,
         )
-        return mutex.withLock {
+        val validated = mutex.withLock {
             val current = requireNotNull(session) { "catalog session ended while query was running" }
             check(resolution.query.belongsTo(current)) { "catalog query belongs to a stale camera session" }
             check(resolution.query.queryID == currentQueryID) {
@@ -112,6 +132,17 @@ class CameraCatalogRuntime(
             _validatedResolution.value = resolution
             resolution
         }
+        telemetry.emitSafely(
+            catalogEvent(
+                event = CameraRuntimeEvent.CATALOG_RESOLVED,
+                identity = gateway.identity,
+                executionState = CameraRuntimeExecutionState.CATALOG_LOADING,
+                outcome = CameraRuntimeOutcome.SUCCESS,
+                queryID = query.identity.queryID,
+                evidence = CameraRuntimeLogEvidence(acceptedCount = validated.media.size),
+            )
+        )
+        return validated
     }
 
     internal suspend fun prepareGalleryInstallation(
@@ -143,27 +174,41 @@ class CameraCatalogRuntime(
 
     internal suspend fun commitGalleryInstallation(
         transaction: CameraCatalogInstallation,
-    ): CameraGallerySnapshot = mutex.withLock {
-        val owned = transaction as? RuntimeCameraCatalogInstallation
-        check(owned != null && owned.owner === installationOwner && activeInstallation === owned) {
-            "Gallery installation transaction is foreign or stale"
+    ): CameraGallerySnapshot {
+        val (installed, queryID, identity) = mutex.withLock {
+            val owned = transaction as? RuntimeCameraCatalogInstallation
+            check(owned != null && owned.owner === installationOwner && activeInstallation === owned) {
+                "Gallery installation transaction is foreign or stale"
+            }
+            check(owned.state == RuntimeCameraCatalogInstallation.State.PREPARED) {
+                "Gallery installation transaction is not prepared"
+            }
+            validateInstallableResolution(owned.resolution)
+            val current = requireNotNull(session)
+            check(owned.snapshot.identity.belongsTo(current)) { "prepared Gallery belongs to a stale session" }
+            check(owned.snapshot.identity.catalogGeneration == catalogGeneration + 1) {
+                "prepared Gallery generation is stale"
+            }
+            check(_publishedGallery.value === owned.previous) {
+                "published Gallery changed after installation preparation"
+            }
+            catalogGeneration = owned.snapshot.identity.catalogGeneration
+            _publishedGallery.value = owned.snapshot
+            owned.state = RuntimeCameraCatalogInstallation.State.INSTALLED
+            Triple(owned.snapshot, owned.resolution.query.queryID, current)
         }
-        check(owned.state == RuntimeCameraCatalogInstallation.State.PREPARED) {
-            "Gallery installation transaction is not prepared"
-        }
-        validateInstallableResolution(owned.resolution)
-        val current = requireNotNull(session)
-        check(owned.snapshot.identity.belongsTo(current)) { "prepared Gallery belongs to a stale session" }
-        check(owned.snapshot.identity.catalogGeneration == catalogGeneration + 1) {
-            "prepared Gallery generation is stale"
-        }
-        check(_publishedGallery.value === owned.previous) {
-            "published Gallery changed after installation preparation"
-        }
-        catalogGeneration = owned.snapshot.identity.catalogGeneration
-        _publishedGallery.value = owned.snapshot
-        owned.state = RuntimeCameraCatalogInstallation.State.INSTALLED
-        owned.snapshot
+        telemetry.emitSafely(
+            catalogEvent(
+                event = CameraRuntimeEvent.CATALOG_INSTALLED,
+                identity = identity,
+                executionState = CameraRuntimeExecutionState.GALLERY_READY,
+                outcome = CameraRuntimeOutcome.SUCCESS,
+                queryID = queryID,
+                catalogID = installed.identity.snapshotID,
+                evidence = CameraRuntimeLogEvidence(acceptedCount = installed.media.size),
+            )
+        )
+        return installed
     }
 
     internal suspend fun rollbackGalleryInstallation(
@@ -349,9 +394,46 @@ class CameraCatalogRuntime(
                     true
                 }
                 if (!accepted) return@launch
+                telemetry.emitSafely(
+                    catalogEvent(
+                        event = CameraRuntimeEvent.CATALOG_METADATA_REVISED,
+                        identity = gateway.identity,
+                        executionState = CameraRuntimeExecutionState.GALLERY_READY,
+                        outcome = CameraRuntimeOutcome.SUCCESS,
+                        catalogID = replacement.identity.snapshotID,
+                        evidence = CameraRuntimeLogEvidence(
+                            requestedCount = replacement.totalHandles,
+                            acceptedCount = replacement.resolvedMetadataCount,
+                            rejectedCount = replacement.failedMetadataCount,
+                        ),
+                    )
+                )
             }
         }
     }
+
+    private fun catalogEvent(
+        event: CameraRuntimeEvent,
+        identity: CameraSessionIdentity,
+        executionState: CameraRuntimeExecutionState,
+        outcome: CameraRuntimeOutcome? = null,
+        queryID: UUID? = null,
+        catalogID: UUID? = null,
+        evidence: CameraRuntimeLogEvidence = CameraRuntimeLogEvidence(),
+    ) = CameraRuntimeLogEvent.create(
+        event = event,
+        context = CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+            generation = identity.generation,
+            executionState = executionState,
+        ),
+        owner = CameraRuntimeOwner.CATALOG_RUNTIME,
+        evidence = if (outcome == null) evidence else evidence.copy(outcome = outcome),
+        correlations = CameraRuntimeCorrelationIDs(
+            queryID = queryID?.let { CameraRuntimeCorrelationID.of(it.toString()) },
+            catalogID = catalogID?.let { CameraRuntimeCorrelationID.of(it.toString()) },
+        ),
+    )
 
     private fun validateResolutionMedia(
         resolution: CameraCatalogResolution,

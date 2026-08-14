@@ -4,6 +4,18 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraDecodedState
 import com.camtransfer.media.CameraPreviewVariant
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -25,7 +37,24 @@ class CameraGalleryHDPreviewPipeline(
     private val scope: CoroutineScope,
     private val decodeRuntime: CameraGalleryDecodeRuntime,
     maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    telemetryContext: CameraRuntimeTelemetryContext? = null,
 ) {
+    private val telemetryContext = telemetryContext ?: run {
+        require(telemetry === CameraRuntimeTelemetrySink.NONE) {
+            "HD preview telemetry requires the owning Runtime context"
+        }
+        CameraRuntimeTelemetryContext.noSession(CameraRuntimeExecutionState.GALLERY_READY)
+    }
+
+    init {
+        if (telemetryContext != null) {
+            require(telemetryContext.sessionID.value == catalogIdentity.sessionID.toString()) {
+                "HD preview telemetry context belongs to another session"
+            }
+        }
+    }
+
     private val lifecycleMutex = Mutex()
     private val stateMutex = Mutex()
     private val cache = CameraGalleryHDPreviewLruCache(maxCacheEntries)
@@ -144,6 +173,14 @@ class CameraGalleryHDPreviewPipeline(
 
         return try {
             val bytes = cache.get(handle) ?: loader(media)
+            telemetry.emitSafely(
+                previewEvent(
+                    event = CameraRuntimeEvent.HD_PREVIEW_ENCODED,
+                    handle = handle,
+                    outcome = CameraRuntimeOutcome.SUCCESS,
+                    bytes = bytes.size.toLong(),
+                )
+            )
             val decoded = decodeRuntime.decode(
                 catalogIdentity,
                 media,
@@ -151,6 +188,14 @@ class CameraGalleryHDPreviewPipeline(
                 bytes,
             )
             if (decoded is CameraDecodedState.Failed) {
+                telemetry.emitSafely(
+                    previewEvent(
+                        event = CameraRuntimeEvent.HD_PREVIEW_FAILED,
+                        handle = handle,
+                        outcome = CameraRuntimeOutcome.FAILED,
+                        errorType = CameraRuntimeDiagnosticCode.of(decoded.kind.name),
+                    )
+                )
                 stateMutex.withLock {
                     if (!isAdmittedLocked(expectedFocus)) {
                         clearLoadingLocked(handle)
@@ -165,6 +210,14 @@ class CameraGalleryHDPreviewPipeline(
                 return false
             }
             if (decoded is CameraDecodedState.DegradedDecoded) {
+                telemetry.emitSafely(
+                    previewEvent(
+                        event = CameraRuntimeEvent.HD_PREVIEW_FAILED,
+                        handle = handle,
+                        outcome = CameraRuntimeOutcome.FAILED,
+                        errorType = CameraRuntimeDiagnosticCode.of("DEGRADED_DECODE"),
+                    )
+                )
                 stateMutex.withLock {
                     if (isAdmittedLocked(expectedFocus)) {
                         entries[handle] = CameraGalleryHDPreviewLoadState.Failed(
@@ -178,10 +231,10 @@ class CameraGalleryHDPreviewPipeline(
                 return false
             }
             val ready = decoded as CameraDecodedState.DecodedReady
-            stateMutex.withLock {
+            val published = stateMutex.withLock {
                 if (!isAdmittedLocked(expectedFocus)) {
                     clearLoadingLocked(handle)
-                    return@withLock
+                    return@withLock false
                 }
                 cache.put(handle, bytes)?.let { evicted ->
                     if (entries[evicted] is CameraGalleryHDPreviewLoadState.Loaded) entries.remove(evicted)
@@ -192,13 +245,34 @@ class CameraGalleryHDPreviewPipeline(
                     displayMetadata = media.displayMetadata,
                 )
                 publishLocked()
+                true
+            }
+            if (published) {
+                telemetry.emitSafely(
+                    previewEvent(
+                        event = CameraRuntimeEvent.HD_PREVIEW_DECODED,
+                        handle = handle,
+                        outcome = CameraRuntimeOutcome.SUCCESS,
+                        bytes = bytes.size.toLong(),
+                    )
+                )
             }
             false
         } catch (cancelled: CancellationException) {
             stateMutex.withLock { clearLoadingLocked(handle) }
             throw cancelled
         } catch (error: Throwable) {
-            val terminal = classifyFailure(error) == CameraGalleryHDPreviewFailureDisposition.TERMINAL
+            val disposition = classifyFailure(error)
+            val terminal = disposition == CameraGalleryHDPreviewFailureDisposition.TERMINAL
+            telemetry.emitSafely(
+                previewEvent(
+                    event = CameraRuntimeEvent.HD_PREVIEW_FAILED,
+                    handle = handle,
+                    outcome = CameraRuntimeOutcome.FAILED,
+                    errorType = CameraRuntimeDiagnosticCode.of("ENCODED_READ_FAILED"),
+                    retryDisposition = CameraRuntimeDiagnosticCode.of(disposition.name),
+                )
+            )
             val newlyTerminal = stateMutex.withLock {
                 if (!isAdmittedLocked(expectedFocus)) {
                     clearLoadingLocked(handle)
@@ -231,6 +305,29 @@ class CameraGalleryHDPreviewPipeline(
 
     private fun isAdmittedLocked(expectedFocus: CameraGalleryHDPreviewFocus): Boolean =
         focus == expectedFocus && !suspended && terminalFailure == null && isCurrentCatalog()
+
+    private fun previewEvent(
+        event: CameraRuntimeEvent,
+        handle: Long,
+        outcome: CameraRuntimeOutcome,
+        bytes: Long? = null,
+        errorType: CameraRuntimeDiagnosticCode? = null,
+        retryDisposition: CameraRuntimeDiagnosticCode? = null,
+    ) = CameraRuntimeLogEvent.create(
+        event = event,
+        context = telemetryContext,
+        owner = CameraRuntimeOwner.HD_PREVIEW_PIPELINE,
+        evidence = CameraRuntimeLogEvidence(
+            handle = handle,
+            outcome = outcome,
+            bytes = bytes,
+            errorType = errorType,
+            retryDisposition = retryDisposition,
+        ),
+        correlations = CameraRuntimeCorrelationIDs(
+            catalogID = CameraRuntimeCorrelationID.of(catalogIdentity.snapshotID.toString()),
+        ),
+    )
 
     private fun validate(nextFocus: CameraGalleryHDPreviewFocus) {
         nextFocus.priority().forEach { media ->

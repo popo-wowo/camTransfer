@@ -11,6 +11,8 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CatalogMediaGateway
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
@@ -27,6 +29,53 @@ import org.junit.Assert.assertNotSame
 import org.junit.Test
 
 class CameraCatalogRuntimeTest {
+
+    @Test
+    fun productionPathEmitsQueryResolutionInstallationAndMetadataRevisionTelemetry() = runBlocking {
+        val session = sessionIdentity(generation = 7)
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val runtime = CameraCatalogRuntime(
+            snapshotIDFactory = { UUID.fromString("00000000-0000-0000-0000-000000000222") },
+            queryIDFactory = { UUID.fromString("00000000-0000-0000-0000-000000000111") },
+            telemetry = sink,
+        )
+        runtime.beginSession(session)
+        val gateway = object : com.camtransfer.media.CatalogMediaGateway,
+            com.camtransfer.media.GalleryMediaGateway {
+            override val identity = session
+            override val capabilities = CameraMediaCapabilities.wifiPtpDefaults()
+            override suspend fun queryCatalog(query: CameraCatalogQuery) =
+                CameraCatalogSnapshot(query.identity, listOf(media(session, 1).copy(metadataResolved = false)))
+            override suspend fun readObjectInfo(media: CameraMediaReference) =
+                com.camtransfer.media.CameraObjectDetails("resolved.JPG", 10)
+            override suspend fun readThumbnail(media: CameraMediaReference) = error("unused")
+            override suspend fun readPreview(media: CameraMediaReference) = error("unused")
+        }
+
+        val resolution = runtime.query(gateway, "all")
+        val snapshot = runtime.installGallerySnapshot(resolution)
+        runtime.startMetadataExpansion(gateway, snapshot, batchSize = 1).join()
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.CATALOG_QUERY_STARTED,
+                CameraRuntimeEvent.CATALOG_RESOLVED,
+                CameraRuntimeEvent.CATALOG_INSTALLED,
+                CameraRuntimeEvent.CATALOG_METADATA_REVISED,
+            ),
+            sink.events.map { it.event },
+        )
+        assertTrue(sink.events.all { it.context.sessionID.value == session.sessionID.toString() })
+        assertTrue(sink.events.all { it.context.generation == 7L })
+        assertEquals(
+            "00000000-0000-0000-0000-000000000111",
+            sink.events(CameraRuntimeEvent.CATALOG_RESOLVED).single().correlations.queryID?.value,
+        )
+        assertEquals(
+            "00000000-0000-0000-0000-000000000222",
+            sink.events(CameraRuntimeEvent.CATALOG_METADATA_REVISED).single().correlations.catalogID?.value,
+        )
+    }
 
     @Test
     fun onlyExplicitAuthoritativeInstallationPublishesGallery() = runBlocking {

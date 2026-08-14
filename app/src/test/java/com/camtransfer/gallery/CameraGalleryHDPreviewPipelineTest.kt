@@ -6,6 +6,11 @@ import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -26,6 +31,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraGalleryHDPreviewPipelineTest {
+
+    @Test
+    fun productionLoadDecodeAndFailurePathsEmitCorrelatedTelemetry() = runBlocking {
+        val identity = catalogIdentity()
+        val sink = RecordingCameraRuntimeTelemetrySink()
+        val context = CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+            generation = 7,
+            executionState = CameraRuntimeExecutionState.GALLERY_READY,
+        )
+        val pipeline = CameraGalleryHDPreviewPipeline(
+            catalogIdentity = identity,
+            loader = { media ->
+                if (media.locator.objectHandle == 2L) throw IllegalStateException("private preview detail")
+                jpeg(media.locator.objectHandle)
+            },
+            isCurrentCatalog = { true },
+            classifyFailure = { CameraGalleryHDPreviewFailureDisposition.ITEM },
+            onTerminalFailure = {},
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+            ),
+            telemetry = sink,
+            telemetryContext = context,
+        )
+
+        pipeline.activate(
+            CameraGalleryHDPreviewFocus(
+                mode = CameraGalleryHDPreviewMode.FULLSCREEN,
+                current = media(identity, 1),
+                next = media(identity, 2),
+            ),
+        )
+        awaitState(pipeline, 1) { it is CameraGalleryHDPreviewLoadState.Loaded }
+        awaitState(pipeline, 2) { it is CameraGalleryHDPreviewLoadState.Failed }
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.HD_PREVIEW_ENCODED,
+                CameraRuntimeEvent.HD_PREVIEW_DECODED,
+                CameraRuntimeEvent.HD_PREVIEW_FAILED,
+            ),
+            sink.events.map { it.event },
+        )
+        assertTrue(sink.events.all { it.context == context })
+        assertTrue(sink.events.all { it.correlations.catalogID?.value == identity.snapshotID.toString() })
+        assertTrue(sink.events.none { it.render().contains("private preview detail") })
+        pipeline.cancelAndJoin()
+    }
 
     @Test
     fun fullscreenPriorityUsesCatalogOrder() {
