@@ -113,6 +113,7 @@ class MediaStoreDownloadSink internal constructor(
         private val telemetry: CameraRuntimeTelemetrySink,
     ) : DownloadAllocation {
         private var commitStartedEmitted = false
+        private var readbackVerified = false
         override val stagingDescriptor: String get() = staging.path
 
         override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T {
@@ -205,6 +206,7 @@ class MediaStoreDownloadSink internal constructor(
                 )
             }
             emit(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED, CameraRuntimeOutcome.SUCCESS, row.size)
+            readbackVerified = true
             return DownloadCommitResult(uri, row.size, null)
         }
 
@@ -218,7 +220,11 @@ class MediaStoreDownloadSink internal constructor(
             return publishAndReadback(expectedBytes)
         }
 
-        override suspend fun abort() = Unit
+        override suspend fun abort() {
+            if (readbackVerified) return
+            staging.delete()
+            provider.deleteIfPending(providerUri)
+        }
 
         private fun emitFailure(code: String) {
             val context = intent.telemetryContext ?: return

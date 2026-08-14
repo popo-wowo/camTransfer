@@ -2,8 +2,22 @@ package com.camtransfer.download
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.camtransfer.media.CameraDownloadSink
+import com.camtransfer.media.CameraMediaCapabilities
+import com.camtransfer.media.CameraMediaIdentity
+import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraMediaLocator
+import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.DownloadMediaGateway
+import com.camtransfer.persistence.CamTransferDatabase
+import com.camtransfer.persistence.DownloadBatchJournalState
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.persistence.DownloadItemJournalState
+import com.camtransfer.persistence.RoomRuntimeJournal
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraTransportKind
 import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
 import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
 import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
@@ -15,6 +29,10 @@ import java.io.File
 import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -182,7 +200,7 @@ class MediaStoreDownloadSinkTest {
     }
 
     @Test
-    fun cancelledCopyKeepsAppStagingAndProviderUri() = runBlocking {
+    fun abortAfterCancelledCopyDeletesPendingRowPartialBytesAndAppStagingIdempotently() = runBlocking {
         val provider = FakeMediaStoreProvider(copyFailure = CancellationException("cancelled"))
         val allocation = sink(provider).acquire(intent())
         allocation.withOutputStream { it.write(BYTES) }
@@ -191,6 +209,83 @@ class MediaStoreDownloadSinkTest {
         assertTrue(runCatching { allocation.copyToProvider() }.exceptionOrNull() is CancellationException)
         assertTrue(File(allocation.stagingDescriptor).exists())
         assertEquals(PROVIDER_URI, provider.insertedUri)
+
+        allocation.abort()
+        allocation.abort()
+
+        assertFalse(File(allocation.stagingDescriptor).exists())
+        assertTrue(provider.deleted)
+        assertEquals(0, provider.output.size())
+        assertEquals(1, provider.deleteCount)
+    }
+
+    @Test
+    fun abortNeverDeletesReadbackVerifiedProviderEvidence() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val allocation = preparedAllocation(provider)
+
+        allocation.publishAndReadback(3)
+        allocation.abort()
+
+        assertFalse(provider.deleted)
+        assertEquals(BYTES.toList(), provider.output.toByteArray().toList())
+    }
+
+    @Test
+    fun runtimeCancelDuringProviderCopyLeavesCancelledBatchWithoutPendingRow() = runBlocking {
+        val firstProviderWrite = CompletableDeferred<Unit>()
+        val provider = FakeMediaStoreProvider(writeDelayMillis = 2, firstProviderWrite = firstProviderWrite)
+        val database = Room.inMemoryDatabaseBuilder(context, CamTransferDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val runtimeJournal = RoomRuntimeJournal(database)
+        val identity = CameraSessionIdentity(
+            UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 1,
+        )
+        val selected = CameraMediaReference(
+            CameraMediaIdentity(
+                "camera-a", "storage-a", null, "dcim/100_fuji", 0x3801,
+                512 * 1024, "20260815T100000", "DSCF0001.RAF", CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
+            ),
+            CameraMediaLocator(identity.sessionID, 1, 1),
+        )
+        val runtime = CameraDownloadRuntime(runtimeJournal)
+        val batchID = UUID.randomUUID()
+        val job = launch(Dispatchers.Default) {
+            runtime.execute(
+                gateway = object : DownloadMediaGateway {
+                    override val identity = identity
+                    override val capabilities = CameraMediaCapabilities.wifiPtpDefaults()
+                    override suspend fun writeOriginal(media: CameraMediaReference, sink: CameraDownloadSink): Long =
+                        sink.withOutputStream { output ->
+                            val bytes = ByteArray(512 * 1024) { 1 }
+                            output.write(bytes)
+                            bytes.size.toLong()
+                        }
+                    override suspend fun writeCompressed(media: CameraMediaReference, sink: CameraDownloadSink): Long =
+                        writeOriginal(media, sink)
+                },
+                request = DownloadBatchRequest(
+                    batchID = batchID,
+                    origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                    completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                    entitlementLeaseID = "cancel-copy",
+                    items = listOf(DownloadItemRequest(selected, DownloadTransferMode.ORIGINAL)),
+                ),
+                sink = sink(provider),
+            )
+        }
+        firstProviderWrite.await()
+
+        assertTrue(runtime.requestStop(batchID, DownloadStopDisposition.CANCEL))
+        job.cancelAndJoin()
+
+        assertEquals(DownloadBatchJournalState.CANCELLED, runtimeJournal.downloadBatch(batchID)?.state)
+        assertEquals(DownloadItemJournalState.CANCELLED, runtimeJournal.downloadItems(batchID).single().state)
+        assertTrue(provider.deleted)
+        assertFalse(provider.pending)
+        assertEquals(0, provider.output.size())
+        database.close()
     }
 
     private fun sink(
@@ -229,12 +324,18 @@ class MediaStoreDownloadSinkTest {
         private val publishFailure: Throwable? = null,
         private val readFailure: Throwable? = null,
         private val findFailure: Throwable? = null,
+        private val writeDelayMillis: Long = 0,
+        private val firstProviderWrite: CompletableDeferred<Unit>? = null,
     ) : MediaStoreProvider {
         val output = ByteArrayOutputStream()
         var insertedUri: String? = null
+        var pending = false
+        var deleted = false
+        var deleteCount = 0
         override fun insert(intent: DownloadSinkIntent): Uri {
             insertFailure?.let { throw it }
             insertedUri = PROVIDER_URI
+            pending = true
             return Uri.parse(PROVIDER_URI)
         }
         override fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow? {
@@ -245,22 +346,33 @@ class MediaStoreDownloadSinkTest {
         override fun openOutput(uri: String): OutputStream = object : OutputStream() {
             override fun write(b: Int) {
                 copyFailure?.let { throw it }
+                firstProviderWrite?.complete(Unit)
+                if (writeDelayMillis > 0) Thread.sleep(writeDelayMillis)
                 output.write(b)
             }
             override fun write(b: ByteArray, off: Int, len: Int) {
                 copyFailure?.let { throw it }
+                firstProviderWrite?.complete(Unit)
+                if (writeDelayMillis > 0) Thread.sleep(writeDelayMillis)
                 output.write(b, off, len)
             }
         }
         override fun publish(uri: String, displayName: String): Int {
             publishFailure?.let { throw it }
+            pending = false
             return updateCount
         }
         override fun read(uri: String): MediaStoreRow {
             readFailure?.let { throw it }
             return readback
         }
-        override fun deleteIfPending(uri: String?) = Unit
+        override fun deleteIfPending(uri: String?) {
+            if (uri == null || !pending || deleted) return
+            deleted = true
+            pending = false
+            deleteCount += 1
+            output.reset()
+        }
     }
 
     private companion object {

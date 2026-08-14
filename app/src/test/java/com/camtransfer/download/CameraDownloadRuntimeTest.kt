@@ -26,6 +26,7 @@ import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
 import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.io.OutputStream
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -194,6 +195,108 @@ class CameraDownloadRuntimeTest {
         assertTrue(commitPhases.all { it == DownloadCommitJournalPhase.COMPLETED })
         assertNull(journal.findRecoverableBatch())
         assertEquals(DownloadRuntimeState.Completed(batchID), runtime.state.value)
+    }
+
+    @Test
+    fun productionRuntimeBuildsRafAndUnknownBinarySinkIntentsFromRealMedia() = runBlocking {
+        val identity = sessionIdentity()
+        val intents = mutableListOf<DownloadSinkIntent>()
+        val sink = RecordingDownloadSink(mutableListOf(), intents)
+
+        CameraDownloadRuntime(journal, clock = { 100L }).execute(
+            gateway = RecordingDownloadGateway(identity, mutableListOf()),
+            request = DownloadBatchRequest(
+                origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                entitlementLeaseID = "mime-intent",
+                items = listOf(
+                    DownloadItemRequest(media(identity, 1, filename = "DSCF0001.RAF"), DownloadTransferMode.ORIGINAL),
+                    DownloadItemRequest(media(identity, 2, filename = "CAMERA_PAYLOAD.BIN"), DownloadTransferMode.ORIGINAL),
+                ),
+            ),
+            sink = sink,
+        )
+
+        assertEquals("image/x-fuji-raf", intents[0].mimeType)
+        assertEquals("Pictures/CamTransfer", intents[0].relativePath)
+        assertEquals("application/octet-stream", intents[1].mimeType)
+        assertEquals("Download/CamTransfer", intents[1].relativePath)
+    }
+
+    @Test
+    fun terminalSecurityFailureIsNotRecoverableAndRoutesWithoutRecoveryRetention() = runBlocking {
+        val identity = sessionIdentity()
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+
+        val error = runCatching {
+            runtime.execute(
+                gateway = RecordingDownloadGateway(identity, mutableListOf()),
+                request = DownloadBatchRequest(
+                    origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                    completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                    entitlementLeaseID = "terminal-security",
+                    items = listOf(DownloadItemRequest(media(identity, 1), DownloadTransferMode.ORIGINAL)),
+                ),
+                sink = FailingDownloadSink(SecurityException("provider denied")),
+            )
+        }.exceptionOrNull()
+
+        val state = runtime.state.value as DownloadRuntimeState.Failed
+        val batch = requireNotNull(journal.downloadBatch(state.batchID))
+        assertTrue(error is SecurityException)
+        assertFalse(state.recoverable)
+        assertEquals(DownloadBatchJournalState.FAILED_TERMINAL, batch.state)
+        assertTrue(journal.downloadItems(batch.batchID).all { it.state == DownloadItemJournalState.FAILED_TERMINAL })
+        assertNull(journal.findRecoverableBatch())
+        assertEquals(
+            DownloadTerminalRoute.ReturnToGallery,
+            DownloadTerminalOutcomeRouter.route(
+                DownloadBatchOrigin.GALLERY_MANUAL,
+                DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                DownloadTerminalOutcome.FAILED_TERMINAL,
+                transportHealthy = true,
+            ),
+        )
+    }
+
+    @Test
+    fun failureClassifierOnlyKeepsTransientIoAndRecoverableCommitStagesRecoverable() {
+        assertEquals(
+            CameraDownloadFailureDisposition.TERMINAL,
+            CameraDownloadFailureClassifier.classify(SecurityException("denied"), null),
+        )
+        assertEquals(
+            CameraDownloadFailureDisposition.TERMINAL,
+            CameraDownloadFailureClassifier.classify(
+                DownloadStableIdentityMismatchException("stable identity changed"),
+                DownloadCommitJournalPhase.INTENT_PERSISTED,
+            ),
+        )
+        assertEquals(
+            CameraDownloadFailureDisposition.TERMINAL,
+            CameraDownloadFailureClassifier.classify(
+                DownloadCommitException(
+                    DownloadCommitJournalPhase.READBACK_VERIFIED,
+                    "content://media/1",
+                    1,
+                    3,
+                    2,
+                    "content validation failed",
+                ),
+                DownloadCommitJournalPhase.COMMIT_PUBLISHED,
+            ),
+        )
+        assertEquals(
+            CameraDownloadFailureDisposition.RECOVERABLE,
+            CameraDownloadFailureClassifier.classify(IOException("transport reset"), null),
+        )
+        assertEquals(
+            CameraDownloadFailureDisposition.RECOVERABLE,
+            CameraDownloadFailureClassifier.classify(
+                IllegalStateException("process stopped after provider allocation"),
+                DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+            ),
+        )
     }
 
     @Test
@@ -367,6 +470,8 @@ class CameraDownloadRuntimeTest {
         }
 
         assertTrue(result.isFailure)
+        assertEquals(DownloadBatchJournalState.FAILED_TERMINAL, journal.downloadBatch(batchID)?.state)
+        assertNull(journal.findRecoverableBatch())
     }
 
     @Test
@@ -504,6 +609,7 @@ class CameraDownloadRuntimeTest {
         assertEquals(DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, failedCommit.commitStage)
         assertTrue(failedCommit.providerUri?.startsWith("content://media/") == true)
         assertEquals("java.lang.IllegalStateException", failedCommit.errorClass)
+        assertEquals(0, sink.abortCalls)
         journal.persistRuntimeRecovery(
             RuntimeRecoveryJournalRecord(
                 lastStopCause = "PROCESS_DEATH",
@@ -547,10 +653,12 @@ class CameraDownloadRuntimeTest {
 
     private class RecordingDownloadSink(
         private val events: MutableList<String>,
+        private val intents: MutableList<DownloadSinkIntent>? = null,
     ) : DownloadSink {
         override val sinkType = DownloadSinkType.MEDIA_STORE
 
         override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
+            intents?.add(intent)
             events += "allocate:${intent.ordinal}"
             return object : DownloadAllocation {
                 override val stagingDescriptor = "content://pending/${intent.itemID}"
@@ -578,10 +686,22 @@ class CameraDownloadRuntimeTest {
         ): DownloadReconciliation = DownloadReconciliation.Allocate
     }
 
+    private class FailingDownloadSink(private val failure: Throwable) : DownloadSink {
+        override val sinkType = DownloadSinkType.MEDIA_STORE
+        override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation = throw failure
+        override suspend fun reconcile(
+            intent: DownloadSinkIntent,
+            persistedPhase: DownloadCommitJournalPhase,
+            stagingDescriptor: String?,
+            finalUri: String?,
+        ): DownloadReconciliation = DownloadReconciliation.Allocate
+    }
+
     private class CrashAfterPublishSink(private val journal: RoomRuntimeJournal) : DownloadSink {
         override val sinkType = DownloadSinkType.MEDIA_STORE
         var published = false
         var publishCalls = 0
+        var abortCalls = 0
         var lastIntent: DownloadSinkIntent? = null
 
         override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation = object : DownloadAllocation {
@@ -599,7 +719,9 @@ class CameraDownloadRuntimeTest {
                 error("simulated process death after provider publish")
             }
             override suspend fun commit(expectedBytes: Long): DownloadCommitResult = error("split commit required")
-            override suspend fun abort() = Unit
+            override suspend fun abort() {
+                abortCalls += 1
+            }
         }
 
         override suspend fun reconcile(
@@ -628,6 +750,7 @@ class CameraDownloadRuntimeTest {
         identity: CameraSessionIdentity,
         handle: Long,
         strength: CameraMediaIdentityStrength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
+        filename: String = "DSCF%04d.JPG".format(handle),
     ) = CameraMediaReference(
         identity = CameraMediaIdentity(
             cameraID = identity.cameraID,
@@ -637,7 +760,7 @@ class CameraDownloadRuntimeTest {
             format = 0x3801,
             size = 3,
             captureDate = "20260802T100000",
-            filename = "DSCF%04d.JPG".format(handle),
+            filename = filename,
             strength = strength,
         ),
         locator = CameraMediaLocator(identity.sessionID, 1, handle),

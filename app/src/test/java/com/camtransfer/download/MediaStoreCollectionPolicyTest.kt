@@ -28,7 +28,7 @@ class MediaStoreCollectionPolicyTest {
             MediaStoreCollectionPolicy.target("DSCF0003.MOV", "video/quicktime"),
         )
         assertEquals(
-            MediaStoreTarget(MediaStoreCollectionKind.DOWNLOADS, "Download/CamTransfer"),
+            MediaStoreTarget(MediaStoreCollectionKind.IMAGES, "Pictures/CamTransfer"),
             MediaStoreCollectionPolicy.target("DSCF0004.RAF", "application/octet-stream"),
         )
         assertEquals(
@@ -50,6 +50,10 @@ class MediaStoreCollectionPolicyTest {
         assertEquals(
             MediaStoreTarget(MediaStoreCollectionKind.VIDEO, "Movies/CamTransfer"),
             MediaStoreCollectionPolicy.target("DSCF0102.MP4", "application/octet-stream"),
+        )
+        assertEquals(
+            MediaStoreTarget(MediaStoreCollectionKind.DOWNLOADS, "Download/CamTransfer"),
+            MediaStoreCollectionPolicy.target("CAMERA_PAYLOAD.BIN", "application/octet-stream"),
         )
     }
 
