@@ -9,7 +9,8 @@ enum class CatalogCandidateKind {
     EPHEMERAL,
 }
 
-data class CameraCatalogResolution(
+class CameraCatalogResolution internal constructor(
+    internal val owner: Any,
     val query: CameraCatalogQueryIdentity,
     val media: List<CameraMediaReference>,
     val kind: CatalogCandidateKind,

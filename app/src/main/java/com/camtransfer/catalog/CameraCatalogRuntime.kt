@@ -41,6 +41,7 @@ class CameraCatalogRuntime(
     private var session: CameraSessionIdentity? = null
     private var catalogGeneration = 0L
     private var currentQueryID: UUID? = null
+    private val resolutionOwner = Any()
     private val installationOwner = Any()
     private var activeInstallation: RuntimeCameraCatalogInstallation? = null
 
@@ -95,6 +96,7 @@ class CameraCatalogRuntime(
             "transport changed CatalogRuntime-owned query identity"
         }
         val resolution = CameraCatalogResolution(
+            owner = resolutionOwner,
             query = query.identity,
             media = transportSnapshot.media.toList(),
             kind = kind,
@@ -359,12 +361,15 @@ class CameraCatalogRuntime(
     }
 
     private fun validateInstallableResolution(resolution: CameraCatalogResolution) {
+        check(resolution.owner === resolutionOwner && _validatedResolution.value === resolution) {
+            "only this runtime's current validated catalog resolution can be published"
+        }
         check(resolution.kind == CatalogCandidateKind.AUTHORITATIVE) {
             "ephemeral catalog resolutions cannot be installed as Gallery snapshots"
         }
         val current = requireNotNull(session) { "catalog session is not active" }
         check(resolution.query.belongsTo(current)) { "catalog resolution belongs to a stale session" }
-        check(_validatedResolution.value?.query == resolution.query && currentQueryID == resolution.query.queryID) {
+        check(currentQueryID == resolution.query.queryID) {
             "only the current validated catalog resolution can be published"
         }
     }
@@ -373,12 +378,13 @@ class CameraCatalogRuntime(
         resolution: CameraCatalogResolution,
         current: CameraSessionIdentity,
     ) {
+        check(resolution.owner === resolutionOwner && _validatedResolution.value === resolution) {
+            "catalog resolution is foreign, forged, or superseded"
+        }
         require(resolution.query.belongsTo(current)) {
             "catalog resolution belongs to a stale camera session"
         }
-        check(currentQueryID == resolution.query.queryID &&
-            _validatedResolution.value?.query == resolution.query
-        ) {
+        check(currentQueryID == resolution.query.queryID) {
             "catalog resolution was superseded before metadata hydration"
         }
     }

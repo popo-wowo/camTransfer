@@ -55,6 +55,71 @@ class CameraCatalogHydrationTest {
     }
 
     @Test
+    fun copiedResolutionCannotReplaceMediaForHydration() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val resolution = runtime.query(
+            gateway = catalogGateway(session, listOf(placeholder(session, 7))),
+            queryFingerprint = "quick",
+            kind = CatalogCandidateKind.EPHEMERAL,
+        )
+        var reads = 0
+
+        val forged = CameraCatalogResolution(
+            owner = resolution.owner,
+            query = resolution.query,
+            media = listOf(placeholder(session, 9)),
+            kind = resolution.kind,
+        )
+        val failure = runCatching {
+            runtime.hydrateSelectedMedia(
+                gatewayIdentity = session,
+                readObjectInfo = {
+                    reads += 1
+                    CameraObjectDetails("resolved.JPG", 10, format = 0x3801)
+                },
+                resolution = forged,
+                orderedHandles = listOf(9),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertEquals(0, reads)
+    }
+
+    @Test
+    fun foreignAndStaleResolutionObjectsCannotHydrateWhenQueryIdentityValuesMatch() = runBlocking {
+        val session = sessionIdentity()
+        val queryID = UUID.randomUUID()
+        val firstRuntime = CameraCatalogRuntime(queryIDFactory = { queryID })
+        val secondRuntime = CameraCatalogRuntime(queryIDFactory = { queryID })
+        firstRuntime.beginSession(session)
+        secondRuntime.beginSession(session)
+        val gateway = catalogGateway(session, listOf(placeholder(session, 7)))
+        val foreign = firstRuntime.query(gateway, "same", CatalogCandidateKind.EPHEMERAL)
+        val stale = secondRuntime.query(gateway, "same", CatalogCandidateKind.EPHEMERAL)
+        secondRuntime.query(gateway, "same", CatalogCandidateKind.EPHEMERAL)
+        var reads = 0
+
+        listOf(foreign, stale).forEach { resolution ->
+            val failure = runCatching {
+                secondRuntime.hydrateSelectedMedia(
+                    gatewayIdentity = session,
+                    readObjectInfo = {
+                        reads += 1
+                        CameraObjectDetails("resolved.JPG", 10, format = 0x3801)
+                    },
+                    resolution = resolution,
+                    orderedHandles = listOf(7),
+                )
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+        }
+        assertEquals(0, reads)
+    }
+
+    @Test
     fun resolutionSupersededDuringObjectInfoReadsCannotReturnHydratedMedia() = runBlocking {
         val session = sessionIdentity()
         val runtime = CameraCatalogRuntime()

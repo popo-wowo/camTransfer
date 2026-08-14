@@ -93,13 +93,18 @@ internal class PreparedMetadataExpansion private constructor(
     suspend fun cancelAndJoin() = cancelAction()
 
     companion object {
-        fun fromLazyJob(job: Job): PreparedMetadataExpansion = PreparedMetadataExpansion(
-            startAction = {
-                job.start()
-                job
-            },
-            cancelAction = { job.cancelAndJoin() },
-        )
+        fun fromLazyJob(job: Job): PreparedMetadataExpansion {
+            require(!job.isActive && !job.isCompleted && !job.isCancelled) {
+                "metadata expansion job must be lazy and unstarted"
+            }
+            return PreparedMetadataExpansion(
+                startAction = {
+                    check(job.start()) { "metadata expansion job was already started" }
+                    job
+                },
+                cancelAction = { job.cancelAndJoin() },
+            )
+        }
 
         fun testing(onStart: () -> Unit): PreparedMetadataExpansion {
             val job = Job()

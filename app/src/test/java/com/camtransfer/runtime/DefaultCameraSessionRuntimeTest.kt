@@ -85,6 +85,23 @@ class DefaultCameraSessionRuntimeTest {
     fun tearDown() = database.close()
 
     @Test
+    fun preparedMetadataOnlyAcceptsAnUnstartedLazyJob() = runBlocking {
+        val active = kotlinx.coroutines.Job()
+        val completed = kotlinx.coroutines.Job().apply { complete() }
+
+        assertTrue(runCatching { PreparedMetadataExpansion.fromLazyJob(active) }.isFailure)
+        assertTrue(runCatching { PreparedMetadataExpansion.fromLazyJob(completed) }.isFailure)
+
+        var starts = 0
+        val lazy = launch(start = CoroutineStart.LAZY) { starts += 1 }
+        val prepared = PreparedMetadataExpansion.fromLazyJob(lazy)
+        assertEquals(0, starts)
+        prepared.start().join()
+        assertEquals(1, starts)
+        active.cancel()
+    }
+
+    @Test
     fun reducerIgnoresStaleConnectionAndCatalogEvents() {
         val currentSession = sessionIdentity("camera-current", generation = 8)
         val currentExecution = executionSnapshot(currentSession, revision = 2)

@@ -61,6 +61,91 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
+    fun copiedEphemeralResolutionCannotEscalateToAuthoritativeInstallation() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val candidate = runtime.query(gateway, "quick", CatalogCandidateKind.EPHEMERAL)
+
+        val forged = CameraCatalogResolution(
+            owner = candidate.owner,
+            query = candidate.query,
+            media = candidate.media,
+            kind = CatalogCandidateKind.AUTHORITATIVE,
+        )
+        val failure = runCatching { runtime.installGallerySnapshot(forged) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun copiedAuthoritativeResolutionCannotReplaceValidatedMedia() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val resolution = runtime.query(gateway, "all")
+
+        val forged = CameraCatalogResolution(
+            owner = resolution.owner,
+            query = resolution.query,
+            media = listOf(media(session, 2)),
+            kind = resolution.kind,
+        )
+        val failure = runCatching { runtime.installGallerySnapshot(forged) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun anotherRuntimeResolutionCannotInstallWhenQueryIdentityValuesMatch() = runBlocking {
+        val session = sessionIdentity()
+        val queryID = UUID.randomUUID()
+        val firstRuntime = CameraCatalogRuntime(queryIDFactory = { queryID })
+        val secondRuntime = CameraCatalogRuntime(queryIDFactory = { queryID })
+        firstRuntime.beginSession(session)
+        secondRuntime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val foreign = firstRuntime.query(gateway, "same")
+        secondRuntime.query(gateway, "same")
+
+        val failure = runCatching { secondRuntime.installGallerySnapshot(foreign) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertNull(secondRuntime.publishedGallery.value)
+    }
+
+    @Test
+    fun staleResolutionObjectCannotInstallWhenQueryIdentityIsReused() = runBlocking {
+        val session = sessionIdentity()
+        val queryID = UUID.randomUUID()
+        val runtime = CameraCatalogRuntime(queryIDFactory = { queryID })
+        runtime.beginSession(session)
+        val first = runtime.query(
+            FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, listOf(media(session, 1))) },
+            "same",
+        )
+        runtime.query(
+            FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, listOf(media(session, 2))) },
+            "same",
+        )
+
+        val failure = runCatching { runtime.installGallerySnapshot(first) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
     fun ephemeralQueryDoesNotAdvanceInstalledGalleryIdentity() = runBlocking {
         val session = sessionIdentity()
         val runtime = CameraCatalogRuntime()
