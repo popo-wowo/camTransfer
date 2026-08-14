@@ -25,6 +25,7 @@ class BrowseViewModel : ViewModel() {
     private var galleryIntents: CameraGalleryIntentGateway? = null
     private var catalogIdentity: com.camtransfer.runtime.CameraCatalogIdentity? = null
     private var viewportRevision = 0L
+    private var previewDismissInFlight = false
     private var mediaByHandle = emptyMap<Int, com.camtransfer.media.CameraMediaReference>()
     private val thumbnailStore = GalleryThumbnailStore()
     private val previewStore = GalleryPreviewStore()
@@ -143,6 +144,29 @@ class BrowseViewModel : ViewModel() {
         }
     }
 
+    fun dismissPreview(onDismissed: () -> Unit) {
+        val current = galleryIntents
+        if (current == null) {
+            _error.value = "Gallery Runtime is unavailable"
+            return
+        }
+        if (previewDismissInFlight) return
+        previewDismissInFlight = true
+        viewModelScope.launch {
+            try {
+                if (current.exitHd()) {
+                    onDismissed()
+                } else {
+                    _error.value = "Preview dismiss was rejected"
+                }
+            } catch (error: Throwable) {
+                _error.value = error.message ?: error::class.java.simpleName
+            } finally {
+                previewDismissInFlight = false
+            }
+        }
+    }
+
     fun setBrowseMode(mode: GalleryBrowseMode) {
         val previousMode = browseMode.state.value.mode
         browseMode.setMode(mode)
@@ -200,6 +224,7 @@ class BrowseViewModel : ViewModel() {
         galleryIntents = null
         catalogIdentity = null
         viewportRevision = 0L
+        previewDismissInFlight = false
         mediaByHandle = emptyMap()
         _files.value = emptyList()
         _objectInfoByHandle.value = emptyMap()

@@ -680,7 +680,7 @@ class GalleryUiPolicyTest {
         ).first { it.exists() }.readText()
         val cardBlock = source.substring(
             source.indexOf("private fun HighDefinitionPreviewCard("),
-            source.indexOf("private fun hdRawDownloadLabel("),
+            source.indexOf("private fun HdQueueButton("),
         )
         val bottomBarBlock = source.substring(
             source.indexOf("private fun HighDefinitionPreviewBottomBar("),
@@ -693,6 +693,30 @@ class GalleryUiPolicyTest {
         assertTrue(cardBlock.contains("HdQueueButton("))
         assertTrue(bottomBarBlock.contains("onStartDownload"))
         assertTrue(bottomBarBlock.contains("\"下载\""))
+    }
+
+    @Test
+    fun highDefinitionPreviewDoesNotInferOrOfferRawCompanions() {
+        val sessionSource = listOf(
+            File("src/main/java/com/camtransfer/viewmodel/gallery/HighDefinitionPreviewSession.kt"),
+            File("app/src/main/java/com/camtransfer/viewmodel/gallery/HighDefinitionPreviewSession.kt"),
+        ).first { it.exists() }.readText()
+        val screenSource = listOf(
+            File("src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt"),
+        ).first { it.exists() }.readText()
+        val browseSource = listOf(
+            File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+        ).first { it.exists() }.readText()
+
+        assertFalse(sessionSource.contains("val rawFile: CameraFile?"))
+        assertFalse(sessionSource.contains("handle - 1"))
+        assertFalse(sessionSource.contains("RAW_SIDECAR_HANDLE_DISTANCE"))
+        assertFalse(sessionSource.contains("bestRawSidecarFor"))
+        assertFalse(screenSource.contains("onQueueDownloadRaw"))
+        assertFalse(screenSource.contains("hdRawDownloadLabel"))
+        assertFalse(browseSource.contains("onQueueDownloadRaw"))
     }
 
     @Test
@@ -1274,6 +1298,21 @@ class GalleryUiPolicyTest {
 
         assertTrue(previewDialogCall.contains("canChangeTransferMode = canChangeTransferMode"))
         assertTrue(previewDialogCall.contains("onPreferenceChanged = onPreferenceChanged"))
+    }
+
+    @Test
+    fun previewDismissRoutesThroughViewModelRuntimeExitBeforeClosingUi() {
+        val source = listOf(
+            File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+        ).first { it.exists() }.readText()
+        val previewDialogCall = source.substring(
+            source.indexOf("PhotoPreviewDialog("),
+            source.indexOf("        )\n    }\n\n    Scaffold("),
+        )
+
+        assertTrue(previewDialogCall.contains("onDismiss = { viewModel.dismissPreview { previewFile = null } }"))
+        assertFalse(previewDialogCall.contains("onDismiss = { previewFile = null }"))
     }
 
     @Test

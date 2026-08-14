@@ -7,7 +7,6 @@ import java.time.format.DateTimeFormatter
 
 data class HighDefinitionPreviewItem(
     val previewFile: CameraFile,
-    val rawFile: CameraFile?,
 )
 
 data class HighDefinitionPreviewSession(
@@ -144,29 +143,15 @@ internal object HighDefinitionPreviewSessionPolicy {
     fun previewItemsForDate(
         files: List<CameraFile>,
         activeDate: LocalDate,
-    ): List<HighDefinitionPreviewItem> {
-        val sameDateFiles = files.filter { file ->
-            !file.info.isFolder && captureDate(file) == activeDate
-        }
-        val ambiguousItems = ambiguousHeifRawItems(sameDateFiles)
-        val ambiguousHandles = ambiguousItems.flatMap { item ->
-            listOfNotNull(item.previewFile.info.handle, item.rawFile?.info?.handle)
-        }.toSet()
-        val rawFiles = sameDateFiles
-            .filterNot { it.info.handle in ambiguousHandles }
-            .filter(::isRawSidecar)
-        val resolvedItems = sameDateFiles
-            .filterNot { it.info.handle in ambiguousHandles }
-            .filter(::isDisplayPreviewFile)
-            .map { previewFile ->
-                HighDefinitionPreviewItem(
-                    previewFile = previewFile,
-                    rawFile = bestRawSidecarFor(previewFile, rawFiles),
-                )
+    ): List<HighDefinitionPreviewItem> =
+        files.asSequence()
+            .filter { file ->
+                !file.info.isFolder &&
+                    captureDate(file) == activeDate &&
+                    isDisplayPreviewFile(file)
             }
-        return (ambiguousItems + resolvedItems)
-            .distinctBy { it.previewFile.info.handle }
-    }
+            .map(::HighDefinitionPreviewItem)
+            .toList()
 
     fun availableDates(files: List<CameraFile>): List<LocalDate> =
         files.asSequence()
@@ -204,81 +189,7 @@ internal object HighDefinitionPreviewSessionPolicy {
             CameraFileFormatHint.HEIF in file.formatHints ||
             CameraFileFormatHint.EXTENDED_STILL_CANDIDATE in file.formatHints
 
-    private fun ambiguousHeifRawItems(files: List<CameraFile>): List<HighDefinitionPreviewItem> {
-        val ambiguous = files
-            .filter(::isAmbiguousHeifRawPlaceholder)
-            .sortedByDescending { it.info.handle }
-        if (ambiguous.isEmpty()) return emptyList()
-        val byHandle = ambiguous.associateBy { it.info.handle }
-        val used = mutableSetOf<Int>()
-        val items = mutableListOf<HighDefinitionPreviewItem>()
-        for (file in ambiguous) {
-            val handle = file.info.handle
-            if (handle in used) continue
-            val rawFile = byHandle[handle - 1]?.takeIf { (handle - it.info.handle) <= RAW_SIDECAR_HANDLE_DISTANCE }
-            if (rawFile != null) {
-                used += handle
-                used += rawFile.info.handle
-                items += HighDefinitionPreviewItem(
-                    previewFile = file.asAmbiguousPreviewCandidate(),
-                    rawFile = rawFile.asAmbiguousRawCandidate(),
-                )
-            } else {
-                used += handle
-                items += HighDefinitionPreviewItem(previewFile = file.asAmbiguousPreviewCandidate(), rawFile = null)
-            }
-        }
-        return items
-    }
-
-    private fun CameraFile.asAmbiguousPreviewCandidate(): CameraFile =
-        copy(formatHints = setOf(CameraFileFormatHint.HEIF))
-
-    private fun CameraFile.asAmbiguousRawCandidate(): CameraFile =
-        copy(formatHints = setOf(CameraFileFormatHint.RAW))
-
-    private fun isAmbiguousHeifRawPlaceholder(file: CameraFile): Boolean =
-            !file.info.isJpeg &&
-            !file.info.isHeif &&
-            !file.info.isRaw &&
-            CameraFileFormatHint.EXTENDED_STILL_CANDIDATE in file.formatHints
-
-    private fun isRawSidecar(file: CameraFile): Boolean =
-        file.info.isRaw ||
-            (
-                (
-                    CameraFileFormatHint.RAW in file.formatHints ||
-                        CameraFileFormatHint.EXTENDED_STILL_CANDIDATE in file.formatHints
-                    ) &&
-                    CameraFileFormatHint.JPG !in file.formatHints &&
-                    CameraFileFormatHint.HEIF !in file.formatHints
-                )
-
     private fun isDateSelectablePlaceholder(file: CameraFile): Boolean =
         !file.info.isVideo &&
             CameraFileFormatHint.VIDEO !in file.formatHints
-
-    private fun bestRawSidecarFor(
-        previewFile: CameraFile,
-        rawFiles: List<CameraFile>,
-    ): CameraFile? {
-        val previewStem = filenameStem(previewFile)
-        val sameStem = if (previewStem != null) {
-            rawFiles.firstOrNull { filenameStem(it) == previewStem }
-        } else {
-            null
-        }
-        return sameStem ?: rawFiles
-            .filter { captureDate(it) == captureDate(previewFile) }
-            .minByOrNull { kotlin.math.abs(it.info.handle - previewFile.info.handle) }
-            ?.takeIf { kotlin.math.abs(it.info.handle - previewFile.info.handle) <= RAW_SIDECAR_HANDLE_DISTANCE }
-    }
-
-    private fun filenameStem(file: CameraFile): String? {
-        val filename = file.info.filename
-        if (!filename.contains('.')) return null
-        return filename.substringBeforeLast('.').takeIf { it.isNotBlank() }
-    }
-
-    private const val RAW_SIDECAR_HANDLE_DISTANCE = 3
 }

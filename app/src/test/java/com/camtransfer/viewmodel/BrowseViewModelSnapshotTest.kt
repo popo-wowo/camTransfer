@@ -98,6 +98,54 @@ class BrowseViewModelSnapshotTest {
     }
 
     @Test
+    fun previewDismissClosesUiOnlyAfterRuntimeExitIsAccepted() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents()
+        val viewModel = BrowseViewModel()
+        var dismissed = false
+        viewModel.attach(presentation, intents)
+
+        viewModel.dismissPreview { dismissed = true }
+
+        assertFalse(dismissed)
+        advanceUntilIdle()
+        assertEquals(1, intents.exitCalls)
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun rejectedPreviewDismissKeepsUiOpenAndPublishesError() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents(exitAccepted = false)
+        val viewModel = BrowseViewModel()
+        var dismissed = false
+        viewModel.attach(presentation, intents)
+
+        viewModel.dismissPreview { dismissed = true }
+        advanceUntilIdle()
+
+        assertEquals(1, intents.exitCalls)
+        assertFalse(dismissed)
+        assertEquals("Preview dismiss was rejected", viewModel.error.value)
+    }
+
+    @Test
+    fun failedPreviewDismissKeepsUiOpenAndPublishesCause() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents(exitFailure = IllegalStateException("exit failed"))
+        val viewModel = BrowseViewModel()
+        var dismissed = false
+        viewModel.attach(presentation, intents)
+
+        viewModel.dismissPreview { dismissed = true }
+        advanceUntilIdle()
+
+        assertEquals(1, intents.exitCalls)
+        assertFalse(dismissed)
+        assertEquals("exit failed", viewModel.error.value)
+    }
+
+    @Test
     fun rejectedHdExitRestoresPreviousBrowseMode() = runTest(dispatcher) {
         val (presentation, _) = presentation()
         val intents = RecordingGalleryIntents(exitAccepted = false)
@@ -176,9 +224,11 @@ class BrowseViewModelSnapshotTest {
         private val viewportAccepted: Boolean = true,
         private val hdAccepted: Boolean = true,
         private val exitAccepted: Boolean = true,
+        private val exitFailure: Throwable? = null,
     ) : CameraGalleryIntentGateway {
         var viewportHandles = emptyList<Long>()
         var viewportRevision = 0L
+        var exitCalls = 0
 
         override suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean {
             viewportHandles = handles
@@ -187,7 +237,11 @@ class BrowseViewModelSnapshotTest {
         }
 
         override suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode): Boolean = hdAccepted
-        override suspend fun exitHd(): Boolean = exitAccepted
+        override suspend fun exitHd(): Boolean {
+            exitCalls += 1
+            exitFailure?.let { throw it }
+            return exitAccepted
+        }
     }
 
     private fun presentation(): Pair<CameraGalleryPresentation, CameraMediaReference> {

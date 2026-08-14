@@ -3,6 +3,7 @@ package com.camtransfer.gallery
 import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.media.CameraMediaIdentity
 import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
@@ -11,6 +12,7 @@ import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -136,6 +138,60 @@ class CameraGallerySessionTest {
 
         assertEquals(setOf(1L), fixture.gallery.thumbnailPipelineState.value.cache.keys)
         assertEquals(listOf("thumbnail:1"), fixture.gateway.calls)
+    }
+
+    @Test
+    fun metadataRevisionAutomaticallyRetransformsLatestViewportWithoutCameraReread() = runBlocking {
+        val session = CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = CameraTransportKind.WIFI_PTP,
+            generation = 1,
+        )
+        val initialMedia = media(session).copy(
+            displayMetadata = CameraMediaDisplayMetadata(orientation = 1),
+        )
+        val initial = CameraGallerySnapshot(
+            identity = CameraCatalogIdentity(
+                cameraID = session.cameraID,
+                sessionID = session.sessionID,
+                catalogGeneration = 1,
+                snapshotID = UUID.randomUUID(),
+            ),
+            media = listOf(initialMedia),
+        )
+        val gateway = FakeGalleryGateway(session)
+        val transforms = AtomicInteger()
+        val gallery = CameraGallerySession(
+            snapshot = initial,
+            gateway = gateway,
+            isCurrentCatalog = { it == initial.identity },
+            requestDisconnect = {},
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+                displayTransformer = { decoded, _, _, _ ->
+                    transforms.incrementAndGet()
+                    decoded
+                },
+            ),
+        )
+        gallery.submitThumbnailViewport(listOf(initialMedia))
+        eventually { gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation == 1 }
+        val replacementMedia = initialMedia.copy(
+            displayMetadata = CameraMediaDisplayMetadata(orientation = 2),
+        )
+        val replacement = initial.copy(
+            media = listOf(replacementMedia),
+            metadataRevision = 1,
+        )
+
+        assertTrue(gallery.publishSnapshot(replacement))
+        eventually { gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation == 2 }
+
+        assertEquals(2, transforms.get())
+        assertEquals(listOf("thumbnail:1"), gateway.calls)
+        gallery.cancelMediaPipelines()
     }
 
     private suspend fun eventually(condition: () -> Boolean) {

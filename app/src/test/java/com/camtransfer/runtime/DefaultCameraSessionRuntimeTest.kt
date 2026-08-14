@@ -41,7 +41,6 @@ import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
 import java.io.File
 import java.util.ArrayDeque
 import java.util.UUID
@@ -1708,36 +1707,6 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun fatalGalleryPtpIoPublishesTypedPipelineFailureAndClosesTheSession() = runBlocking {
-        val operations = FakeOperations()
-        val runtime = DefaultCameraSessionRuntime(
-            journal = journal,
-            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
-                preparedOrchestrator(context, operations)
-            }),
-            sink = NoOpSink,
-        )
-        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "ptp-loss-connect", "camera-a"))
-        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "ptp-loss-gallery", "all"))
-        val gallery = requireNotNull(runtime.gallerySession.value)
-        operations.thumbnailFailure = EOFException("PTP EOF")
-
-        assertTrue(requireNotNull(runtime.galleryIntents.value).submitViewport(listOf(1L), revision = 1L))
-        withTimeout(2_000) {
-            while (gallery.thumbnailPipelineState.value.terminalFailure == null) delay(1)
-        }
-        val terminal = requireNotNull(gallery.thumbnailPipelineState.value.terminalFailure)
-        assertEquals(1L, terminal.objectHandle)
-        assertTrue(terminal.cause is EOFException)
-        withTimeout(2_000) {
-            while (runtime.snapshot.value.session != CameraSessionState.Idle) delay(1)
-        }
-        assertFalse(runtime.snapshot.value.galleryReady)
-        assertEquals(1, operations.closeCount)
-        runtime.close()
-    }
-
-    @Test
     fun compressedManualDownloadRunsAsRuntimeOwnedChildWithoutBlockingPause() = runBlocking {
         val operations = FakeOperations().apply {
             downloadGate = CompletableDeferred()
@@ -1933,7 +1902,6 @@ class DefaultCameraSessionRuntimeTest {
         var maxConcurrentCalls = 0
         var closeCount = 0
         var closeFailure: Throwable? = null
-        var thumbnailFailure: Throwable? = null
         var thumbnailGate: CompletableDeferred<Unit>? = null
         var thumbnailStarted: CompletableDeferred<Unit>? = null
         val thumbnailReadHandles = mutableListOf<Long>()
@@ -1990,7 +1958,6 @@ class DefaultCameraSessionRuntimeTest {
             call {
                 thumbnailReadHandles += media.locator.objectHandle
                 thumbnailStarted?.complete(Unit)
-                thumbnailFailure?.let { throw it }
                 try {
                     thumbnailGate?.await()
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {

@@ -72,8 +72,6 @@ fun HighDefinitionPreviewScreen(
     onVisibleHandlesChanged: (List<Int>) -> Unit,
     onQueueDownload: (CameraFile) -> Unit,
     onCancelQueuedDownload: (CameraFile) -> Unit,
-    onQueueDownloadRaw: (CameraFile) -> Unit,
-    onCancelQueuedRawDownload: (CameraFile) -> Unit,
     onStartDownload: () -> Unit,
 ) {
     var fullScreenFile by remember { mutableStateOf<CameraFile?>(null) }
@@ -86,10 +84,8 @@ fun HighDefinitionPreviewScreen(
         loadedPreviewHandles.count { it in activeHandles }
     }
     val downloadCount = remember(items, downloadStates) {
-        items.sumOf { item ->
-            listOfNotNull(item.previewFile, item.rawFile).count { file ->
-                GalleryDownloadUiPolicy.isQueuedOrActive(downloadStates[file.info.handle])
-            }
+        items.count { item ->
+            GalleryDownloadUiPolicy.isQueuedOrActive(downloadStates[item.previewFile.info.handle])
         }
     }
     val visibleHandles by remember {
@@ -165,7 +161,6 @@ fun HighDefinitionPreviewScreen(
                     isFailed = handle in failedPreviewHandles,
                     wasLoaded = handle in loadedPreviewHandles,
                     downloadState = downloadStates[handle],
-                    rawDownloadState = item.rawFile?.let { rawFile -> downloadStates[rawFile.info.handle] },
                     onOpenFullscreen = {
                         if (previewImages[handle] != null) {
                             fullScreenFile = file
@@ -173,12 +168,6 @@ fun HighDefinitionPreviewScreen(
                     },
                     onQueueDownload = { onQueueDownload(file) },
                     onCancelQueuedDownload = { onCancelQueuedDownload(file) },
-                    onDownloadRaw = item.rawFile?.let { rawFile ->
-                        { onQueueDownloadRaw(rawFile) }
-                    },
-                    onCancelQueuedRawDownload = item.rawFile?.let { rawFile ->
-                        { onCancelQueuedRawDownload(rawFile) }
-                    },
                 )
             }
         }
@@ -223,12 +212,9 @@ private fun HighDefinitionPreviewCard(
     isFailed: Boolean,
     wasLoaded: Boolean,
     downloadState: TransferState?,
-    rawDownloadState: TransferState?,
     onOpenFullscreen: () -> Unit,
     onQueueDownload: () -> Unit,
     onCancelQueuedDownload: () -> Unit,
-    onDownloadRaw: (() -> Unit)?,
-    onCancelQueuedRawDownload: (() -> Unit)?,
 ) {
     val file = item.previewFile
     val imageAspectRatio = remember(file.info) {
@@ -277,28 +263,12 @@ private fun HighDefinitionPreviewCard(
             hasPreviewImage = hasPreviewImage,
             state = downloadState,
         )
-        val canDownloadRaw = GalleryDownloadUiPolicy.canDownloadFromHighDefinitionPreview(
-            hasPreviewImage = hasPreviewImage,
-            state = rawDownloadState,
-        )
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            onDownloadRaw?.let { downloadRaw ->
-                HdQueueButton(
-                    label = hdRawDownloadLabel(hasPreviewImage, rawDownloadState),
-                    enabled = canDownloadRaw,
-                    queued = rawDownloadState == TransferState.PENDING,
-                    onClick = if (rawDownloadState == TransferState.PENDING) {
-                        onCancelQueuedRawDownload ?: downloadRaw
-                    } else {
-                        downloadRaw
-                    },
-                )
-            }
             HdQueueButton(
                 label = hdPreviewDownloadLabel(hasPreviewImage, downloadState),
                 enabled = canDownloadPreview,
@@ -341,21 +311,6 @@ private fun hdPreviewDownloadLabel(
             null -> "加入"
             TransferState.ERROR -> "重试加入"
             TransferState.PENDING -> "已加入"
-            else -> GalleryPreviewActionBarPolicy.downloadLabel(state)
-        }
-    }
-
-private fun hdRawDownloadLabel(
-    hasPreviewImage: Boolean,
-    state: TransferState?,
-): String =
-    if (!hasPreviewImage) {
-        "加载后 RAW"
-    } else {
-        when (state) {
-            null -> "加入 RAW"
-            TransferState.ERROR -> "重试 RAW"
-            TransferState.PENDING -> "RAW 已加入"
             else -> GalleryPreviewActionBarPolicy.downloadLabel(state)
         }
     }

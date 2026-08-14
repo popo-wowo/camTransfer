@@ -40,6 +40,7 @@ internal class CameraGallerySession(
     private var mode = CameraGalleryMode.THUMBNAILS
     val currentMode: CameraGalleryMode get() = mode
 
+    @Volatile
     private var latestThumbnailViewport: List<CameraMediaReference> = emptyList()
     private val thumbnailPipeline = CameraGalleryThumbnailPipeline(
         gateway = object : GalleryMediaGateway {
@@ -144,13 +145,32 @@ internal class CameraGallerySession(
     }
 
     fun publishSnapshot(next: CameraGallerySnapshot): Boolean {
-        val current = snapshot.identity
+        val previous = snapshot
+        val current = previous.identity
         if (next.identity.cameraID != current.cameraID ||
             next.identity.sessionID != current.sessionID ||
             next.identity.catalogGeneration != current.catalogGeneration ||
-            next.metadataRevision <= snapshot.metadataRevision
+            next.metadataRevision <= previous.metadataRevision
         ) return false
+        val previousViewport = latestThumbnailViewport
+        val nextByHandle = next.media.associateBy { it.locator.objectHandle }
+        val refreshedViewport = previousViewport.mapNotNull { item ->
+            nextByHandle[item.locator.objectHandle]
+        }
+        val preservesViewport = refreshedViewport.size == previousViewport.size
+        val displayMetadataChanged = preservesViewport && previousViewport.indices.any { index ->
+            previousViewport[index].displayMetadata != refreshedViewport[index].displayMetadata
+        }
         _currentSnapshot.value = next
+        if (preservesViewport) latestThumbnailViewport = refreshedViewport
+        if (mode == CameraGalleryMode.THUMBNAILS && displayMetadataChanged) {
+            scope.launch {
+                thumbnailPipeline.submitViewport(
+                    CameraGalleryThumbnailFence(gateway.identity, next.identity),
+                    refreshedViewport,
+                )
+            }
+        }
         return true
     }
 

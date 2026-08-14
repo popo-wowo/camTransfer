@@ -494,7 +494,7 @@ fun BrowseScreen(
             previewImages = runtimeDecodedPreviews,
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = canChangeTransferMode,
-            onDismiss = { previewFile = null },
+            onDismiss = { viewModel.dismissPreview { previewFile = null } },
             onPreviewVisible = { handles ->
                 viewModel.loadPreviewThumbnails(handles)
             },
@@ -608,16 +608,6 @@ fun BrowseScreen(
                             }
                         },
                         onCancelQueuedDownload = { file ->
-                            if (downloadStates[file.info.handle] == TransferState.PENDING) {
-                                onCancelQueuedDownloads(listOf(file))
-                            }
-                        },
-                        onQueueDownloadRaw = { file ->
-                            if (GalleryDownloadUiPolicy.canSelect(downloadStates[file.info.handle])) {
-                                onQueueDownloadSelected(listOf(file))
-                            }
-                        },
-                        onCancelQueuedRawDownload = { file ->
                             if (downloadStates[file.info.handle] == TransferState.PENDING) {
                                 onCancelQueuedDownloads(listOf(file))
                             }
