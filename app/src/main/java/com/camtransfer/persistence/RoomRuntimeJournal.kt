@@ -143,6 +143,16 @@ class RoomRuntimeJournal(
         updatedAtEpochMillis = updatedAtEpochMillis,
     ) == 1
 
+    override suspend fun beginDownloadBatchRecoveryAttempt(
+        batchID: UUID,
+        expectedStateVersion: Long,
+        updatedAtEpochMillis: Long,
+    ): Boolean = downloadDao.beginRecoveryAttempt(
+        batchID = batchID.toString(),
+        expectedStateVersion = expectedStateVersion,
+        updatedAtEpochMillis = updatedAtEpochMillis,
+    ) == 1
+
     override suspend fun downloadBatch(batchID: UUID): DownloadBatchJournalRecord? =
         downloadDao.findBatch(batchID.toString())?.toRecord()
 
@@ -213,7 +223,8 @@ class RoomRuntimeJournal(
     private fun DownloadBatchJournalRecord.toEntity(): DownloadBatchEntity = DownloadBatchEntity(
         batchID = batchID.toString(),
         cameraID = cameraID,
-        origin = origin,
+        origin = rootOrigin,
+        attemptKind = attemptKind,
         completionPolicy = completionPolicy,
         entitlementLeaseID = entitlementLeaseID,
         state = state.name,
@@ -226,7 +237,8 @@ class RoomRuntimeJournal(
         DownloadBatchJournalRecord(
             batchID = UUID.fromString(batchID),
             cameraID = cameraID,
-            origin = origin,
+            rootOrigin = origin,
+            attemptKind = attemptKind,
             completionPolicy = completionPolicy,
             entitlementLeaseID = entitlementLeaseID,
             state = DownloadBatchJournalState.valueOf(state),

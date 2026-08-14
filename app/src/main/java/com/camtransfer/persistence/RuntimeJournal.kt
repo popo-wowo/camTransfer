@@ -42,14 +42,17 @@ enum class DownloadItemJournalState {
 data class DownloadBatchJournalRecord(
     val batchID: UUID,
     val cameraID: String,
-    val origin: String,
+    val rootOrigin: String,
+    val attemptKind: String = "NORMAL",
     val completionPolicy: String,
     val entitlementLeaseID: String,
     val state: DownloadBatchJournalState,
     val stateVersion: Long,
     val createdAtEpochMillis: Long,
     val updatedAtEpochMillis: Long,
-)
+) {
+    val origin: String get() = rootOrigin
+}
 
 data class DownloadItemJournalRecord(
     val itemID: UUID,
@@ -117,6 +120,12 @@ interface RuntimeJournal {
         batchID: UUID,
         expectedStateVersion: Long,
         newState: DownloadBatchJournalState,
+        updatedAtEpochMillis: Long,
+    ): Boolean
+
+    suspend fun beginDownloadBatchRecoveryAttempt(
+        batchID: UUID,
+        expectedStateVersion: Long,
         updatedAtEpochMillis: Long,
     ): Boolean
 

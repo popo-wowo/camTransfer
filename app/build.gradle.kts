@@ -44,6 +44,9 @@ android {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
     }
+    sourceSets.getByName("test").assets.srcDir("schemas")
+    // Robolectric resolves MigrationTestHelper schemas from the debug AssetManager.
+    sourceSets.getByName("debug").assets.srcDir("schemas")
 }
 
 ksp {

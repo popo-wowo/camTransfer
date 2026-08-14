@@ -49,6 +49,22 @@ interface DownloadJournalDao {
         updatedAtEpochMillis: Long,
     ): Int
 
+    @Query(
+        """
+        UPDATE download_batch
+        SET attemptKind = 'RECOVERY',
+            state = 'RECOVERING',
+            stateVersion = stateVersion + 1,
+            updatedAtEpochMillis = :updatedAtEpochMillis
+        WHERE batchID = :batchID AND stateVersion = :expectedStateVersion
+        """,
+    )
+    suspend fun beginRecoveryAttempt(
+        batchID: String,
+        expectedStateVersion: Long,
+        updatedAtEpochMillis: Long,
+    ): Int
+
     @Query("SELECT * FROM download_item WHERE itemID = :itemID LIMIT 1")
     suspend fun findItem(itemID: String): DownloadItemEntity?
 

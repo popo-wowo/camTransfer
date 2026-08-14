@@ -20,7 +20,7 @@ import com.camtransfer.persistence.entity.RuntimeCommandEntity
         DownloadCommitEntity::class,
         DownloadedMediaEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class CamTransferDatabase : RoomDatabase() {
@@ -32,6 +32,14 @@ abstract class CamTransferDatabase : RoomDatabase() {
             override fun migrate(database: SupportSQLiteDatabase) {
                 database.execSQL(
                     "ALTER TABLE download_item ADD COLUMN transferMode TEXT NOT NULL DEFAULT 'ORIGINAL'",
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "ALTER TABLE download_batch ADD COLUMN attemptKind TEXT NOT NULL DEFAULT 'NORMAL'",
                 )
             }
         }

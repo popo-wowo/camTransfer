@@ -15,6 +15,7 @@ import com.camtransfer.persistence.DownloadCommitJournalPhase
 import com.camtransfer.persistence.DownloadItemJournalState
 import com.camtransfer.persistence.RoomRuntimeJournal
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraSessionFence
 import com.camtransfer.runtime.CameraTransportKind
 import java.io.OutputStream
 import java.util.UUID
@@ -110,6 +111,260 @@ class CameraDownloadRuntimeTest {
         )
 
         assertEquals("COMPRESSED", journal.downloadItems(batchID).single().transferMode)
+    }
+
+    @Test
+    fun unifiedSubmissionPersistsRootOriginAndAttemptKind() = runBlocking {
+        val identity = sessionIdentity()
+        val selected = media(identity, 1)
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+        val submission = CameraDownloadSubmission(
+            submissionID = UUID.randomUUID(),
+            rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            completionPolicy = DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
+            entitlementLeaseID = "quick-lease",
+        )
+
+        val batchID = runtime.submit(
+            gateway = RecordingDownloadGateway(identity, mutableListOf()),
+            submission = submission,
+            hydratedMedia = listOf(selected),
+            sink = RecordingDownloadSink(mutableListOf()),
+        )
+
+        val persisted = requireNotNull(journal.downloadBatch(batchID))
+        assertEquals(DownloadBatchOrigin.QUICK_DOWNLOAD.name, persisted.rootOrigin)
+        assertEquals(DownloadAttemptKind.NORMAL.name, persisted.attemptKind)
+        assertEquals("quick-lease", persisted.entitlementLeaseID)
+    }
+
+    @Test
+    fun normalSubmissionPreflightDoesNotDeleteRecoverableEvidence() = runBlocking {
+        val identity = sessionIdentity()
+        val selected = media(identity, 1)
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+        val firstBatchID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            com.camtransfer.persistence.DownloadBatchJournalRecord(
+                batchID = firstBatchID,
+                cameraID = identity.cameraID,
+                rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL.name,
+                attemptKind = DownloadAttemptKind.NORMAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "old-lease",
+                state = com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                com.camtransfer.persistence.DownloadItemJournalRecord(
+                    itemID = UUID.randomUUID(),
+                    batchID = firstBatchID,
+                    ordinal = 0,
+                    batchMediaKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(selected.identity)),
+                    stableMediaKey = DownloadRecoveryPolicy.stableMediaKey(selected.identity),
+                    identityStrength = selected.identity.strength.name,
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = selected.identity.size,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        val submission = CameraDownloadSubmission(
+            submissionID = UUID.randomUUID(),
+            rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            completionPolicy = DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
+        )
+
+        val admission = runtime.preflight(submission)
+
+        assertEquals(DownloadSubmissionAdmission.RecoverableBatchExists(firstBatchID), admission)
+        assertEquals(firstBatchID, journal.findRecoverableBatch()?.batchID)
+    }
+
+    @Test
+    fun recoveryRequiresPersistedBatchTarget() {
+        val identity = sessionIdentity()
+        val selected = media(identity, 1)
+
+        val result = runCatching {
+            CameraDownloadSubmission(
+                submissionID = UUID.randomUUID(),
+                rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+                attemptKind = DownloadAttemptKind.RECOVERY,
+                requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
+            )
+        }
+
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun recoveryRejectsFallbackWhoseHydratedStableIdentityDoesNotMatch() = runBlocking {
+        val originalIdentity = sessionIdentity()
+        val recoveredIdentity = sessionIdentity().copy(cameraID = originalIdentity.cameraID)
+        val original = media(originalIdentity, 1)
+        val wrongHydrated = media(recoveredIdentity, 2).copy(
+            identity = media(recoveredIdentity, 2).identity.copy(
+                filename = original.identity.filename,
+                size = original.identity.size + 1,
+            ),
+        )
+        val batchID = UUID.randomUUID()
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+        runtime.execute(
+            gateway = RecordingDownloadGateway(originalIdentity, mutableListOf()),
+            request = DownloadBatchRequest(
+                batchID = batchID,
+                origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                entitlementLeaseID = "lease",
+                items = listOf(DownloadItemRequest(original, DownloadTransferMode.ORIGINAL)),
+            ),
+            sink = RecordingDownloadSink(mutableListOf()),
+        )
+        val completed = requireNotNull(journal.downloadBatch(batchID))
+        journal.compareAndSetDownloadBatchState(
+            batchID,
+            completed.stateVersion,
+            com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE,
+            200,
+        )
+
+        val result = runCatching {
+            runtime.resume(
+                gateway = RecordingDownloadGateway(recoveredIdentity, mutableListOf()),
+                batch = requireNotNull(journal.downloadBatch(batchID)),
+                mediaByStableKey = mapOf(
+                    requireNotNull(DownloadRecoveryPolicy.stableMediaKey(original.identity)) to wrongHydrated,
+                ),
+                sink = RecordingDownloadSink(mutableListOf()),
+            )
+        }
+
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun recoverySubmissionPersistsRecoveryAttemptOnExistingBatch() = runBlocking {
+        val oldIdentity = sessionIdentity()
+        val newIdentity = sessionIdentity().copy(cameraID = oldIdentity.cameraID)
+        val oldMedia = media(oldIdentity, 1)
+        val hydrated = oldMedia.copy(locator = oldMedia.locator.copy(sessionID = newIdentity.sessionID))
+        val stableKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(oldMedia.identity))
+        val batchID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            com.camtransfer.persistence.DownloadBatchJournalRecord(
+                batchID = batchID,
+                cameraID = oldIdentity.cameraID,
+                rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL.name,
+                attemptKind = DownloadAttemptKind.NORMAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "recovery-lease",
+                state = com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                com.camtransfer.persistence.DownloadItemJournalRecord(
+                    itemID = UUID.randomUUID(),
+                    batchID = batchID,
+                    ordinal = 0,
+                    batchMediaKey = stableKey,
+                    stableMediaKey = stableKey,
+                    identityStrength = oldMedia.identity.strength.name,
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = oldMedia.identity.size,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+        val submission = CameraDownloadSubmission(
+            submissionID = UUID.randomUUID(),
+            rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+            attemptKind = DownloadAttemptKind.RECOVERY,
+            requests = listOf(StableCameraDownloadRequest(oldMedia.identity, DownloadTransferMode.ORIGINAL)),
+            completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+            target = CameraDownloadTarget.CameraSessionTarget(
+                fence = CameraSessionFence.from(newIdentity),
+                persistedBatchID = batchID,
+            ),
+            entitlementLeaseID = "recovery-lease",
+        )
+
+        runtime.submit(
+            gateway = RecordingDownloadGateway(newIdentity, mutableListOf()),
+            submission = submission,
+            hydratedMedia = listOf(hydrated),
+            sink = RecordingDownloadSink(mutableListOf()),
+        )
+
+        assertEquals(DownloadAttemptKind.RECOVERY.name, journal.downloadBatch(batchID)?.attemptKind)
+    }
+
+    @Test
+    fun terminalOutcomeRouterCoversPolicyOverridesAndRecoveryRetention() {
+        val recoveryOutcomes = setOf(
+            DownloadTerminalOutcome.PAUSED,
+            DownloadTerminalOutcome.FAILED_RECOVERABLE,
+            DownloadTerminalOutcome.SYSTEM_STOPPED,
+        )
+        DownloadTerminalOutcome.entries.forEach { outcome ->
+            val keepExpected = if (outcome in recoveryOutcomes) {
+                DownloadTerminalRoute.PreserveRecovery
+            } else {
+                DownloadTerminalRoute.ReturnToGallery
+            }
+            val disconnectExpected = when {
+                outcome in recoveryOutcomes -> DownloadTerminalRoute.PreserveRecovery
+                outcome == DownloadTerminalOutcome.USER_CANCELLED -> DownloadTerminalRoute.ReturnToGallery
+                else -> DownloadTerminalRoute.DisconnectToHome
+            }
+            assertEquals(
+                "keep outcome=$outcome",
+                keepExpected,
+                DownloadTerminalOutcomeRouter.route(
+                    DownloadBatchOrigin.GALLERY_MANUAL,
+                    DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                    outcome,
+                    transportHealthy = true,
+                ),
+            )
+            assertEquals(
+                "disconnect outcome=$outcome",
+                disconnectExpected,
+                DownloadTerminalOutcomeRouter.route(
+                    DownloadBatchOrigin.QUICK_DOWNLOAD,
+                    DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
+                    outcome,
+                    transportHealthy = true,
+                ),
+            )
+        }
+        assertEquals(
+            DownloadTerminalRoute.DisconnectToHome,
+            DownloadTerminalOutcomeRouter.route(
+                DownloadBatchOrigin.QUICK_DOWNLOAD,
+                DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                DownloadTerminalOutcome.USER_CANCELLED,
+                transportHealthy = false,
+            ),
+        )
     }
 
     private class RecordingDownloadGateway(

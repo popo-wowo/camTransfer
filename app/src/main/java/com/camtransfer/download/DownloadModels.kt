@@ -1,11 +1,19 @@
 package com.camtransfer.download
 
+import com.camtransfer.media.CameraMediaIdentity
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraSessionFence
 import java.util.UUID
 
 enum class DownloadBatchOrigin {
     GALLERY_MANUAL,
     QUICK_DOWNLOAD,
+    RECOVERY,
+}
+
+enum class DownloadAttemptKind {
+    NORMAL,
     RECOVERY,
 }
 
@@ -23,6 +31,117 @@ data class DownloadItemRequest(
     val media: CameraMediaReference,
     val mode: DownloadTransferMode,
 )
+
+data class StableCameraDownloadRequest(
+    val identity: CameraMediaIdentity,
+    val mode: DownloadTransferMode,
+) {
+    init {
+        require(DownloadRecoveryPolicy.stableMediaKey(identity) != null) {
+            "download submission requires stable media identity"
+        }
+    }
+}
+
+sealed interface CameraDownloadTarget {
+    val persistedBatchID: UUID?
+
+    data class CameraSessionTarget(
+        val fence: CameraSessionFence,
+        override val persistedBatchID: UUID? = null,
+    ) : CameraDownloadTarget
+
+    data class LocalCommitTarget(
+        override val persistedBatchID: UUID,
+    ) : CameraDownloadTarget
+}
+
+data class CameraDownloadSubmission(
+    val submissionID: UUID,
+    val rootOrigin: DownloadBatchOrigin,
+    val attemptKind: DownloadAttemptKind,
+    val requests: List<StableCameraDownloadRequest>,
+    val completionPolicy: DownloadCompletionPolicy,
+    val target: CameraDownloadTarget,
+    val priorGalleryIdentity: CameraCatalogIdentity? = null,
+    val entitlementLeaseID: String = "submission:$submissionID",
+) {
+    init {
+        require(requests.isNotEmpty()) { "download submission must not be empty" }
+        require(requests.map { DownloadRecoveryPolicy.stableMediaKey(it.identity) }.distinct().size == requests.size) {
+            "download submission contains duplicate stable media identity"
+        }
+        require(entitlementLeaseID.isNotBlank()) { "download entitlement lease must not be blank" }
+        when (attemptKind) {
+            DownloadAttemptKind.NORMAL -> require(
+                target is CameraDownloadTarget.CameraSessionTarget && target.persistedBatchID == null,
+            ) {
+                "normal download requires a new camera session target"
+            }
+            DownloadAttemptKind.RECOVERY -> require(target.persistedBatchID != null) {
+                "recovery download target requires persistedBatchID"
+            }
+        }
+    }
+}
+
+data class CameraDownloadBatchIdentity(
+    val persistedBatchID: UUID,
+    val rootOrigin: DownloadBatchOrigin,
+    val attemptKind: DownloadAttemptKind,
+    val completionPolicy: DownloadCompletionPolicy,
+    val priorGalleryIdentity: CameraCatalogIdentity?,
+    val activeTarget: CameraDownloadTarget,
+)
+
+sealed interface DownloadSubmissionAdmission {
+    data object Accepted : DownloadSubmissionAdmission
+    data class RecoverableBatchExists(val persistedBatchID: UUID) : DownloadSubmissionAdmission
+}
+
+enum class DownloadTerminalOutcome {
+    COMPLETED,
+    USER_CANCELLED,
+    PAUSED,
+    NO_MATCH,
+    QUERY_FAILED,
+    ADMISSION_REJECTED,
+    FAILED_RECOVERABLE,
+    FAILED_TERMINAL,
+    SYSTEM_STOPPED,
+}
+
+sealed interface DownloadTerminalRoute {
+    data object ReturnToGallery : DownloadTerminalRoute
+    data object DisconnectToHome : DownloadTerminalRoute
+    data object PreserveRecovery : DownloadTerminalRoute
+}
+
+object DownloadTerminalOutcomeRouter {
+    @Suppress("UNUSED_PARAMETER")
+    fun route(
+        rootOrigin: DownloadBatchOrigin,
+        completionPolicy: DownloadCompletionPolicy,
+        outcome: DownloadTerminalOutcome,
+        transportHealthy: Boolean,
+    ): DownloadTerminalRoute {
+        if (outcome in RECOVERY_OUTCOMES) return DownloadTerminalRoute.PreserveRecovery
+        if (!transportHealthy) return DownloadTerminalRoute.DisconnectToHome
+        if (outcome == DownloadTerminalOutcome.USER_CANCELLED) {
+            return DownloadTerminalRoute.ReturnToGallery
+        }
+        return when (completionPolicy) {
+            DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY -> DownloadTerminalRoute.ReturnToGallery
+            DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION -> DownloadTerminalRoute.DisconnectToHome
+        }
+    }
+
+    private val RECOVERY_OUTCOMES = setOf(
+        DownloadTerminalOutcome.PAUSED,
+        DownloadTerminalOutcome.FAILED_RECOVERABLE,
+        DownloadTerminalOutcome.SYSTEM_STOPPED,
+    )
+}
 
 data class DownloadBatchRequest(
     val batchID: UUID? = null,

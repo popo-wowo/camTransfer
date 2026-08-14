@@ -14,7 +14,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
-import androidx.room.Room
 import com.camtransfer.R
 import com.camtransfer.download.MediaStoreDownloadSink
 import com.camtransfer.persistence.CamTransferDatabase
@@ -48,11 +47,7 @@ class CameraRuntimeService : LifecycleService() {
         val sessionFactory = VendorWifiCameraSessionFactory.production(
             cameraService.productionConnectionPrimitives(),
         )
-        database = Room.databaseBuilder(
-            applicationContext,
-            CamTransferDatabase::class.java,
-            DATABASE_NAME,
-        ).addMigrations(CamTransferDatabase.MIGRATION_1_2).build()
+        database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
         runtime = DefaultCameraSessionRuntime(
             journal = RoomRuntimeJournal(database),
             mutation = SessionMutationCoordinator(sessionFactory),
