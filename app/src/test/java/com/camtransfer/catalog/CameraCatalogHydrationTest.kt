@@ -11,6 +11,8 @@ import com.camtransfer.runtime.CameraRuntimeMediaKey
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -50,6 +52,37 @@ class CameraCatalogHydrationTest {
 
         assertTrue(failure is IllegalStateException)
         assertEquals(0, reads)
+    }
+
+    @Test
+    fun resolutionSupersededDuringObjectInfoReadsCannotReturnHydratedMedia() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = catalogGateway(session, listOf(placeholder(session, 7)))
+        val first = runtime.query(gateway, "quick:first", CatalogCandidateKind.EPHEMERAL)
+        val readStarted = CompletableDeferred<Unit>()
+        val releaseRead = CompletableDeferred<Unit>()
+        val hydration = async {
+            runCatching {
+                runtime.hydrateSelectedMedia(
+                    gatewayIdentity = session,
+                    readObjectInfo = {
+                        readStarted.complete(Unit)
+                        releaseRead.await()
+                        CameraObjectDetails("DSCF0007.JPG", 700, format = 0x3801)
+                    },
+                    resolution = first,
+                    orderedHandles = listOf(7),
+                )
+            }
+        }
+        readStarted.await()
+
+        runtime.query(gateway, "quick:second", CatalogCandidateKind.EPHEMERAL)
+        releaseRead.complete(Unit)
+
+        assertTrue(hydration.await().isFailure)
     }
 
     @Test

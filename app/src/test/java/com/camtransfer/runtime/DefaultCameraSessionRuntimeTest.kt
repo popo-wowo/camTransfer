@@ -597,7 +597,7 @@ class DefaultCameraSessionRuntimeTest {
             metadataExpansionPreparer = { _, _, _ ->
                 metadataPreparations += 1
                 if (metadataPreparations == 2) error("metadata preparation failed")
-                kotlinx.coroutines.Job().apply { complete() }
+                PreparedMetadataExpansion.testing {}
             },
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "metadata-prepare-connect", "camera-a"))
@@ -613,6 +613,97 @@ class DefaultCameraSessionRuntimeTest {
         assertTrue(previousGallery === runtime.gallerySession.value)
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(previousGallery.loadThumbnail(operations.media))
+        runtime.close()
+    }
+
+    @Test
+    fun replacementRollbackRestoresMetadataRevisionJoinedByCatalogAdmission() = runBlocking {
+        val metadataGate = CompletableDeferred<Unit>()
+        val metadataStarted = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            catalogMedia = listOf(unresolvedMedia(1))
+            objectInfoGate = metadataGate
+            objectInfoStarted = metadataStarted
+        }
+        val catalogRuntime = com.camtransfer.catalog.CameraCatalogRuntime()
+        var catalogAdmissions = 0
+        var metadataPreparations = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+            catalogRuntime = catalogRuntime,
+            catalogReplacementAccessPreparer = { session, ownerID, suspendAndJoin ->
+                catalogAdmissions += 1
+                if (catalogAdmissions == 2) {
+                    metadataGate.complete(Unit)
+                    withTimeout(2_000) {
+                        while (catalogRuntime.publishedGallery.value?.metadataRevision != 1L) delay(1)
+                    }
+                }
+                session.acquireCatalogReplacementAccess(ownerID, suspendAndJoin)
+            },
+            metadataExpansionPreparer = { gateway, snapshot, onSnapshot ->
+                metadataPreparations += 1
+                if (metadataPreparations == 2) {
+                    PreparedMetadataExpansion.testing { error("fail after catalog commit") }
+                } else {
+                    PreparedMetadataExpansion.fromLazyJob(
+                        catalogRuntime.startMetadataExpansion(
+                            gateway = gateway,
+                            snapshot = snapshot,
+                            onSnapshot = onSnapshot,
+                            scope = this,
+                            start = CoroutineStart.LAZY,
+                        ),
+                    )
+                }
+            },
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "revision-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("first"), "revision-first", "first"))
+        metadataStarted.await()
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "revision-second", "second"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        val restoredCatalog = requireNotNull(catalogRuntime.publishedGallery.value)
+        val restoredGallery = requireNotNull(runtime.gallerySession.value).currentSnapshot.value
+        assertEquals(1L, restoredCatalog.metadataRevision)
+        assertTrue(restoredCatalog === restoredGallery)
+        assertEquals(restoredCatalog.identity, restoredGallery.identity)
+        runtime.close()
+    }
+
+    @Test
+    fun preparedMetadataDoesNotStartBeforeCatalogCommit() = runBlocking {
+        val operations = FakeOperations()
+        val catalogRuntime = com.camtransfer.catalog.CameraCatalogRuntime()
+        var startedBeforeCommit = false
+        var starts = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+            catalogRuntime = catalogRuntime,
+            metadataExpansionPreparer = { _, snapshot, _ ->
+                PreparedMetadataExpansion.testing(
+                    onStart = {
+                        starts += 1
+                        if (!catalogRuntime.isCurrentPublished(snapshot.identity)) startedBeforeCommit = true
+                    },
+                )
+            },
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "lazy-metadata-connect", "camera-a"))
+        val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "lazy-metadata-gallery", "all"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Completed)
+        assertEquals(1, starts)
+        assertFalse(startedBeforeCommit)
         runtime.close()
     }
 

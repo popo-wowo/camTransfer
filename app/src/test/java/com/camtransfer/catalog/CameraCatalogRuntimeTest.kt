@@ -141,7 +141,7 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
-    fun failedPostCommitPublicationCanRollbackToPreviousInstalledGallery() = runBlocking {
+    fun installationTransactionCommitsExactPreparedSnapshotAndRollsBackItsOwnCommit() = runBlocking {
         val session = sessionIdentity()
         val runtime = CameraCatalogRuntime()
         runtime.beginSession(session)
@@ -150,14 +150,30 @@ class CameraCatalogRuntimeTest {
         }
         val previous = runtime.installGallerySnapshot(runtime.query(gateway, "first"))
         val resolution = runtime.query(gateway, "second")
-        val prepared = runtime.prepareGallerySnapshot(resolution)
-        val installed = runtime.installGallerySnapshot(resolution, prepared)
+        val transaction = runtime.prepareGalleryInstallation(resolution)
+        val installed = runtime.commitGalleryInstallation(transaction)
 
-        assertTrue(runtime.rollbackGalleryInstallation(installed, previous))
+        assertSame(transaction.snapshot, installed)
+        assertTrue(runtime.rollbackGalleryInstallation(transaction))
 
         assertEquals(previous, runtime.publishedGallery.value)
         val replacement = runtime.installGallerySnapshot(runtime.query(gateway, "retry"))
         assertEquals(previous.identity.catalogGeneration + 1, replacement.identity.catalogGeneration)
+    }
+
+    @Test
+    fun foreignInstallationTransactionCannotCommitOrRollbackAnotherRuntime() = runBlocking {
+        val session = sessionIdentity()
+        val firstRuntime = CameraCatalogRuntime()
+        val secondRuntime = CameraCatalogRuntime()
+        firstRuntime.beginSession(session)
+        secondRuntime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, emptyList()) }
+        val transaction = firstRuntime.prepareGalleryInstallation(firstRuntime.query(gateway, "first"))
+
+        assertTrue(runCatching { secondRuntime.commitGalleryInstallation(transaction) }.isFailure)
+        assertFalse(secondRuntime.rollbackGalleryInstallation(transaction))
+        assertNull(secondRuntime.publishedGallery.value)
     }
 
     @Test

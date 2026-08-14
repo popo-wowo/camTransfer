@@ -19,6 +19,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import com.camtransfer.protocol.PtpObjectFormat
 
+internal interface CameraCatalogInstallation {
+    val snapshot: CameraGallerySnapshot
+}
+
+private class RuntimeCameraCatalogInstallation(
+    val owner: Any,
+    val resolution: CameraCatalogResolution,
+    override val snapshot: CameraGallerySnapshot,
+    val previous: CameraGallerySnapshot?,
+) : CameraCatalogInstallation {
+    enum class State { PREPARED, INSTALLED, ROLLED_BACK }
+    var state: State = State.PREPARED
+}
+
 class CameraCatalogRuntime(
     private val snapshotIDFactory: () -> UUID = UUID::randomUUID,
     private val queryIDFactory: () -> UUID = UUID::randomUUID,
@@ -27,6 +41,8 @@ class CameraCatalogRuntime(
     private var session: CameraSessionIdentity? = null
     private var catalogGeneration = 0L
     private var currentQueryID: UUID? = null
+    private val installationOwner = Any()
+    private var activeInstallation: RuntimeCameraCatalogInstallation? = null
 
     private val _validatedResolution = MutableStateFlow<CameraCatalogResolution?>(null)
     val validatedResolution: StateFlow<CameraCatalogResolution?> = _validatedResolution.asStateFlow()
@@ -38,6 +54,7 @@ class CameraCatalogRuntime(
         session = identity
         catalogGeneration = 0
         currentQueryID = null
+        activeInstallation = null
         _validatedResolution.value = null
         _publishedGallery.value = null
     }
@@ -47,6 +64,7 @@ class CameraCatalogRuntime(
         session = null
         catalogGeneration = 0
         currentQueryID = null
+        activeInstallation = null
         _validatedResolution.value = null
         _publishedGallery.value = null
     }
@@ -93,53 +111,72 @@ class CameraCatalogRuntime(
         }
     }
 
-    suspend fun prepareGallerySnapshot(resolution: CameraCatalogResolution): CameraGallerySnapshot =
+    internal suspend fun prepareGalleryInstallation(
+        resolution: CameraCatalogResolution,
+    ): CameraCatalogInstallation =
         mutex.withLock {
             validateInstallableResolution(resolution)
             val current = requireNotNull(session)
-            CameraGallerySnapshot(
-                identity = CameraCatalogIdentity(
-                    cameraID = current.cameraID,
-                    sessionID = current.sessionID,
-                    catalogGeneration = catalogGeneration + 1,
-                    snapshotID = snapshotIDFactory(),
+            RuntimeCameraCatalogInstallation(
+                owner = installationOwner,
+                resolution = resolution,
+                snapshot = CameraGallerySnapshot(
+                    identity = CameraCatalogIdentity(
+                        cameraID = current.cameraID,
+                        sessionID = current.sessionID,
+                        catalogGeneration = catalogGeneration + 1,
+                        snapshotID = snapshotIDFactory(),
+                    ),
+                    media = resolution.media.toList(),
                 ),
-                media = resolution.media.toList(),
-            )
+                previous = _publishedGallery.value,
+            ).also { activeInstallation = it }
         }
 
     suspend fun installGallerySnapshot(resolution: CameraCatalogResolution): CameraGallerySnapshot {
-        val prepared = prepareGallerySnapshot(resolution)
-        return installGallerySnapshot(resolution, prepared)
+        val transaction = prepareGalleryInstallation(resolution)
+        return commitGalleryInstallation(transaction)
     }
 
-    suspend fun installGallerySnapshot(
-        resolution: CameraCatalogResolution,
-        prepared: CameraGallerySnapshot,
+    internal suspend fun commitGalleryInstallation(
+        transaction: CameraCatalogInstallation,
     ): CameraGallerySnapshot = mutex.withLock {
-        validateInstallableResolution(resolution)
+        val owned = transaction as? RuntimeCameraCatalogInstallation
+        check(owned != null && owned.owner === installationOwner && activeInstallation === owned) {
+            "Gallery installation transaction is foreign or stale"
+        }
+        check(owned.state == RuntimeCameraCatalogInstallation.State.PREPARED) {
+            "Gallery installation transaction is not prepared"
+        }
+        validateInstallableResolution(owned.resolution)
         val current = requireNotNull(session)
-        check(prepared.identity.belongsTo(current)) { "prepared Gallery belongs to a stale session" }
-        check(prepared.identity.catalogGeneration == catalogGeneration + 1) {
+        check(owned.snapshot.identity.belongsTo(current)) { "prepared Gallery belongs to a stale session" }
+        check(owned.snapshot.identity.catalogGeneration == catalogGeneration + 1) {
             "prepared Gallery generation is stale"
         }
-        check(prepared.media == resolution.media) {
-            "prepared Gallery membership changed after query resolution"
+        check(_publishedGallery.value === owned.previous) {
+            "published Gallery changed after installation preparation"
         }
-        catalogGeneration = prepared.identity.catalogGeneration
-        _publishedGallery.value = prepared
-        prepared
+        catalogGeneration = owned.snapshot.identity.catalogGeneration
+        _publishedGallery.value = owned.snapshot
+        owned.state = RuntimeCameraCatalogInstallation.State.INSTALLED
+        owned.snapshot
     }
 
-    suspend fun rollbackGalleryInstallation(
-        installed: CameraGallerySnapshot,
-        previous: CameraGallerySnapshot?,
+    internal suspend fun rollbackGalleryInstallation(
+        transaction: CameraCatalogInstallation,
     ): Boolean = mutex.withLock {
-        if (_publishedGallery.value?.identity != installed.identity) return@withLock false
-        _publishedGallery.value = previous
-        catalogGeneration = previous?.identity?.catalogGeneration ?: 0L
+        val owned = transaction as? RuntimeCameraCatalogInstallation ?: return@withLock false
+        if (owned.owner !== installationOwner || activeInstallation !== owned ||
+            owned.state != RuntimeCameraCatalogInstallation.State.INSTALLED ||
+            _publishedGallery.value !== owned.snapshot
+        ) return@withLock false
+        _publishedGallery.value = owned.previous
+        catalogGeneration = owned.previous?.identity?.catalogGeneration ?: 0L
         currentQueryID = null
         _validatedResolution.value = null
+        owned.state = RuntimeCameraCatalogInstallation.State.ROLLED_BACK
+        activeInstallation = null
         true
     }
 
@@ -173,16 +210,14 @@ class CameraCatalogRuntime(
     ): List<com.camtransfer.media.CameraMediaReference> {
         mutex.withLock {
             val current = requireNotNull(session) { "catalog session is not active" }
-            require(resolution.query.belongsTo(current)) {
-                "catalog resolution belongs to a stale camera session"
-            }
-            check(currentQueryID == resolution.query.queryID &&
-                _validatedResolution.value?.query == resolution.query
-            ) {
-                "catalog resolution was superseded before metadata hydration"
-            }
+            requireCurrentResolution(resolution, current)
         }
-        return hydrateSelectedMedia(gatewayIdentity, readObjectInfo, resolution.media, orderedHandles)
+        val hydrated = hydrateSelectedMedia(gatewayIdentity, readObjectInfo, resolution.media, orderedHandles)
+        mutex.withLock {
+            val current = requireNotNull(session) { "catalog session ended during metadata hydration" }
+            requireCurrentResolution(resolution, current)
+        }
+        return hydrated
     }
 
     private suspend fun hydrateSelectedMedia(
@@ -331,6 +366,20 @@ class CameraCatalogRuntime(
         check(resolution.query.belongsTo(current)) { "catalog resolution belongs to a stale session" }
         check(_validatedResolution.value?.query == resolution.query && currentQueryID == resolution.query.queryID) {
             "only the current validated catalog resolution can be published"
+        }
+    }
+
+    private fun requireCurrentResolution(
+        resolution: CameraCatalogResolution,
+        current: CameraSessionIdentity,
+    ) {
+        require(resolution.query.belongsTo(current)) {
+            "catalog resolution belongs to a stale camera session"
+        }
+        check(currentQueryID == resolution.query.queryID &&
+            _validatedResolution.value?.query == resolution.query
+        ) {
+            "catalog resolution was superseded before metadata hydration"
         }
     }
 

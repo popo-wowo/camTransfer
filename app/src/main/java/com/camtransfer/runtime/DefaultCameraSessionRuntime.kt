@@ -66,11 +66,56 @@ internal typealias GalleryAccessPreparer = suspend (
     String,
 ) -> CameraMediaAccess<GalleryMediaGateway>
 
+internal typealias CatalogReplacementAccessPreparer = suspend (
+    com.camtransfer.media.ActiveCameraSession,
+    String,
+    suspend () -> Unit,
+) -> CameraMediaAccess<CatalogMediaGateway>
+
 internal typealias MetadataExpansionPreparer = suspend (
     GalleryMediaGateway,
     CameraGallerySnapshot,
     (CameraGallerySnapshot) -> Unit,
-) -> Job
+) -> PreparedMetadataExpansion
+
+internal class PreparedMetadataExpansion private constructor(
+    private val startAction: () -> Job,
+    private val cancelAction: suspend () -> Unit,
+) {
+    private var started = false
+
+    fun start(): Job {
+        check(!started) { "metadata expansion already started" }
+        started = true
+        return startAction()
+    }
+
+    suspend fun cancelAndJoin() = cancelAction()
+
+    companion object {
+        fun fromLazyJob(job: Job): PreparedMetadataExpansion = PreparedMetadataExpansion(
+            startAction = {
+                job.start()
+                job
+            },
+            cancelAction = { job.cancelAndJoin() },
+        )
+
+        fun testing(onStart: () -> Unit): PreparedMetadataExpansion {
+            val job = Job()
+            return PreparedMetadataExpansion(
+                startAction = {
+                    onStart()
+                    job.complete()
+                    job
+                },
+                cancelAction = {
+                    job.cancelAndJoin()
+                },
+            )
+        }
+    }
+}
 
 object CameraRuntimeMediaKey {
     fun forMedia(media: CameraMediaReference, mediaVariant: String = "original"): String {
@@ -80,7 +125,7 @@ object CameraRuntimeMediaKey {
     }
 }
 
-class DefaultCameraSessionRuntime internal constructor(
+class DefaultCameraSessionRuntime(
     private val journal: RuntimeJournal,
     private val mutation: SessionMutationCoordinator,
     private val sink: DownloadSink,
@@ -96,11 +141,44 @@ class DefaultCameraSessionRuntime internal constructor(
     private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(),
     private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal),
     private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal),
-    private val galleryAccessPreparer: GalleryAccessPreparer? = null,
-    private val metadataExpansionPreparer: MetadataExpansionPreparer? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : CameraSessionRuntime, ActiveSessionChildren {
+    private var galleryAccessPreparer: GalleryAccessPreparer? = null
+    private var catalogReplacementAccessPreparer: CatalogReplacementAccessPreparer? = null
+    private var metadataExpansionPreparer: MetadataExpansionPreparer? = null
+
+    internal constructor(
+        journal: RuntimeJournal,
+        mutation: SessionMutationCoordinator,
+        sink: DownloadSink,
+        catalogRuntime: CameraCatalogRuntime,
+        galleryAccessPreparer: GalleryAccessPreparer,
+    ) : this(journal, mutation, sink, catalogRuntime = catalogRuntime) {
+        this.galleryAccessPreparer = galleryAccessPreparer
+    }
+
+    internal constructor(
+        journal: RuntimeJournal,
+        mutation: SessionMutationCoordinator,
+        sink: DownloadSink,
+        catalogRuntime: CameraCatalogRuntime,
+        metadataExpansionPreparer: MetadataExpansionPreparer,
+    ) : this(journal, mutation, sink, catalogRuntime = catalogRuntime) {
+        this.metadataExpansionPreparer = metadataExpansionPreparer
+    }
+
+    internal constructor(
+        journal: RuntimeJournal,
+        mutation: SessionMutationCoordinator,
+        sink: DownloadSink,
+        catalogRuntime: CameraCatalogRuntime,
+        catalogReplacementAccessPreparer: CatalogReplacementAccessPreparer,
+        metadataExpansionPreparer: MetadataExpansionPreparer,
+    ) : this(journal, mutation, sink, catalogRuntime = catalogRuntime) {
+        this.catalogReplacementAccessPreparer = catalogReplacementAccessPreparer
+        this.metadataExpansionPreparer = metadataExpansionPreparer
+    }
     private sealed interface Message {
         data class Submission(
             val envelope: CameraRuntimeCommandEnvelope,
@@ -509,16 +587,18 @@ class DefaultCameraSessionRuntime internal constructor(
         previous: CameraCatalogIdentity? = previousCatalogIdentity(),
     ): String {
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
-        val previousSnapshot = catalogRuntime.publishedGallery.value
-        val previousGallery = _gallerySession.value
-        val previousIntents = _galleryIntents.value
-        val previousMode = _galleryMode.value
-        val catalogAccess = session.acquireCatalogReplacementAccess("catalog:${command.queryFingerprint}") {
+        val catalogAccess = acquireCatalogReplacementAccess(
+            session,
+            "catalog:${command.queryFingerprint}",
+        ) {
             cancelMetadataExpansion()
             _gallerySession.value?.suspendMediaPipelines()
             galleryAccess?.release()
             galleryAccess = null
         }
+        val previousGallery = _gallerySession.value
+        val previousIntents = _galleryIntents.value
+        val previousMode = _galleryMode.value
         catalogAttemptPrevious = previous
         val nextCatalogGeneration =
             (catalogRuntime.publishedGallery.value?.identity?.catalogGeneration ?: 0) + 1
@@ -534,7 +614,8 @@ class DefaultCameraSessionRuntime internal constructor(
         } finally {
             catalogAccess.release()
         }
-        val prepared = catalogRuntime.prepareGallerySnapshot(resolution)
+        val installation = catalogRuntime.prepareGalleryInstallation(resolution)
+        val prepared = installation.snapshot
         val newGalleryAccess = try {
             prepareGalleryAccess(session, "gallery:${prepared.identity.snapshotID}")
         } catch (error: Throwable) {
@@ -569,7 +650,7 @@ class DefaultCameraSessionRuntime internal constructor(
             throw error
         }
         val published = try {
-            catalogRuntime.installGallerySnapshot(resolution, prepared)
+            catalogRuntime.commitGalleryInstallation(installation)
         } catch (error: Throwable) {
             withContext(NonCancellable) {
                 preparedMetadata.cancelAndJoin()
@@ -583,14 +664,13 @@ class DefaultCameraSessionRuntime internal constructor(
             _galleryMode.value = CameraGalleryMode.THUMBNAILS
             _gallerySession.value = gallery
             _galleryIntents.value = galleryIntentGateway(session.identity, published.identity, gallery)
-            metadataExpansionJob = preparedMetadata
             publish(CameraRuntimeEvent.CatalogValidated(session.identity, published.identity))
             publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
-            preparedMetadata.start()
+            metadataExpansionJob = preparedMetadata.start()
         } catch (error: Throwable) {
             withContext(NonCancellable) {
                 preparedMetadata.cancelAndJoin()
-                catalogRuntime.rollbackGalleryInstallation(published, previousSnapshot)
+                check(catalogRuntime.rollbackGalleryInstallation(installation))
                 galleryAccess = null
                 _gallerySession.value = previousGallery
                 _galleryIntents.value = previousIntents
@@ -1004,17 +1084,27 @@ class DefaultCameraSessionRuntime internal constructor(
     ): CameraMediaAccess<GalleryMediaGateway> =
         galleryAccessPreparer?.invoke(session, ownerID) ?: session.acquireGalleryAccess(ownerID)
 
+    private suspend fun acquireCatalogReplacementAccess(
+        session: com.camtransfer.media.ActiveCameraSession,
+        ownerID: String,
+        suspendAndJoin: suspend () -> Unit,
+    ): CameraMediaAccess<CatalogMediaGateway> =
+        catalogReplacementAccessPreparer?.invoke(session, ownerID, suspendAndJoin)
+            ?: session.acquireCatalogReplacementAccess(ownerID, suspendAndJoin)
+
     private suspend fun prepareMetadataExpansion(
         gateway: GalleryMediaGateway,
         snapshot: CameraGallerySnapshot,
         onSnapshot: (CameraGallerySnapshot) -> Unit,
-    ): Job = metadataExpansionPreparer?.invoke(gateway, snapshot, onSnapshot)
-        ?: catalogRuntime.startMetadataExpansion(
-            gateway = gateway,
-            snapshot = snapshot,
-            onSnapshot = onSnapshot,
-            scope = scope,
-            start = CoroutineStart.LAZY,
+    ): PreparedMetadataExpansion = metadataExpansionPreparer?.invoke(gateway, snapshot, onSnapshot)
+        ?: PreparedMetadataExpansion.fromLazyJob(
+            catalogRuntime.startMetadataExpansion(
+                gateway = gateway,
+                snapshot = snapshot,
+                onSnapshot = onSnapshot,
+                scope = scope,
+                start = CoroutineStart.LAZY,
+            ),
         )
 
     private suspend fun restoreGalleryAdmission(
