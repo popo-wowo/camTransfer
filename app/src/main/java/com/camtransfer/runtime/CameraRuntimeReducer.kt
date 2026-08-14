@@ -16,6 +16,8 @@ sealed interface CameraRuntimeEvent {
     data class CatalogLoading(val identity: CameraSessionIdentity, val generation: Long) : CameraRuntimeEvent
     data class CatalogValidated(val session: CameraSessionIdentity, val identity: CameraCatalogIdentity) : CameraRuntimeEvent
     data class GalleryPublished(val identity: CameraCatalogIdentity, val sessionGeneration: Long) : CameraRuntimeEvent
+    data class QuickQueryStarted(val session: CameraSessionIdentity, val queryID: UUID) : CameraRuntimeEvent
+    data class DownloadAdmissionStarted(val submissionID: UUID) : CameraRuntimeEvent
     data class DownloadChanged(val state: CameraDownloadState) : CameraRuntimeEvent
     data class CatalogFailedRecoverable(
         val session: CameraSessionIdentity,
@@ -43,6 +45,7 @@ object CameraRuntimeReducer {
         event: CameraRuntimeEvent,
     ): CameraRuntimeSnapshot = when (event) {
         CameraRuntimeEvent.PairingScanStarted -> current.copy(
+            execution = CameraExecutionState.Connecting((current.connection?.generation ?: 0L) + 1L),
             pairing = CameraPairingState.SCANNING,
             connection = null,
             foregroundExecution = ForegroundExecutionState.CONNECTING,
@@ -54,6 +57,7 @@ object CameraRuntimeReducer {
         )
         is CameraRuntimeEvent.ConnectionExecutionChanged ->
             if (event.admitted && current.accepts(event.execution)) current.copy(
+                execution = CameraExecutionState.Connecting(event.execution.generation),
                 session = if (current.session is CameraSessionState.Idle ||
                     current.session is CameraSessionState.Failed ||
                     current.session is CameraSessionState.Connecting
@@ -69,6 +73,7 @@ object CameraRuntimeReducer {
             ) else current
         is CameraRuntimeEvent.SessionReady ->
             if (current.accepts(event.identity)) current.copy(
+                execution = CameraExecutionState.SessionPrepared(event.identity),
                 session = CameraSessionState.TransportReady(event.identity),
                 pairing = CameraPairingState.IDLE,
                 catalog = CameraCatalogState.Absent,
@@ -77,20 +82,42 @@ object CameraRuntimeReducer {
                 startupIssue = null,
             ) else current
         is CameraRuntimeEvent.CatalogLoading ->
-            if (current.hasCurrentSession(event.identity)) current.copy(catalog = CameraCatalogState.Loading(event.identity, event.generation)) else current
+            if (current.hasCurrentSession(event.identity)) current.copy(
+                execution = CameraExecutionState.CatalogLoading(event.identity, current.catalogIdentityOrNull()),
+                catalog = CameraCatalogState.Loading(event.identity, event.generation),
+            ) else current
         is CameraRuntimeEvent.CatalogValidated ->
             if (current.hasCurrentSession(event.session) && event.identity.belongsTo(event.session)) current.copy(catalog = CameraCatalogState.Validated(event.identity)) else current
         is CameraRuntimeEvent.GalleryPublished -> {
             val session = (current.session as? CameraSessionState.TransportReady)?.identity
-            if (session != null && session.generation == event.sessionGeneration && event.identity.belongsTo(session)) current.copy(catalog = CameraCatalogState.PublishedGallerySnapshot(event.identity)) else current
+            if (session != null && session.generation == event.sessionGeneration && event.identity.belongsTo(session)) current.copy(
+                execution = CameraExecutionState.GalleryReady(session, event.identity),
+                catalog = CameraCatalogState.PublishedGallerySnapshot(event.identity),
+            ) else current
+        }
+        is CameraRuntimeEvent.QuickQueryStarted ->
+            if (current.hasCurrentSession(event.session)) current.copy(
+                execution = CameraExecutionState.QuickQuerying(event.session, event.queryID),
+            ) else current
+        is CameraRuntimeEvent.DownloadAdmissionStarted -> when (current.execution) {
+            is CameraExecutionState.GalleryReady,
+            is CameraExecutionState.QuickQuerying,
+            is CameraExecutionState.Recovering,
+            -> current.copy(execution = CameraExecutionState.DownloadAdmitting(event.submissionID))
+            else -> current
         }
         is CameraRuntimeEvent.CatalogFailedRecoverable ->
             if (current.hasCurrentSession(event.session)) current.copy(
+                execution = CameraExecutionState.SessionPrepared(event.session),
                 catalog = CameraCatalogState.FailedRecoverable(event.session, event.previous),
             ) else current
-        is CameraRuntimeEvent.DownloadChanged -> current.copy(download = event.state)
+        is CameraRuntimeEvent.DownloadChanged -> current.copy(
+            execution = current.executionFor(event.state),
+            download = event.state,
+        )
         is CameraRuntimeEvent.Disconnecting ->
             if (current.hasCurrentSession(event.identity)) current.copy(
+                execution = CameraExecutionState.Terminating("disconnect"),
                 session = CameraSessionState.Disconnecting(event.identity),
                 catalog = CameraCatalogState.Absent,
                 foregroundExecution = ForegroundExecutionState.STOPPING,
@@ -103,6 +130,9 @@ object CameraRuntimeReducer {
         }
         is CameraRuntimeEvent.TransportLost ->
             if (current.accepts(event.identity)) current.copy(
+                execution = CameraExecutionState.Failed(
+                    CameraRuntimeFailure(event.failure.kind.name, event.failure.detail, event.identity),
+                ),
                 session = CameraSessionState.Failed(event.identity, event.issueID),
                 catalog = CameraCatalogState.Absent,
                 foregroundExecution = ForegroundExecutionState.NONE,
@@ -113,12 +143,30 @@ object CameraRuntimeReducer {
                     firstFailure = event.failure,
                 ),
             ) else current
-        is CameraRuntimeEvent.RecoveryChanged -> current.copy(recovery = event.state)
+        is CameraRuntimeEvent.RecoveryChanged -> current.copy(
+            execution = when (val state = event.state) {
+                is CameraRecoveryState.Reconnecting ->
+                    CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
+                is CameraRecoveryState.ResolvingMedia ->
+                    CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
+                is CameraRecoveryState.Resuming ->
+                    CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
+                else -> current.execution
+            },
+            recovery = event.state,
+        )
         is CameraRuntimeEvent.Failed ->
             if ((event.identity == null && (current.session == CameraSessionState.Idle ||
                     current.session is CameraSessionState.Failed && event.newCommandAttempt)) ||
                 (event.identity != null && current.accepts(event.identity))
             ) current.copy(
+                execution = CameraExecutionState.Failed(
+                    CameraRuntimeFailure(
+                        code = event.startupIssue?.failure?.toString() ?: "RUNTIME_FAILED",
+                        message = event.startupIssue?.detail ?: "Runtime command failed: ${event.issueID}",
+                        session = event.identity,
+                    ),
+                ),
                 session = CameraSessionState.Failed(event.identity, event.issueID),
                 pairing = if (event.startupIssue?.step == com.camtransfer.service.CameraConnectionStep.PairingConfirmation) {
                     CameraPairingState.AWAITING_CONFIRMATION
@@ -129,6 +177,39 @@ object CameraRuntimeReducer {
                 issueID = event.issueID,
                 startupIssue = event.startupIssue,
             ) else current
+    }
+}
+
+private fun CameraRuntimeSnapshot.catalogIdentityOrNull(): CameraCatalogIdentity? = when (val value = catalog) {
+    is CameraCatalogState.Validated -> value.identity
+    is CameraCatalogState.PublishedGallerySnapshot -> value.identity
+    is CameraCatalogState.FailedRecoverable -> value.previous
+    else -> null
+}
+
+private fun CameraRuntimeSnapshot.executionFor(state: CameraDownloadState): CameraExecutionState = when (state) {
+    is CameraDownloadState.Queued -> CameraExecutionState.DownloadAdmitting(state.batchID)
+    is CameraDownloadState.Active -> CameraExecutionState.Downloading(state.batchID)
+    is CameraDownloadState.Stopping -> CameraExecutionState.Downloading(state.batchID)
+    is CameraDownloadState.Recovering -> CameraExecutionState.Recovering(
+        state.batchID,
+        CameraRecoveryKind.CAMERA_TRANSFER,
+    )
+    CameraDownloadState.Idle,
+    is CameraDownloadState.Paused,
+    is CameraDownloadState.Completed,
+    is CameraDownloadState.Cancelled,
+    is CameraDownloadState.Failed,
+    -> {
+        val readySession = session as? CameraSessionState.TransportReady
+        val published = catalog as? CameraCatalogState.PublishedGallerySnapshot
+        if (readySession != null && published != null && published.identity.belongsTo(readySession.identity)) {
+            CameraExecutionState.GalleryReady(readySession.identity, published.identity)
+        } else if (readySession != null) {
+            CameraExecutionState.SessionPrepared(readySession.identity)
+        } else {
+            execution
+        }
     }
 }
 

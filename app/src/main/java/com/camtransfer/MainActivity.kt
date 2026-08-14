@@ -147,7 +147,8 @@ fun CamTransferApp(trialDays: Long) {
     val runtimeVM: CameraRuntimeViewModel = viewModel()
     val browseVM: BrowseViewModel = viewModel()
     val runtimeSnapshot by runtimeVM.snapshot.collectAsState()
-    val runtimeGallery by runtimeVM.gallerySession.collectAsState()
+    val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
+    val runtimeGalleryIntents by runtimeVM.galleryIntents.collectAsState()
     val pairedCameras by runtimeVM.pairedCameras.collectAsState()
     val selectedCameraID by runtimeVM.selectedCameraId.collectAsState()
     val transferItems by runtimeVM.items.collectAsState()
@@ -159,13 +160,13 @@ fun CamTransferApp(trialDays: Long) {
     var showsDisclaimer by remember { mutableStateOf(false) }
     var wiredError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(runtimeGallery) {
-        browseVM.attach(runtimeGallery)
+    LaunchedEffect(runtimeGallery, runtimeGalleryIntents) {
+        browseVM.attach(runtimeGallery, runtimeGalleryIntents)
     }
-    LaunchedEffect(runtimeSnapshot.galleryReady, runtimeSnapshot.session) {
+    LaunchedEffect(runtimeSnapshot.execution) {
         currentScreen = when {
             runtimeSnapshot.galleryReady && currentScreen == Screen.CONNECT -> Screen.BROWSE
-            runtimeSnapshot.session is com.camtransfer.runtime.CameraSessionState.Idle -> Screen.CONNECT
+            runtimeSnapshot.execution is com.camtransfer.runtime.CameraExecutionState.Idle -> Screen.CONNECT
             else -> currentScreen
         }
     }

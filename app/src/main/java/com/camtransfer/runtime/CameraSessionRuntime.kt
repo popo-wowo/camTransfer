@@ -1,8 +1,11 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.gallery.CameraGallerySession
+import com.camtransfer.gallery.CameraGalleryIntentGateway
+import com.camtransfer.gallery.CameraGalleryPresentation
 import java.io.Closeable
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 sealed interface CameraRuntimeCommandResult {
@@ -29,6 +32,11 @@ sealed interface CameraRuntimeCommandResult {
 
 interface CameraSessionRuntime : Closeable {
     val snapshot: StateFlow<CameraRuntimeSnapshot>
+    val galleryPresentation: StateFlow<CameraGalleryPresentation>
+        get() = MutableStateFlow(CameraGalleryPresentation.empty())
+    val galleryIntents: StateFlow<CameraGalleryIntentGateway?>
+        get() = MutableStateFlow(null)
+    @Deprecated("Runtime-internal compatibility only; UI must use galleryPresentation")
     val gallerySession: StateFlow<CameraGallerySession?>
     fun requestConnectionCancellation()
     fun notifyTransportLost(networkHandle: Long)

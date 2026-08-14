@@ -19,6 +19,31 @@ data class CameraSessionIdentity(
     }
 }
 
+data class CameraSessionFence(
+    val sessionID: UUID,
+    val generation: Long,
+) {
+    init {
+        require(generation > 0) { "generation must be positive" }
+    }
+
+    companion object {
+        fun from(identity: CameraSessionIdentity): CameraSessionFence =
+            CameraSessionFence(identity.sessionID, identity.generation)
+    }
+}
+
+data class CameraRuntimeFailure(
+    val code: String,
+    val message: String,
+    val session: CameraSessionIdentity? = null,
+) {
+    init {
+        require(code.isNotBlank()) { "code must not be blank" }
+        require(message.isNotBlank()) { "message must not be blank" }
+    }
+}
+
 data class CameraCatalogIdentity(
     val cameraID: String,
     val sessionID: UUID,

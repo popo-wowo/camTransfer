@@ -21,6 +21,37 @@ enum class CameraPairingState {
     AWAITING_CONFIRMATION,
 }
 
+enum class CameraRecoveryKind {
+    LOCAL_COMMIT,
+    CAMERA_TRANSFER,
+}
+
+sealed interface CameraExecutionState {
+    data object Idle : CameraExecutionState
+    data class Connecting(val attemptGeneration: Long) : CameraExecutionState
+    data class SessionPrepared(val session: CameraSessionIdentity) : CameraExecutionState
+    data class CatalogLoading(
+        val session: CameraSessionIdentity,
+        val previous: CameraCatalogIdentity?,
+    ) : CameraExecutionState
+    data class GalleryReady(
+        val session: CameraSessionIdentity,
+        val catalog: CameraCatalogIdentity,
+    ) : CameraExecutionState
+    data class QuickQuerying(
+        val session: CameraSessionIdentity,
+        val queryID: UUID,
+    ) : CameraExecutionState
+    data class DownloadAdmitting(val submissionID: UUID) : CameraExecutionState
+    data class Downloading(val batchID: UUID) : CameraExecutionState
+    data class Recovering(
+        val batchID: UUID?,
+        val kind: CameraRecoveryKind,
+    ) : CameraExecutionState
+    data class Terminating(val reason: String) : CameraExecutionState
+    data class Failed(val failure: CameraRuntimeFailure) : CameraExecutionState
+}
+
 sealed interface CameraCatalogState {
     data object Absent : CameraCatalogState
     data class Loading(
@@ -79,6 +110,7 @@ enum class ForegroundExecutionState {
 }
 
 data class CameraRuntimeSnapshot(
+    val execution: CameraExecutionState = CameraExecutionState.Idle,
     val session: CameraSessionState,
     val pairing: CameraPairingState,
     val connection: CameraConnectionExecutionSnapshot?,
@@ -91,15 +123,11 @@ data class CameraRuntimeSnapshot(
     val startupIssue: CameraConnectionIssue?,
 ) {
     val galleryReady: Boolean
-        get() {
-            val readySession = session as? CameraSessionState.TransportReady ?: return false
-            val published = catalog as? CameraCatalogState.PublishedGallerySnapshot ?: return false
-            return published.identity.belongsTo(readySession.identity) &&
-                !download.ownsExclusiveMediaLane
-        }
+        get() = execution is CameraExecutionState.GalleryReady
 
     companion object {
         fun initial(): CameraRuntimeSnapshot = CameraRuntimeSnapshot(
+            execution = CameraExecutionState.Idle,
             session = CameraSessionState.Idle,
             pairing = CameraPairingState.IDLE,
             connection = null,

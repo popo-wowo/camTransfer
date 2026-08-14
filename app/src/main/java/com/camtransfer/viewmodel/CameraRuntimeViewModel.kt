@@ -9,12 +9,11 @@ import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
 import com.camtransfer.download.DownloadTransferMode
 import com.camtransfer.runtime.CameraDownloadState
-import com.camtransfer.runtime.CameraCatalogState
+import com.camtransfer.runtime.CameraExecutionState
 import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeMediaKey
 import com.camtransfer.runtime.CameraPairingState
-import com.camtransfer.runtime.CameraSessionState
 import com.camtransfer.runtime.CameraRuntimeSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionFailure
@@ -102,12 +101,21 @@ internal enum class CameraGalleryEntryAction {
 internal object CameraGalleryEntryPolicy {
     fun action(snapshot: CameraRuntimeSnapshot, cameraID: String?): CameraGalleryEntryAction {
         if (cameraID == null) return CameraGalleryEntryAction.PAIR
-        val ready = snapshot.session as? CameraSessionState.TransportReady
-        if (ready?.identity?.cameraID == cameraID) {
+        val prepared = when (val phase = snapshot.execution) {
+            is CameraExecutionState.SessionPrepared -> phase.session
+            is CameraExecutionState.CatalogLoading -> phase.session
+            is CameraExecutionState.GalleryReady -> phase.session
+            is CameraExecutionState.QuickQuerying -> phase.session
+            else -> null
+        }
+        if (prepared?.cameraID == cameraID) {
             return if (snapshot.galleryReady) CameraGalleryEntryAction.NONE else CameraGalleryEntryAction.LOAD_GALLERY
         }
-        if (snapshot.session is CameraSessionState.Connecting ||
-            snapshot.session is CameraSessionState.Disconnecting
+        if (snapshot.execution is CameraExecutionState.Connecting ||
+            snapshot.execution is CameraExecutionState.Terminating ||
+            snapshot.execution is CameraExecutionState.DownloadAdmitting ||
+            snapshot.execution is CameraExecutionState.Downloading ||
+            snapshot.execution is CameraExecutionState.Recovering
         ) return CameraGalleryEntryAction.NONE
         return CameraGalleryEntryAction.CONNECT_AND_LOAD
     }
@@ -137,31 +145,45 @@ data class CameraRuntimeConnectionPresentation(
             val state = when {
                 snapshot.pairing == CameraPairingState.SCANNING -> ConnectionState.SCANNING
                 snapshot.pairing == CameraPairingState.AWAITING_CONFIRMATION -> ConnectionState.WAITING_CAMERA_CONFIRMATION
-                failure != null || snapshot.session is CameraSessionState.Failed -> ConnectionState.ERROR
-                snapshot.galleryReady -> ConnectionState.CONNECTED
-                snapshot.session is CameraSessionState.TransportReady &&
-                    snapshot.catalog is CameraCatalogState.Loading -> ConnectionState.CATALOG_LOADING
-                snapshot.session is CameraSessionState.TransportReady -> ConnectionState.TRANSPORT_READY
-                snapshot.session is CameraSessionState.Disconnecting -> ConnectionState.CONNECTING_PTP
-                snapshot.session is CameraSessionState.Connecting -> stateForBarrier(execution?.currentBarrier)
-                hasRememberedPairing -> ConnectionState.PAIRED
-                else -> ConnectionState.IDLE
+                else -> when (snapshot.execution) {
+                    is CameraExecutionState.Failed -> ConnectionState.ERROR
+                    is CameraExecutionState.GalleryReady,
+                    is CameraExecutionState.DownloadAdmitting,
+                    is CameraExecutionState.Downloading,
+                    -> ConnectionState.CONNECTED
+                    is CameraExecutionState.CatalogLoading,
+                    is CameraExecutionState.QuickQuerying,
+                    -> ConnectionState.CATALOG_LOADING
+                    is CameraExecutionState.SessionPrepared -> ConnectionState.TRANSPORT_READY
+                    is CameraExecutionState.Terminating,
+                    is CameraExecutionState.Recovering,
+                    -> ConnectionState.CONNECTING_PTP
+                    is CameraExecutionState.Connecting -> stateForBarrier(execution?.currentBarrier)
+                    CameraExecutionState.Idle -> if (hasRememberedPairing) ConnectionState.PAIRED else ConnectionState.IDLE
+                }
             }
             val status = when {
                 snapshot.pairing == CameraPairingState.SCANNING -> "正在发现相机"
                 snapshot.pairing == CameraPairingState.AWAITING_CONFIRMATION -> "等待相机完成配对确认"
-                failure != null -> "连接失败：${failure.barrier.name}"
-                snapshot.galleryReady -> "相机相册已就绪"
-                snapshot.session is CameraSessionState.TransportReady &&
-                    snapshot.catalog is CameraCatalogState.Loading -> "正在读取相机相册"
-                snapshot.session is CameraSessionState.TransportReady -> "相机会话已建立，等待读取相册"
-                snapshot.session is CameraSessionState.Disconnecting -> "正在安全断开相机"
-                snapshot.session is CameraSessionState.Connecting -> statusForBarrier(
-                    execution?.currentBarrier,
-                    hasRememberedPairing,
-                )
-                hasRememberedPairing -> "相机已配对"
-                else -> "尚未配对相机"
+                else -> when (snapshot.execution) {
+                    is CameraExecutionState.Failed -> failure?.let { "连接失败：${it.barrier.name}" }
+                        ?: snapshot.execution.failure.message
+                    is CameraExecutionState.GalleryReady -> "相机相册已就绪"
+                    is CameraExecutionState.DownloadAdmitting,
+                    is CameraExecutionState.Downloading,
+                    -> "正在从相机下载文件"
+                    is CameraExecutionState.CatalogLoading,
+                    is CameraExecutionState.QuickQuerying,
+                    -> "正在读取相机相册"
+                    is CameraExecutionState.SessionPrepared -> "相机会话已建立，等待读取相册"
+                    is CameraExecutionState.Terminating -> "正在安全断开相机"
+                    is CameraExecutionState.Recovering -> "正在恢复相机传输"
+                    is CameraExecutionState.Connecting -> statusForBarrier(
+                        execution?.currentBarrier,
+                        hasRememberedPairing,
+                    )
+                    CameraExecutionState.Idle -> if (hasRememberedPairing) "相机已配对" else "尚未配对相机"
+                }
             }
             return CameraRuntimeConnectionPresentation(
                 state = state,
@@ -302,7 +324,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     private val disconnectIntentKeys = CameraDisconnectIntentKeys()
 
     val snapshot = client.snapshot
-    val gallerySession = client.gallerySession
+    val galleryPresentation = client.galleryPresentation
+    val galleryIntents = client.galleryIntents
 
     private val _pairedCameras = MutableStateFlow<List<CameraVendorPairedCameraRecord>>(emptyList())
     val pairedCameras: StateFlow<List<CameraVendorPairedCameraRecord>> = _pairedCameras.asStateFlow()
@@ -475,8 +498,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         if (_isTransferring.value) return
         val queued = _items.value.filter { it.state == TransferState.PENDING }
         if (queued.isEmpty()) return
-        val gallery = gallerySession.value ?: return
-        val mediaByHandle = gallery.snapshot.media.associateBy { it.locator.objectHandle.toInt() }
+        val gallery = galleryPresentation.value.catalog ?: return
+        val mediaByHandle = gallery.media.associateBy { it.locator.objectHandle.toInt() }
         val selectedMedia = queued.mapNotNull { mediaByHandle[it.file.info.handle] }
         if (selectedMedia.size != queued.size) return
         val batchID = UUID.randomUUID()

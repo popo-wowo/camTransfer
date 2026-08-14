@@ -9,7 +9,8 @@ import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeSnapshot
-import com.camtransfer.gallery.CameraGallerySession
+import com.camtransfer.gallery.CameraGalleryIntentGateway
+import com.camtransfer.gallery.CameraGalleryPresentation
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -31,13 +32,16 @@ class CameraRuntimeClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
-    private val _gallerySession = MutableStateFlow<CameraGallerySession?>(null)
-    val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
+    private val _galleryPresentation = MutableStateFlow(CameraGalleryPresentation.empty())
+    val galleryPresentation: StateFlow<CameraGalleryPresentation> = _galleryPresentation.asStateFlow()
+    private val _galleryIntents = MutableStateFlow<CameraGalleryIntentGateway?>(null)
+    val galleryIntents: StateFlow<CameraGalleryIntentGateway?> = _galleryIntents.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private var bound = false
     private var pendingBind: CompletableDeferred<Unit>? = null
     private var snapshotCollector: Job? = null
-    private var galleryCollector: Job? = null
+    private var galleryPresentationCollector: Job? = null
+    private var galleryIntentCollector: Job? = null
     private var collectorGeneration = 0L
 
     private val connection = object : ServiceConnection {
@@ -47,23 +51,32 @@ class CameraRuntimeClient(
             bound = true
             val generation = ++collectorGeneration
             val previousSnapshotCollector = snapshotCollector
-            val previousGalleryCollector = galleryCollector
+            val previousGalleryPresentationCollector = galleryPresentationCollector
+            val previousGalleryIntentCollector = galleryIntentCollector
             previousSnapshotCollector?.cancel()
-            previousGalleryCollector?.cancel()
+            previousGalleryPresentationCollector?.cancel()
+            previousGalleryIntentCollector?.cancel()
             snapshotCollector = null
-            galleryCollector = null
+            galleryPresentationCollector = null
+            galleryIntentCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
-                previousGalleryCollector?.cancelAndJoin()
+                previousGalleryPresentationCollector?.cancelAndJoin()
+                previousGalleryIntentCollector?.cancelAndJoin()
                 if (generation != collectorGeneration || binder !== runtimeBinder) return@launch
                 snapshotCollector = launch {
                     runtimeBinder.runtime.snapshot.collect {
                         if (generation == collectorGeneration) _snapshot.value = it
                     }
                 }
-                galleryCollector = launch {
-                    runtimeBinder.runtime.gallerySession.collect {
-                        if (generation == collectorGeneration) _gallerySession.value = it
+                galleryPresentationCollector = launch {
+                    runtimeBinder.runtime.galleryPresentation.collect {
+                        if (generation == collectorGeneration) _galleryPresentation.value = it
+                    }
+                }
+                galleryIntentCollector = launch {
+                    runtimeBinder.runtime.galleryIntents.collect {
+                        if (generation == collectorGeneration) _galleryIntents.value = it
                     }
                 }
             }
@@ -76,17 +89,22 @@ class CameraRuntimeClient(
             bound = false
             collectorGeneration += 1
             val previousSnapshotCollector = snapshotCollector
-            val previousGalleryCollector = galleryCollector
+            val previousGalleryPresentationCollector = galleryPresentationCollector
+            val previousGalleryIntentCollector = galleryIntentCollector
             previousSnapshotCollector?.cancel()
-            previousGalleryCollector?.cancel()
+            previousGalleryPresentationCollector?.cancel()
+            previousGalleryIntentCollector?.cancel()
             snapshotCollector = null
-            galleryCollector = null
+            galleryPresentationCollector = null
+            galleryIntentCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
-                previousGalleryCollector?.cancelAndJoin()
+                previousGalleryPresentationCollector?.cancelAndJoin()
+                previousGalleryIntentCollector?.cancelAndJoin()
             }
             _snapshot.value = CameraRuntimeSnapshot.initial()
-            _gallerySession.value = null
+            _galleryPresentation.value = CameraGalleryPresentation.empty()
+            _galleryIntents.value = null
         }
     }
 
@@ -130,9 +148,11 @@ class CameraRuntimeClient(
         binder = null
         collectorGeneration += 1
         snapshotCollector?.cancel()
-        galleryCollector?.cancel()
+        galleryPresentationCollector?.cancel()
+        galleryIntentCollector?.cancel()
         snapshotCollector = null
-        galleryCollector = null
+        galleryPresentationCollector = null
+        galleryIntentCollector = null
         scope.cancel()
         controller.stopIfIdle()
     }

@@ -1112,6 +1112,43 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun staleGalleryIntentIsRejectedAfterDownloadAdmission() = runBlocking {
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply { this.downloadGate = downloadGate }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "intent-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "intent-gallery", "all"))
+        val gateway = requireNotNull(runtime.galleryIntents.value)
+        val batchID = UUID.randomUUID()
+
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    batchID = batchID,
+                    mediaKeys = listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                    mode = DownloadTransferMode.ORIGINAL,
+                ),
+                "intent-download",
+                batchID.toString(),
+            ),
+        )
+
+        assertTrue(
+            runtime.snapshot.value.execution is CameraExecutionState.DownloadAdmitting ||
+                runtime.snapshot.value.execution is CameraExecutionState.Downloading,
+        )
+        assertFalse(gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 2L))
+        downloadGate.complete(Unit)
+        runtime.close()
+    }
+
+    @Test
     fun newManualDownloadReplacesAnOlderFailedRecoverableBatch() = runBlocking {
         val operations = FakeOperations()
         val sink = FailFirstAcquireSink()

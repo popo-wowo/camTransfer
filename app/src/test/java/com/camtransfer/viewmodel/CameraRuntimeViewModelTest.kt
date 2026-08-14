@@ -1,6 +1,8 @@
 package com.camtransfer.viewmodel
 
 import com.camtransfer.runtime.CameraCatalogState
+import com.camtransfer.runtime.CameraExecutionState
+import com.camtransfer.runtime.CameraRuntimeFailure
 import com.camtransfer.runtime.CameraRuntimeSnapshot
 import com.camtransfer.runtime.CameraPairingState
 import com.camtransfer.runtime.CameraSessionState
@@ -29,6 +31,7 @@ class CameraRuntimeViewModelTest {
         )
         val presentation = CameraRuntimeConnectionPresentation.from(
             CameraRuntimeSnapshot.initial().copy(
+                execution = CameraExecutionState.CatalogLoading(session, previous = null),
                 session = CameraSessionState.TransportReady(session),
                 catalog = CameraCatalogState.Loading(session, catalogGeneration = 3),
             ),
@@ -41,6 +44,40 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
+    fun connectionPresentationUsesOnlyAuthoritativeExecutionPhase() {
+        val session = com.camtransfer.runtime.CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = com.camtransfer.runtime.CameraTransportKind.WIFI_PTP,
+            generation = 8,
+        )
+        val catalog = com.camtransfer.runtime.CameraCatalogIdentity(
+            cameraID = session.cameraID,
+            sessionID = session.sessionID,
+            catalogGeneration = 1,
+            snapshotID = UUID.randomUUID(),
+            queryFingerprint = "all",
+        )
+        val legacyLooksReady = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.TransportReady(session),
+            catalog = CameraCatalogState.PublishedGallerySnapshot(catalog),
+            execution = CameraExecutionState.SessionPrepared(session),
+        )
+        val authoritativeReady = CameraRuntimeSnapshot.initial().copy(
+            execution = CameraExecutionState.GalleryReady(session, catalog),
+        )
+
+        assertEquals(
+            ConnectionState.TRANSPORT_READY,
+            CameraRuntimeConnectionPresentation.from(legacyLooksReady, true).state,
+        )
+        assertEquals(
+            ConnectionState.CONNECTED,
+            CameraRuntimeConnectionPresentation.from(authoritativeReady, true).state,
+        )
+    }
+
+    @Test
     fun presentationComesFromRuntimeBarrierAndFirstFailure() {
         val failure = CameraConnectionFailure(
             CameraConnectionFailureKind.WIFI_BINDING_FAILED,
@@ -48,6 +85,9 @@ class CameraRuntimeViewModelTest {
             "wifi bind failed",
         )
         val snapshot = CameraRuntimeSnapshot.initial().copy(
+            execution = CameraExecutionState.Failed(
+                CameraRuntimeFailure(failure.kind.name, failure.detail),
+            ),
             session = CameraSessionState.Connecting(3),
             connection = execution(
                 generation = 3,
@@ -70,6 +110,8 @@ class CameraRuntimeViewModelTest {
         val viewModel = File("src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt").readText()
         val main = File("src/main/java/com/camtransfer/MainActivity.kt").readText()
         val connectScreen = File("src/main/java/com/camtransfer/ui/ConnectScreen.kt").readText()
+        val runtimeClient = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
+        val browseViewModel = File("src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt").readText()
 
         assertFalse(viewModel.contains("MutableStateFlow<CameraConnectionStep"))
         assertFalse(viewModel.contains("MutableStateFlow<CameraConnectionIssue"))
@@ -79,6 +121,11 @@ class CameraRuntimeViewModelTest {
         assertFalse(connectScreen.contains("onStepConfirmed"))
         assertFalse(Regex("LaunchedEffect\\([^)]*\\)\\s*\\{[^}]*LoadGallery", RegexOption.DOT_MATCHES_ALL).containsMatchIn(main))
         assertFalse(Regex("LaunchedEffect\\([^)]*\\)\\s*\\{[^}]*\\.connect\\(", RegexOption.DOT_MATCHES_ALL).containsMatchIn(main))
+        assertFalse(runtimeClient.contains("CameraGallerySession"))
+        assertFalse(runtimeClient.contains("gallerySession"))
+        assertFalse(viewModel.contains("gallerySession"))
+        assertFalse(main.contains("gallerySession"))
+        assertFalse(browseViewModel.contains("CameraGallerySession"))
     }
 
     @Test
@@ -104,6 +151,9 @@ class CameraRuntimeViewModelTest {
         val issue = com.camtransfer.service.CameraConnectionIssue.pairingRegistrationOutOfSync("X-T5")
         val presentation = CameraRuntimeConnectionPresentation.from(
             CameraRuntimeSnapshot.initial().copy(
+                execution = CameraExecutionState.Failed(
+                    CameraRuntimeFailure("PAIRING_FAILED", issue.detail),
+                ),
                 session = CameraSessionState.Failed(identity = null, issueID = UUID.randomUUID()),
                 startupIssue = issue,
             ),
@@ -310,6 +360,7 @@ class CameraRuntimeViewModelTest {
             CameraGalleryEntryAction.NONE,
             CameraGalleryEntryPolicy.action(
                 CameraRuntimeSnapshot.initial().copy(
+                    execution = CameraExecutionState.GalleryReady(identity, catalog),
                     session = CameraSessionState.TransportReady(identity),
                     catalog = CameraCatalogState.PublishedGallerySnapshot(catalog),
                 ),
@@ -320,6 +371,7 @@ class CameraRuntimeViewModelTest {
             CameraGalleryEntryAction.LOAD_GALLERY,
             CameraGalleryEntryPolicy.action(
                 CameraRuntimeSnapshot.initial().copy(
+                    execution = CameraExecutionState.SessionPrepared(identity),
                     session = CameraSessionState.TransportReady(identity),
                     catalog = CameraCatalogState.Absent,
                 ),
@@ -340,6 +392,7 @@ class CameraRuntimeViewModelTest {
     fun rememberedDirectReconnectIsNotPresentedAsFreshCameraDiscovery() {
         val presentation = CameraRuntimeConnectionPresentation.from(
             CameraRuntimeSnapshot.initial().copy(
+                execution = CameraExecutionState.Connecting(4),
                 session = CameraSessionState.Connecting(4),
                 connection = execution(4, CameraConnectionBarrier.DISCOVERING, failure = null),
             ),

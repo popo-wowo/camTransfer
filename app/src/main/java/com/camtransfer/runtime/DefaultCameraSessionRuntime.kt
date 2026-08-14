@@ -12,6 +12,11 @@ import com.camtransfer.download.DownloadRuntimeState
 import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadStopDisposition
 import com.camtransfer.gallery.CameraGallerySession
+import com.camtransfer.gallery.CameraGalleryHDPreviewFocus
+import com.camtransfer.gallery.CameraGalleryHDPreviewMode
+import com.camtransfer.gallery.CameraGalleryIntentGateway
+import com.camtransfer.gallery.CameraGalleryMode
+import com.camtransfer.gallery.CameraGalleryPresentation
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraMediaAccess
 import com.camtransfer.media.CatalogMediaGateway
@@ -28,6 +33,7 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.service.CameraPairingIssueException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -43,8 +49,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -110,7 +121,33 @@ class DefaultCameraSessionRuntime(
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     override val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
     private val _gallerySession = MutableStateFlow<CameraGallerySession?>(null)
+    @Deprecated("Runtime-internal compatibility only; UI must use galleryPresentation")
     override val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
+    private val _galleryMode = MutableStateFlow(CameraGalleryMode.THUMBNAILS)
+    private val _galleryIntents = MutableStateFlow<CameraGalleryIntentGateway?>(null)
+    override val galleryIntents: StateFlow<CameraGalleryIntentGateway?> = _galleryIntents.asStateFlow()
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    override val galleryPresentation: StateFlow<CameraGalleryPresentation> = _gallerySession
+        .flatMapLatest { gallery ->
+            if (gallery == null) {
+                flowOf(CameraGalleryPresentation.empty())
+            } else {
+                combine(
+                    gallery.currentSnapshot,
+                    gallery.thumbnailPipelineState,
+                    gallery.hdPreviewPipelineState,
+                    _galleryMode,
+                ) { catalog, thumbnails, hd, mode ->
+                    CameraGalleryPresentation(
+                        catalog = catalog,
+                        thumbnails = thumbnails,
+                        hd = hd.takeIf { it.focus != null },
+                        mode = mode,
+                    )
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, CameraGalleryPresentation.empty())
     private var activeDownloadJob: Job? = null
     private var activeDownloadBatchID: UUID? = null
     private var galleryAccess: CameraMediaAccess<GalleryMediaGateway>? = null
@@ -179,7 +216,7 @@ class DefaultCameraSessionRuntime(
         _gallerySession.value?.cancelMediaPipelines()
         galleryAccess?.release()
         galleryAccess = null
-        _gallerySession.value = null
+        clearGalleryPublication()
         catalogRuntime.clearSession(identity)
     }
 
@@ -215,7 +252,7 @@ class DefaultCameraSessionRuntime(
         runCatching { _gallerySession.value?.cancelMediaPipelines() }
         runCatching { galleryAccess?.release() }
         galleryAccess = null
-        _gallerySession.value = null
+        clearGalleryPublication()
         var cleanupFailure: Throwable? = null
         try {
             cancelMetadataExpansion()
@@ -404,7 +441,7 @@ class DefaultCameraSessionRuntime(
         val published = catalogRuntime.installGallerySnapshot(candidate)
         val newGalleryAccess = session.acquireGalleryAccess("gallery:${published.identity.snapshotID}")
         galleryAccess = newGalleryAccess
-        _gallerySession.value = CameraGallerySession(
+        val gallery = CameraGallerySession(
             snapshot = published,
             gateway = newGalleryAccess.gateway,
             isCurrentCatalog = catalogRuntime::isCurrentPublished,
@@ -422,6 +459,9 @@ class DefaultCameraSessionRuntime(
             },
             scope = scope,
         )
+        _galleryMode.value = CameraGalleryMode.THUMBNAILS
+        _gallerySession.value = gallery
+        _galleryIntents.value = galleryIntentGateway(session.identity, published.identity, gallery)
         startMetadataExpansion(newGalleryAccess.gateway)
         publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
         return published.identity.snapshotID.toString()
@@ -439,7 +479,13 @@ class DefaultCameraSessionRuntime(
         val selected = command.mediaKeys.map { key ->
             requireNotNull(mediaByKey[key]) { "download media key is not in the current Gallery: $key" }
         }
-        val access = acquireDownloadAccess(session, command.batchID)
+        publish(CameraRuntimeEvent.DownloadAdmissionStarted(command.batchID))
+        val access = try {
+            acquireDownloadAccess(session, command.batchID)
+        } catch (error: Throwable) {
+            publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+            throw error
+        }
         val hydrated = try {
             catalogRuntime.hydrateSelectedMedia(
                 gatewayIdentity = access.gateway.identity,
@@ -448,7 +494,8 @@ class DefaultCameraSessionRuntime(
                 orderedHandles = selected.map { it.locator.objectHandle },
             )
         } catch (error: Throwable) {
-            releaseDownloadAccess(session, access)
+            runCatching { releaseDownloadAccess(session, access) }
+            publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
             throw error
         }
         val request = DownloadBatchRequest(
@@ -501,12 +548,13 @@ class DefaultCameraSessionRuntime(
                 val nextGeneration =
                     (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
                 _gallerySession.value?.cancelMediaPipelines()
-                _gallerySession.value = null
+                clearGalleryPublication()
                 publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextGeneration))
             }
         } else {
             null
         }
+        publish(CameraRuntimeEvent.QuickQueryStarted(session.identity, command.batchID))
         val catalogAccess = session.acquireCatalogReplacementAccess("quick-catalog:${command.batchID}") {
             cancelMetadataExpansion()
             _gallerySession.value?.suspendMediaPipelines()
@@ -532,6 +580,7 @@ class DefaultCameraSessionRuntime(
             )
             return "no-match:${command.batchID}"
         }
+        publish(CameraRuntimeEvent.DownloadAdmissionStarted(command.batchID))
         val access = acquireDownloadAccess(session, command.batchID)
         val ephemeralSnapshot = com.camtransfer.catalog.CameraGallerySnapshot(
             identity = selection.candidate.identity,
@@ -890,6 +939,69 @@ class DefaultCameraSessionRuntime(
         check(downloadRuntime.discard(command.batchID, sink)) { "recoverable batch does not exist" }
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Discarded(command.batchID)))
         return command.batchID.toString()
+    }
+
+    private fun galleryIntentGateway(
+        session: CameraSessionIdentity,
+        catalog: CameraCatalogIdentity,
+        gallery: CameraGallerySession,
+    ): CameraGalleryIntentGateway {
+        val fence = CameraSessionFence.from(session)
+        val latestViewportRevision = AtomicLong(0L)
+        return object : CameraGalleryIntentGateway {
+            override suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean {
+                if (revision <= 0L || !acceptsGalleryIntent(fence, catalog, gallery)) return false
+                while (true) {
+                    val previous = latestViewportRevision.get()
+                    if (revision < previous) return false
+                    if (latestViewportRevision.compareAndSet(previous, revision)) break
+                }
+                val mediaByHandle = gallery.snapshot.media.associateBy { it.locator.objectHandle }
+                val media = handles.distinct().map { handle -> mediaByHandle[handle] ?: return false }
+                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
+                gallery.submitThumbnailViewport(media)
+                return acceptsGalleryIntent(fence, catalog, gallery)
+            }
+
+            override suspend fun activateHd(
+                currentHandle: Long,
+                mode: CameraGalleryHDPreviewMode,
+            ): Boolean {
+                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
+                val media = gallery.snapshot.media.firstOrNull {
+                    it.locator.objectHandle == currentHandle
+                } ?: return false
+                _galleryMode.value = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+                gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
+                gallery.activateHighDefinitionFocus(CameraGalleryHDPreviewFocus(mode, media))
+                return acceptsGalleryIntent(fence, catalog, gallery)
+            }
+
+            override suspend fun exitHd(): Boolean {
+                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
+                _galleryMode.value = CameraGalleryMode.THUMBNAILS
+                gallery.setMode(CameraGalleryMode.THUMBNAILS)
+                return true
+            }
+        }
+    }
+
+    private fun acceptsGalleryIntent(
+        fence: CameraSessionFence,
+        catalog: CameraCatalogIdentity,
+        gallery: CameraGallerySession,
+    ): Boolean {
+        val phase = _snapshot.value.execution as? CameraExecutionState.GalleryReady ?: return false
+        return CameraSessionFence.from(phase.session) == fence &&
+            phase.catalog == catalog &&
+            _gallerySession.value === gallery &&
+            catalogRuntime.isCurrentPublished(catalog)
+    }
+
+    private fun clearGalleryPublication() {
+        _galleryIntents.value = null
+        _gallerySession.value = null
+        _galleryMode.value = CameraGalleryMode.THUMBNAILS
     }
 
     private suspend fun publish(event: CameraRuntimeEvent) {

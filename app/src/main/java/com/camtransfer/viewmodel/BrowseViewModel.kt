@@ -2,10 +2,10 @@ package com.camtransfer.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.camtransfer.gallery.CameraGallerySession
-import com.camtransfer.gallery.CameraGalleryHDPreviewFocus
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
 import com.camtransfer.gallery.CameraGalleryHDPreviewLoadState
+import com.camtransfer.gallery.CameraGalleryIntentGateway
+import com.camtransfer.gallery.CameraGalleryPresentation
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.viewmodel.gallery.GalleryBrowseMode
@@ -19,16 +19,13 @@ import java.time.LocalDate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
 
 class BrowseViewModel : ViewModel() {
-    private var gallery: CameraGallerySession? = null
-    private var snapshotCollectionJob: Job? = null
-    private var thumbnailCollectionJob: Job? = null
-    private var hdPreviewCollectionJob: Job? = null
+    private var galleryIntents: CameraGalleryIntentGateway? = null
+    private var catalogIdentity: com.camtransfer.runtime.CameraCatalogIdentity? = null
+    private var viewportRevision = 0L
     private var mediaByHandle = emptyMap<Int, com.camtransfer.media.CameraMediaReference>()
     private val thumbnailStore = GalleryThumbnailStore()
-    private val thumbnailLoadsInFlight = mutableSetOf<Int>()
     private val previewStore = GalleryPreviewStore()
     private val selection = GallerySelectionController()
     private val browseMode = GalleryBrowseModeController()
@@ -52,46 +49,42 @@ class BrowseViewModel : ViewModel() {
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
-    fun attach(session: CameraGallerySession?) {
-        snapshotCollectionJob?.cancel()
-        thumbnailCollectionJob?.cancel()
-        hdPreviewCollectionJob?.cancel()
-        snapshotCollectionJob = null
-        thumbnailCollectionJob = null
-        hdPreviewCollectionJob = null
-        synchronized(thumbnailLoadsInFlight) { thumbnailLoadsInFlight.clear() }
-        gallery = session
-        if (session == null) {
+    fun attach(
+        presentation: CameraGalleryPresentation,
+        intents: CameraGalleryIntentGateway?,
+    ) {
+        val catalog = presentation.catalog
+        if (catalog == null) {
             reset()
             return
         }
-        publishSnapshot(session.currentSnapshot.value)
-        snapshotCollectionJob = viewModelScope.launch {
-            session.currentSnapshot.collect(::publishSnapshot)
+        if (catalogIdentity != catalog.identity) {
+            thumbnailStore.clear()
+            previewStore.clear()
+            viewportRevision = 0L
         }
-        thumbnailCollectionJob = viewModelScope.launch {
-            session.thumbnailPipelineState.collect { state ->
-                state.cache.forEach { (handle, bytes) -> thumbnailStore.put(handle.toInt(), bytes) }
-                state.terminalFailure?.cause?.message?.let { _error.value = it }
-            }
+        catalogIdentity = catalog.identity
+        galleryIntents = intents
+        publishSnapshot(catalog)
+        presentation.thumbnails.cache.forEach { (handle, bytes) ->
+            thumbnailStore.put(handle.toInt(), bytes)
         }
-        hdPreviewCollectionJob = viewModelScope.launch {
-            session.hdPreviewPipelineState.collect { state ->
-                state.entries.forEach { (handle, loadState) ->
-                    when (loadState) {
-                        CameraGalleryHDPreviewLoadState.Loading -> previewStore.markLoading(handle.toInt())
-                        is CameraGalleryHDPreviewLoadState.Loaded -> {
-                            previewStore.clearLoading(handle.toInt())
-                            previewStore.markLoaded(handle.toInt(), loadState.bytes)
-                        }
-                        is CameraGalleryHDPreviewLoadState.Failed -> {
-                            previewStore.clearLoading(handle.toInt())
-                            previewStore.markFailed(handle.toInt())
-                        }
+        presentation.thumbnails.terminalFailure?.cause?.message?.let { _error.value = it }
+        presentation.hd?.let { state ->
+            state.entries.forEach { (handle, loadState) ->
+                when (loadState) {
+                    CameraGalleryHDPreviewLoadState.Loading -> previewStore.markLoading(handle.toInt())
+                    is CameraGalleryHDPreviewLoadState.Loaded -> {
+                        previewStore.clearLoading(handle.toInt())
+                        previewStore.markLoaded(handle.toInt(), loadState.bytes)
+                    }
+                    is CameraGalleryHDPreviewLoadState.Failed -> {
+                        previewStore.clearLoading(handle.toInt())
+                        previewStore.markFailed(handle.toInt())
                     }
                 }
-                state.terminalFailure?.message?.let { _error.value = it }
             }
+            state.terminalFailure?.message?.let { _error.value = it }
         }
     }
 
@@ -102,10 +95,10 @@ class BrowseViewModel : ViewModel() {
     fun thumbnailState(handle: Int) = thumbnailStore.thumbnailState(handle)
 
     fun loadVisibleThumbnails(handles: List<Int>) {
-        val current = gallery ?: return
-        val media = handles.distinct().mapNotNull(mediaByHandle::get)
+        val current = galleryIntents ?: return
+        val nextRevision = ++viewportRevision
         viewModelScope.launch {
-            runCatching { current.submitThumbnailViewport(media) }
+            runCatching { current.submitViewport(handles.distinct().map(Int::toLong), nextRevision) }
                 .onFailure { _error.value = it.message }
         }
     }
@@ -113,22 +106,22 @@ class BrowseViewModel : ViewModel() {
     fun loadPreviewThumbnails(handles: List<Int>) = loadVisibleThumbnails(handles)
 
     fun loadPreviewImage(file: CameraFile) {
-        val current = gallery ?: return
-        val media = mediaByHandle[file.info.handle] ?: return
+        val current = galleryIntents ?: return
+        if (mediaByHandle[file.info.handle] == null) return
         previewStore.markLoading(file.info.handle)
         viewModelScope.launch {
-            runCatching {
-                current.activateHighDefinitionFocus(
-                    CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media),
-                )
-            }
+            runCatching { current.activateHd(file.info.handle.toLong(), CameraGalleryHDPreviewMode.LIST) }
                 .onFailure { previewStore.markFailed(file.info.handle); _error.value = it.message }
         }
     }
 
     fun setBrowseMode(mode: GalleryBrowseMode) {
         browseMode.setMode(mode)
-        if (mode == GalleryBrowseMode.HD_PREVIEW) syncHighDefinitionSession()
+        if (mode == GalleryBrowseMode.HD_PREVIEW) {
+            syncHighDefinitionSession()
+        } else {
+            galleryIntents?.let { intents -> viewModelScope.launch { intents.exitHd() } }
+        }
     }
 
     fun setHighDefinitionPreviewDate(date: LocalDate) {
@@ -142,20 +135,11 @@ class BrowseViewModel : ViewModel() {
     }
 
     fun prioritizeHighDefinitionPreviewVisibleHandles(handles: List<Int>) {
-        val current = gallery ?: return
-        val ordered = handles.distinct().mapNotNull(mediaByHandle::get)
-        val currentMedia = ordered.firstOrNull() ?: return
+        val current = galleryIntents ?: return
+        val currentHandle = handles.distinct().firstOrNull { it in mediaByHandle } ?: return
         viewModelScope.launch {
-            runCatching {
-                current.activateHighDefinitionFocus(
-                    CameraGalleryHDPreviewFocus(
-                        mode = CameraGalleryHDPreviewMode.FULLSCREEN,
-                        current = currentMedia,
-                        next = ordered.getOrNull(1),
-                        previous = ordered.getOrNull(2),
-                    ),
-                )
-            }.onFailure { previewStore.markFailed(currentMedia.locator.objectHandle.toInt()) }
+            runCatching { current.activateHd(currentHandle.toLong(), CameraGalleryHDPreviewMode.FULLSCREEN) }
+                .onFailure { previewStore.markFailed(currentHandle) }
         }
     }
 
@@ -164,19 +148,14 @@ class BrowseViewModel : ViewModel() {
     fun clearSelection() = selection.clear()
 
     fun reset() {
-        snapshotCollectionJob?.cancel()
-        thumbnailCollectionJob?.cancel()
-        hdPreviewCollectionJob?.cancel()
-        snapshotCollectionJob = null
-        thumbnailCollectionJob = null
-        hdPreviewCollectionJob = null
-        gallery = null
+        galleryIntents = null
+        catalogIdentity = null
+        viewportRevision = 0L
         mediaByHandle = emptyMap()
         _files.value = emptyList()
         _objectInfoByHandle.value = emptyMap()
         _highDefinitionPreviewItems.value = emptyList()
         thumbnailStore.clear()
-        synchronized(thumbnailLoadsInFlight) { thumbnailLoadsInFlight.clear() }
         previewStore.clear()
         selection.clear()
         _error.value = null

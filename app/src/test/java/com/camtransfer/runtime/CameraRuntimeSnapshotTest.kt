@@ -218,10 +218,12 @@ class CameraRuntimeSnapshotTest {
     @Test
     fun matchingPublishedCatalogIsGalleryReadyWhenDownloadDoesNotOwnLane() {
         val session = sessionIdentity(generation = 2)
+        val catalog = catalogIdentity(session)
 
         val snapshot = CameraRuntimeSnapshot.initial().copy(
+            execution = CameraExecutionState.GalleryReady(session, catalog),
             session = CameraSessionState.TransportReady(session),
-            catalog = CameraCatalogState.PublishedGallerySnapshot(catalogIdentity(session)),
+            catalog = CameraCatalogState.PublishedGallerySnapshot(catalog),
             download = CameraDownloadState.Idle,
         )
 
@@ -275,6 +277,31 @@ class CameraRuntimeSnapshotTest {
                 download = CameraDownloadState.Recovering(batchID = UUID.randomUUID()),
             ).galleryReady,
         )
+    }
+
+    @Test
+    fun galleryReadyTransitionsThroughDownloadAdmissionBeforeDownloading() {
+        val session = sessionIdentity(generation = 6)
+        val catalog = catalogIdentity(session)
+        val batchID = UUID.randomUUID()
+        val ready = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.TransportReady(session),
+            catalog = CameraCatalogState.PublishedGallerySnapshot(catalog),
+            execution = CameraExecutionState.GalleryReady(session, catalog),
+        )
+
+        val admitting = CameraRuntimeReducer.reduce(
+            ready,
+            CameraRuntimeEvent.DownloadAdmissionStarted(batchID),
+        )
+        val downloading = CameraRuntimeReducer.reduce(
+            admitting,
+            CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Active(batchID)),
+        )
+
+        assertEquals(CameraExecutionState.DownloadAdmitting(batchID), admitting.execution)
+        assertFalse(admitting.galleryReady)
+        assertEquals(CameraExecutionState.Downloading(batchID), downloading.execution)
     }
 
     private fun sessionIdentity(generation: Long): CameraSessionIdentity = CameraSessionIdentity(
