@@ -142,7 +142,7 @@ class WifiConnector(
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(net: Network) {
-                Log.d(TAG, "WiFi available: $net elapsedMs=${elapsedMs()}")
+                Log.d(TAG, "WiFi available elapsedMs=${elapsedMs()}")
                 DiagnosticLog.append(
                     context,
                     TAG,
@@ -179,7 +179,7 @@ class WifiConnector(
             }
 
             override fun onLost(net: Network) {
-                Log.w(TAG, "WiFi lost: $net")
+                Log.w(TAG, "WiFi lost")
                 val event = callbackState.onLost(net.networkHandle)
                 if (event != null && network == net) {
                     network = null
@@ -201,7 +201,7 @@ class WifiConnector(
         cm.requestNetwork(request, cb)
         Log.d(
             TAG,
-            "Requesting WiFi: ssid=${configuration.ssid} hidden=${configuration.isHidden} " +
+            "Requesting WiFi: hidden=${configuration.isHidden} ssidLength=${configuration.ssid.length} " +
                 "hasBssid=${configuration.bssid != null} passphraseLength=${configuration.passphrase.length}",
         )
         DiagnosticLog.append(

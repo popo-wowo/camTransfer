@@ -10,7 +10,9 @@ import com.camtransfer.model.CameraFile
 import com.camtransfer.protocol.PtpObjectFormat
 import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
 import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.CameraDiagnosticID
 import java.io.File
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -138,6 +140,41 @@ class DiagnosticCameraRuntimeTelemetrySink(context: Context) : CameraRuntimeTele
 
     override fun emit(event: CameraRuntimeLogEvent) {
         runCatching { DiagnosticLog.appendRuntime(applicationContext, event) }
+    }
+}
+
+internal class CameraDiagnosticIdentityStore(context: Context) {
+    private val preferences = context.applicationContext.getSharedPreferences(
+        "camtransfer.diagnostic.identity",
+        Context.MODE_PRIVATE,
+    )
+
+    fun opaqueID(cameraID: String): CameraDiagnosticID =
+        CameraDiagnosticID.from(cameraID, installationSalt())
+
+    @Synchronized
+    private fun installationSalt(): ByteArray {
+        val existing = preferences.getString(SaltKey, null)?.decodeHex()
+        if (existing != null && existing.size == SaltBytes) return existing
+        return ByteArray(SaltBytes).also(SecureRandom()::nextBytes).also { salt ->
+            preferences.edit().putString(SaltKey, salt.encodeHex()).apply()
+        }
+    }
+
+    private fun ByteArray.encodeHex(): String = joinToString("") { byte ->
+        "%02x".format(byte.toInt() and 0xff)
+    }
+
+    private fun String.decodeHex(): ByteArray? {
+        if (length != SaltBytes * 2 || !matches(Regex("[0-9a-fA-F]+"))) return null
+        return ByteArray(SaltBytes) { index ->
+            substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private companion object {
+        const val SaltKey = "installation_salt_v1"
+        const val SaltBytes = 32
     }
 }
 
@@ -287,6 +324,7 @@ private object DiagnosticSafeValuePolicy {
 
 object DiagnosticLogRedactor {
     private val patterns = listOf(
+        Regex("""(?i)\b(camera(?:Id|ID|_id))\s*([=:：])(\s*)([^\s,\n\r]+)"""),
         Regex(
             """(?i)\b(wifi(?:Password|Passphrase|Psk)|psk|preSharedKey|networkKey|ble(?:Payload|Secret|Key)|pairingSecret|bondingKey|gattValue|ltk|irk|csrk)\s*([=:：])(\s*)([^\s,\n\r]+)"""
         ),

@@ -118,7 +118,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             value: ByteArray,
         ) {
             observedCharacteristicValues[c.uuid] = value
-            Log.d(TAG, "Notify ${c.uuid.short()}: ${value.hex()}")
+            Log.d(TAG, "Notify ${c.uuid.short()}: len=${value.size}")
         }
 
         @Suppress("DEPRECATION")
@@ -126,7 +126,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             val value = c.value ?: ByteArray(0)
             observedCharacteristicValues[c.uuid] = value
-            Log.d(TAG, "Notify ${c.uuid.short()}: ${value.hex()}")
+            Log.d(TAG, "Notify ${c.uuid.short()}: len=${value.size}")
         }
     }
 
@@ -142,7 +142,7 @@ class CameraVendorBleHandshake(private val context: Context) {
 
         val bondedAddr = resolveBondedAddress(scannedAddr, deviceName)
         val useAddr = bondedAddr ?: scannedAddr
-        Log.d(TAG, "Scanned=$scannedAddr bonded=$bondedAddr using=$useAddr")
+        Log.d(TAG, "BLE endpoint selected bondedMatch=${bondedAddr != null}")
 
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val device = manager.adapter.getRemoteDevice(useAddr)
@@ -270,7 +270,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         if (activateTransfer) {
             performReferenceAppTransferActivation()
         }
-        Log.d(TAG, "Handshake done: profile=$profile ssid=$wifiSSID")
+        Log.d(TAG, "Handshake done: profile=$profile ssidPresent=${!wifiSSID.isNullOrBlank()}")
         return profile
     }
 
@@ -449,7 +449,7 @@ class CameraVendorBleHandshake(private val context: Context) {
                     CameraVendorBleProfile.SECURE_STATUS_CHAR,
                     timeoutMs = CameraVendorBlePairingPolicy.SECURE_IDENTIFICATION_READ_TIMEOUT_MS,
                 )
-                Log.d(TAG, "Secure status: ${status.hex()}")
+                Log.d(TAG, "Secure status read len=${status.size}")
 
                 val ack = CameraVendorBlePairingPolicy.identificationAckPayload(status)
                     ?: throw Exception("安全握手识别号长度异常")
@@ -459,7 +459,7 @@ class CameraVendorBleHandshake(private val context: Context) {
                     Log.d(TAG, "Secure identification number already has paired application bit")
                 }
                 if (CameraVendorBlePairingPolicy.shouldWriteIdentificationAckDuringHandshake(hasAckPayload = true)) {
-                    Log.d(TAG, "Secure ACK during handshake: ${ack.hex()}")
+                    Log.d(TAG, "Secure ACK prepared len=${ack.size}")
                     writeChar(pairService, CameraVendorBleProfile.SECURE_STATUS_CHAR, ack)
                     hasWrittenPairingIdentifier = true
                     hasPendingHandshakeSummary = true
@@ -467,13 +467,13 @@ class CameraVendorBleHandshake(private val context: Context) {
                 return
             } catch (e: Exception) {
                 lastError = e
-                Log.w(TAG, "Secure handshake failed ($attempt/$maxAttempts): $e")
+                Log.w(TAG, "Secure handshake failed ($attempt/$maxAttempts) errorType=${e.javaClass.simpleName}")
                 if (mode == CameraVendorBleHandshakeMode.Pairing) {
                     DiagnosticLog.append(
                         context,
                         TAG,
-                        "Fresh secure pairing failed; stop without automatic retry",
-                        e,
+                        "Fresh secure pairing failed; stop without automatic retry " +
+                            "errorType=${e.javaClass.simpleName}",
                     )
                 }
                 if (isInsufficientEncryptionError(e) && attempt < maxAttempts) {
@@ -491,7 +491,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             "2. 如果手机弹出蓝牙配对框，请点确认\n" +
             "3. 如果相机屏幕有提示，也请确认\n" +
             "如果相机没有显示配对成功，请退出相机配对注册后重新进入，再重试。\n" +
-            "原始错误: $lastError"
+            "错误类型: ${lastError?.javaClass?.simpleName ?: "Unknown"}"
         )
     }
 
@@ -501,7 +501,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         val services = runCatching {
             rediscoverServicesForConfirmation()
         }.getOrElse { error ->
-            Log.w(TAG, "Service rediscovery for phone confirmation failed, reconnecting: $error")
+            Log.w(
+                TAG,
+                "Service rediscovery for phone confirmation failed, reconnecting " +
+                    "errorType=${error.javaClass.simpleName}",
+            )
             reconnect(device)
         }
 
@@ -527,10 +531,10 @@ class CameraVendorBleHandshake(private val context: Context) {
                 CameraVendorBleProfile.SECURE_STATUS_CHAR,
                 timeoutMs = CameraVendorBlePairingPolicy.SECURE_IDENTIFICATION_READ_TIMEOUT_MS,
             )
-            Log.d(TAG, "Phone confirmation secure status: ${status.hex()}")
+            Log.d(TAG, "Phone confirmation secure status length=${status.size}")
             val ack = CameraVendorBlePairingPolicy.identificationAckPayload(status)
                 ?: throw Exception("重新确认时识别号长度异常")
-            Log.d(TAG, "Phone confirmation replay ACK: ${ack.hex()}")
+            Log.d(TAG, "Phone confirmation replay ACK length=${ack.size}")
             writeChar(pairService, CameraVendorBleProfile.SECURE_STATUS_CHAR, ack)
         } else if (hasConnectedDeviceName) {
             Log.d(TAG, "Phone confirmation: replaying connected device name on identifier-only flow")
@@ -569,14 +573,14 @@ class CameraVendorBleHandshake(private val context: Context) {
             bondedDevices = bonded.map { CameraVendorBondedDeviceIdentity(it.address, it.name) },
         )
         if (resolved != null && resolved != scannedAddress) {
-            Log.d(TAG, "Resolved bonded address: $resolved for name=$name")
+            Log.d(TAG, "Resolved bonded BLE endpoint from verified name match")
         }
         return resolved
     }
 
     private suspend fun connectGatt(device: BluetoothDevice, autoConnect: Boolean = false) {
         connected = CompletableDeferred()
-        Log.d(TAG, "Connecting to ${device.name ?: device.address} autoConnect=$autoConnect...")
+        Log.d(TAG, "Connecting to BLE endpoint autoConnect=$autoConnect")
         gatt = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
         withTimeout(
             if (autoConnect) {
@@ -635,7 +639,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             val bytes = mfgData.valueAt(i)
             if (bytes != null && bytes.size >= 7) {
                 val token = bytes.copyOfRange(3, 7)
-                Log.d(TAG, "Mfg token: ${token.hex()}")
+                Log.d(TAG, "Manufacturer token present len=${token.size}")
                 return token
             }
         }
@@ -652,15 +656,15 @@ class CameraVendorBleHandshake(private val context: Context) {
             if (name.isNotEmpty()) {
                 cameraDeviceName = name
                 wifiSSID = name
-                Log.d(TAG, "Camera name → SSID: $name")
+                Log.d(TAG, "Camera WiFi identity read from device metadata length=${name.length}")
                 return
             }
         } catch (e: Exception) {
-            Log.w(TAG, "readCameraName failed: $e")
+            Log.w(TAG, "readCameraName failed errorType=${e.javaClass.simpleName}")
         }
         cameraDeviceName = device.name
         wifiSSID = device.name
-        Log.d(TAG, "Fallback SSID: $wifiSSID")
+        Log.d(TAG, "Camera WiFi identity fallback present=${!wifiSSID.isNullOrBlank()}")
     }
 
     private suspend fun refreshReferenceAppNetworkConfig() {
@@ -676,17 +680,17 @@ class CameraVendorBleHandshake(private val context: Context) {
         val ssid = observedSsid ?: runCatching {
             readCharAny(CameraVendorBleProfile.CAMERA_WIFI_SSID_CHAR).trimmedUtf8()
         }.onFailure {
-            Log.w(TAG, "ReferenceApp WiFi SSID read failed: $it")
+            Log.w(TAG, "ReferenceApp WiFi identity read failed type=${it.javaClass.simpleName}")
         }.getOrNull()
         val passphrase = observedPassphrase ?: runCatching {
             readCharAny(CameraVendorBleProfile.CAMERA_WIFI_PASSPHRASE_CHAR).trimmedUtf8()
         }.onFailure {
-            Log.w(TAG, "ReferenceApp WiFi passphrase read failed: $it")
+            Log.w(TAG, "ReferenceApp WiFi credential read failed type=${it.javaClass.simpleName}")
         }.getOrNull()
         val macAddress = observedMacAddress ?: runCatching {
             readCharAny(CameraVendorBleProfile.CAMERA_WIFI_MAC_ADDRESS_CHAR).cameraVendorMacAddressString()
         }.onFailure {
-            Log.w(TAG, "ReferenceApp WiFi MAC read failed: $it")
+            Log.w(TAG, "ReferenceApp WiFi endpoint read failed type=${it.javaClass.simpleName}")
         }.getOrNull()
 
         if (!ssid.isNullOrBlank() && !passphrase.isNullOrBlank()) {
@@ -699,14 +703,15 @@ class CameraVendorBleHandshake(private val context: Context) {
             wifiPassphrase = passphrase
             Log.d(
                 TAG,
-                "ReferenceApp WiFi config: ssid=$ssid hidden=false " +
+                "ReferenceApp WiFi config available hidden=false ssidLength=${ssid.length} " +
                     "passphraseLength=${passphrase.length} " +
                     "hasBssid=${preferredWifiNetwork?.bssid != null}",
             )
         } else {
             Log.d(
                 TAG,
-                "ReferenceApp WiFi config unavailable: ssid=${!ssid.isNullOrBlank()} passphrase=${!passphrase.isNullOrBlank()}",
+                "ReferenceApp WiFi config unavailable: ssidPresent=${!ssid.isNullOrBlank()} " +
+                    "passphrasePresent=${!passphrase.isNullOrBlank()}",
             )
         }
     }
@@ -758,7 +763,8 @@ class CameraVendorBleHandshake(private val context: Context) {
         DiagnosticLog.append(
             context,
             TAG,
-            "ReferenceApp activation write FunctionLaunchRequest=${CameraVendorBleTransferActivationPolicy.importImageLaunchRequestHex()}",
+            "ReferenceApp activation write FunctionLaunchRequest " +
+                "payloadLength=${CameraVendorBleTransferActivationPolicy.importImageLaunchRequestPayload().size}",
         )
     }
 
@@ -777,15 +783,20 @@ class CameraVendorBleHandshake(private val context: Context) {
                 }.getOrNull()
             if (state != null) lastState = state
             if (state != null && state.size >= 2) {
-                val value = CameraVendorBleTransferActivationPolicy.apStateHex(state)
                 val elapsedMs = SystemClock.elapsedRealtime() - startedMs
-                Log.d(TAG, "AP state attempt=$attempt: $value elapsedMs=$elapsedMs")
+                val readyToJoinWifi = CameraVendorBleTransferActivationPolicy.isReadyToJoinWifi(state)
+                Log.d(
+                    TAG,
+                    "AP state attempt=$attempt length=${state.size} " +
+                        "readyToJoinWifi=$readyToJoinWifi elapsedMs=$elapsedMs",
+                )
                 DiagnosticLog.append(
                     context,
                     TAG,
-                    "ReferenceApp AP state attempt=$attempt value=$value elapsedMs=$elapsedMs",
+                    "ReferenceApp AP state attempt=$attempt length=${state.size} " +
+                        "readyToJoinWifi=$readyToJoinWifi elapsedMs=$elapsedMs",
                 )
-                if (CameraVendorBleTransferActivationPolicy.isReadyToJoinWifi(state)) {
+                if (readyToJoinWifi) {
                     DiagnosticLog.append(context, TAG, "ReferenceApp AP ready elapsedMs=$elapsedMs")
                     return
                 }
@@ -797,7 +808,7 @@ class CameraVendorBleHandshake(private val context: Context) {
                 context,
                 TAG,
                 "ReferenceApp AP ready wait ended with launching state; proceeding to WiFi " +
-                    "fallbackFromLaunchingState=${CameraVendorBleTransferActivationPolicy.apStateHex(lastState)} " +
+                    "fallbackFromLaunchingState=true " +
                     "timeoutMs=${CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS}",
             )
             return
@@ -805,7 +816,8 @@ class CameraVendorBleHandshake(private val context: Context) {
         DiagnosticLog.append(
             context,
             TAG,
-            "ReferenceApp AP ready timed out lastState=${CameraVendorBleTransferActivationPolicy.apStateHex(lastState)} " +
+            "ReferenceApp AP ready timed out lastStatePresent=${lastState != null} " +
+                "lastStateLength=${lastState?.size ?: 0} " +
                 "timeoutMs=${CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS}",
         )
         throw Exception("相机尚未确认配对或 WiFi 未启动，已停止连接 WiFi。请等相机显示配对成功后再继续")
@@ -900,9 +912,13 @@ class CameraVendorBleHandshake(private val context: Context) {
                 } else if (characteristic.uuid == CameraVendorBleProfile.FIRMWARE_VERSION_CHAR) {
                     cameraFirmwareVersion = value.trimmedUtf8().takeIf { it.isNotBlank() }
                 }
-                Log.d(TAG, "Metadata ${characteristic.uuid.short()}: ${value.trimmedUtf8()}")
+                Log.d(TAG, "Metadata ${characteristic.uuid.short()} read length=${value.size}")
             }.onFailure {
-                Log.w(TAG, "Metadata read failed ${characteristic.uuid.short()}: $it")
+                Log.w(
+                    TAG,
+                    "Metadata read failed ${characteristic.uuid.short()} " +
+                        "errorType=${it.javaClass.simpleName}",
+                )
             }
             coordinator.completeMetadataRead(characteristic.uuid.toString())
         }
@@ -948,7 +964,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         runCatching {
             withTimeout(8_000) { descriptorWriteResult.await() }
         }.onFailure {
-            Log.w(TAG, "Notify subscription failed ${characteristic.uuid.short()}: $it")
+            Log.w(
+                TAG,
+                "Notify subscription failed ${characteristic.uuid.short()} " +
+                    "errorType=${it.javaClass.simpleName}",
+            )
         }
         coordinator.completeNotificationSubscription(characteristic.uuid.toString())
     }
@@ -1016,7 +1036,7 @@ class CameraVendorBleHandshake(private val context: Context) {
     private fun appName(): ByteArray {
         val decision = CameraVendorConnectedDeviceNameStore(context).currentDecision()
         val message =
-            "Connected device name decision name=${decision.name} source=${decision.source} " +
+            "Connected device name decision source=${decision.source} nameLength=${decision.name.length} " +
                 "rawLength=${decision.rawLength} normalizedLength=${decision.normalizedLength}"
         Log.d(TAG, message)
         DiagnosticLog.append(context, TAG, message)
@@ -1026,7 +1046,6 @@ class CameraVendorBleHandshake(private val context: Context) {
         copyOfRange(0, indexOf(0).takeIf { it >= 0 } ?: size)
             .toString(Charsets.UTF_8)
             .trim()
-    private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
     private fun UUID.short() = toString().take(8)
 
     companion object {

@@ -1,11 +1,43 @@
 package com.camtransfer.runtime.service
 
 import java.io.File
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraRuntimeClientTest {
+    @Test
+    fun rejectedBindFailsAndClearsPendingAttemptForDeterministicRetry() = runTest {
+        val lifecycle = CameraRuntimeClientBindingLifecycle()
+        val first = lifecycle.beginBind()
+
+        lifecycle.bindRejected(IllegalStateException("bindService returned false"))
+
+        assertTrue(first.isCompleted)
+        assertTrue(runCatching { first.await() }.exceptionOrNull() is IllegalStateException)
+        val retry = lifecycle.beginBind()
+        assertNotSame(first, retry)
+        assertSame(retry, lifecycle.pendingBind())
+    }
+
+    @Test
+    fun closeAfterBindInitiatedRequestsUnbindAndRejectsLateConnection() = runTest {
+        val lifecycle = CameraRuntimeClientBindingLifecycle()
+        val pending = lifecycle.beginBind()
+        assertTrue(lifecycle.markBindCallIssued())
+        lifecycle.bindAccepted()
+
+        val shouldUnbind = lifecycle.close()
+
+        assertTrue(shouldUnbind)
+        assertTrue(runCatching { pending.await() }.exceptionOrNull() is CameraRuntimeClientClosedException)
+        assertFalse(lifecycle.serviceConnected())
+        assertFalse(lifecycle.isBound())
+    }
+
     @Test
     fun serviceCollectorsHaveSingleOwnerAndAreCancelledBeforeRebind() {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
@@ -62,6 +94,9 @@ class CameraRuntimeClientTest {
             .substringBefore("suspend fun send(").contains("ensureCameraForegroundStarted"))
         assertTrue(controller.contains("fun ensureCameraForegroundStarted()"))
         assertTrue(controller.contains("ACTION_ENSURE_CAMERA_FOREGROUND"))
+        assertTrue(client.contains("bindingLifecycle.bindRejected"))
+        assertTrue(client.contains("if (bindingLifecycle.close()) appContext.unbindService(connection)"))
+        assertTrue(client.contains("if (!bindingLifecycle.serviceConnected()) return"))
     }
 
     @Test

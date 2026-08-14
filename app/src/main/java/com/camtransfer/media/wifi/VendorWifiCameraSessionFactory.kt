@@ -8,6 +8,7 @@ import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.runtime.CameraConnectionOrchestratorContract
 import com.camtransfer.runtime.CameraSessionFactory
+import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionOpenContext
 import com.camtransfer.runtime.connection.CameraCompatibilityEvidenceTier
 import com.camtransfer.runtime.connection.CameraCompatibilityFacts
@@ -75,11 +76,20 @@ internal class VendorWifiCameraSessionFactory(
         fun production(
             primitives: VendorWifiProductionConnectionPrimitives,
             telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+            telemetryContextProvider: (
+                CameraSessionIdentity,
+                CameraRuntimeExecutionState,
+            ) -> CameraRuntimeTelemetryContext = { identity, executionState ->
+                CameraRuntimeTelemetryContext(
+                    sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+                    generation = identity.generation,
+                    executionState = executionState,
+                )
+            },
         ): VendorWifiCameraSessionFactory = VendorWifiCameraSessionFactory { context ->
-            val telemetryContext = CameraRuntimeTelemetryContext(
-                sessionID = CameraRuntimeCorrelationID.of(context.identity.sessionID.toString()),
-                generation = context.identity.generation,
-                executionState = CameraRuntimeExecutionState.CONNECTING,
+            val telemetryContext = telemetryContextProvider(
+                context.identity,
+                CameraRuntimeExecutionState.CONNECTING,
             )
             val handshakeLease = primitives.handshakeLease(context.expectedCameraID)
             val handshake = handshakeLease.handshake
@@ -114,9 +124,9 @@ internal class VendorWifiCameraSessionFactory(
                                 port = port,
                                 initialCatalogStrategy = initialCatalogStrategy,
                                 telemetry = telemetry,
-                                telemetryContext = telemetryContext.copy(
-                                    executionState = CameraRuntimeExecutionState.GALLERY_READY,
-                                ),
+                                telemetryContextProvider = {
+                                    telemetryContextProvider(identity, CameraRuntimeExecutionState.GALLERY_READY)
+                                },
                             ),
                             resource = LogicalGallerySessionResource(identity.sessionID.toString()).also(acquired),
                         )

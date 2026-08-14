@@ -14,6 +14,7 @@ class CameraRuntimeServiceLifecycleTest {
         assertTrue(creation.contains("val telemetry = DiagnosticCameraRuntimeTelemetrySink(applicationContext)"))
         assertTrue(creation.contains("VendorWifiCameraSessionFactory.production("))
         assertTrue(creation.contains("telemetry = telemetry"))
+        assertTrue(creation.contains("telemetryContextProvider = ::runtimeTelemetryContextFor"))
         assertTrue(creation.contains("MediaStoreDownloadSink(applicationContext, telemetry)"))
         assertTrue(creation.contains("DefaultCameraSessionRuntime("))
     }

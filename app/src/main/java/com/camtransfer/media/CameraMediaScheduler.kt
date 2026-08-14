@@ -38,7 +38,7 @@ internal enum class CameraMediaCommandPriority(val rank: Int) {
 
 internal interface CameraTransportTelemetrySource {
     val telemetry: CameraRuntimeTelemetrySink
-    val telemetryContext: CameraRuntimeTelemetryContext
+    val telemetryContextProvider: () -> CameraRuntimeTelemetryContext
 }
 
 internal class CameraMediaScheduler(
@@ -50,7 +50,6 @@ internal class CameraMediaScheduler(
 ) {
     private val telemetrySource = operations as? CameraTransportTelemetrySource
     private val telemetry = telemetrySource?.telemetry ?: CameraRuntimeTelemetrySink.NONE
-    private val telemetryContext = telemetrySource?.telemetryContext
     private val lane = CameraMediaCommandLane()
     private val lifecycleMutex = Mutex()
     private val activeJobs = mutableSetOf<Job>()
@@ -329,7 +328,9 @@ internal class CameraMediaScheduler(
         retryDisposition: CameraRuntimeDiagnosticCode? = null,
         cleanupOutcome: CameraRuntimeDiagnosticCode? = null,
     ) {
-        val runtimeContext = telemetryContext ?: return
+        val runtimeContext = runCatching {
+            telemetrySource?.telemetryContextProvider?.invoke()
+        }.getOrNull() ?: return
         telemetry.emitSafely(
             CameraRuntimeLogEvent.create(
                 event = event,

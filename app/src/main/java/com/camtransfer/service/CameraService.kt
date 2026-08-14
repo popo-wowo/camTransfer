@@ -32,6 +32,7 @@ class CameraService(private val context: Context) {
     private var handshakeUpdatedAtMs: Long = 0L
     private val wifiConnector = WifiConnector(context)
     private val pairingStore = CameraVendorPairedCameraStore(context)
+    private val diagnosticIdentityStore = CameraDiagnosticIdentityStore(context)
     private val transferPrefs = context.getSharedPreferences("camtransfer.transfer", Context.MODE_PRIVATE)
     private val connection = PtpConnection()
     private val commands by lazy { PtpCommands(connection, context) }
@@ -90,7 +91,7 @@ class CameraService(private val context: Context) {
             context,
             TAG,
             "Registration consistency check saved=${savedRegistration != null} " +
-                "cameraId=${savedRegistration?.cameraId.orEmpty()} " +
+                "cameraDiagnosticID=${savedRegistration?.cameraId?.let(::cameraDiagnosticID) ?: "none"} " +
                 "savedBluetoothAddressPresent=${!savedRegistration?.bluetoothAddress.isNullOrBlank()} " +
                 "registeredTerminalNamePresent=${!savedRegistration?.registeredTerminalName.isNullOrBlank()} " +
                 "registeredTerminalNameLength=${savedRegistration?.registeredTerminalName.orEmpty().length} " +
@@ -237,13 +238,22 @@ class CameraService(private val context: Context) {
         val existing = handshake
         val canReuse = existing != null && canReuseRuntimeHandshake(cameraID, existing)
         if (canReuse) {
-            DiagnosticLog.append(context, TAG, "Runtime reusing validated pairing BLE handshake cameraId=$cameraID")
+            DiagnosticLog.append(
+                context,
+                TAG,
+                "Runtime reusing validated pairing BLE handshake cameraDiagnosticID=${cameraDiagnosticID(cameraID)}",
+            )
             handshake = null
             handshakeUpdatedAtMs = 0L
             return VendorWifiRuntimeHandshakeLease(existing, reusable = true)
         }
         if (existing != null) {
-            DiagnosticLog.append(context, TAG, "Runtime rejected cached BLE handshake; reconnect required cameraId=$cameraID")
+            DiagnosticLog.append(
+                context,
+                TAG,
+                "Runtime rejected cached BLE handshake; reconnect required " +
+                    "cameraDiagnosticID=${cameraDiagnosticID(cameraID)}",
+            )
             existing.disconnect()
             clearHandshake()
         }
@@ -292,7 +302,7 @@ class CameraService(private val context: Context) {
         DiagnosticLog.append(
             context,
             TAG,
-            "Remembered pairing record prepared cameraId=${record.cameraId} " +
+            "Remembered pairing record prepared cameraDiagnosticID=${cameraDiagnosticID(record.cameraId)} " +
                 "bluetoothAddressPresent=${!record.bluetoothAddress.isNullOrBlank()} " +
                 "registeredTerminalNamePresent=${!record.registeredTerminalName.isNullOrBlank()} " +
                 "registeredTerminalNameLength=${record.registeredTerminalName.orEmpty().length}",
@@ -324,12 +334,7 @@ class CameraService(private val context: Context) {
             remembered = remembered,
             systemBonds = systemBonds,
         )
-        Log.d(
-            TAG,
-            "Remembered BLE endpoint candidates for ${remembered.cameraId}: ${
-                candidates.joinToString { "${it.address}/${it.source}" }
-            }",
-        )
+        Log.d(TAG, "Remembered BLE endpoint candidates count=${candidates.size}")
         DiagnosticLog.append(context, TAG, "Remembered BLE address candidates count=${candidates.size}")
         return candidates.map { it.address }
     }
@@ -343,6 +348,9 @@ class CameraService(private val context: Context) {
         } else {
             CameraVendorBleTransferActivationPolicy.defaultPreferCompressedDownloads()
         }
+
+    private fun cameraDiagnosticID(cameraID: String): String =
+        diagnosticIdentityStore.opaqueID(cameraID).value
 
     fun setPreferCompressedDownloads(preferCompressedDownloads: Boolean) {
         transferPrefs.edit().putBoolean(TRANSFER_COMPRESSION_KEY, preferCompressedDownloads).apply()
