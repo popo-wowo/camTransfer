@@ -1,6 +1,8 @@
 package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraDecodedState
+import com.camtransfer.media.CameraPreviewVariant
 import com.camtransfer.runtime.CameraCatalogIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +23,7 @@ class CameraGalleryHDPreviewPipeline(
     private val classifyFailure: (Throwable) -> CameraGalleryHDPreviewFailureDisposition,
     private val onTerminalFailure: (CameraGalleryHDPreviewTerminalFailure) -> Unit,
     private val scope: CoroutineScope,
+    private val decodeRuntime: CameraGalleryDecodeRuntime,
     maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
 ) {
     private val lifecycleMutex = Mutex()
@@ -135,6 +138,39 @@ class CameraGalleryHDPreviewPipeline(
 
         return try {
             val bytes = loader(media)
+            val decoded = decodeRuntime.decode(
+                catalogIdentity,
+                handle,
+                CameraPreviewVariant.HIGH_DEFINITION,
+                bytes,
+            )
+            if (decoded is CameraDecodedState.Failed) {
+                stateMutex.withLock {
+                    if (!isAdmittedLocked(expectedFocus)) {
+                        clearLoadingLocked(handle)
+                        return@withLock
+                    }
+                    entries[handle] = CameraGalleryHDPreviewLoadState.Failed(
+                        message = decoded.message,
+                        decodeFailureKind = decoded.kind,
+                    )
+                    publishLocked()
+                }
+                return false
+            }
+            if (decoded is CameraDecodedState.DegradedDecoded) {
+                stateMutex.withLock {
+                    if (isAdmittedLocked(expectedFocus)) {
+                        entries[handle] = CameraGalleryHDPreviewLoadState.Failed(
+                            message = "degraded decode cannot be published as Loaded",
+                        )
+                        publishLocked()
+                    } else {
+                        clearLoadingLocked(handle)
+                    }
+                }
+                return false
+            }
             stateMutex.withLock {
                 if (!isAdmittedLocked(expectedFocus)) {
                     clearLoadingLocked(handle)

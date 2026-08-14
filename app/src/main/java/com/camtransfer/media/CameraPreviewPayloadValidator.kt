@@ -5,19 +5,78 @@ enum class CameraPreviewPayloadKind {
     HEIF,
 }
 
+sealed interface CameraEncodedValidation {
+    data class Complete(val kind: CameraPreviewPayloadKind) : CameraEncodedValidation
+    data class Incomplete(
+        val kind: CameraPreviewPayloadKind?,
+        val reason: String,
+    ) : CameraEncodedValidation
+    data class Unsupported(val reason: String) : CameraEncodedValidation
+}
+
+enum class CameraPreviewVariant {
+    THUMBNAIL,
+    HIGH_DEFINITION,
+}
+
+enum class CameraDecodeFailureKind {
+    ENCODED_INCOMPLETE,
+    ENCODED_UNSUPPORTED,
+    DECODER_RETURNED_NULL,
+    DECODE_EXCEPTION,
+    OUT_OF_MEMORY,
+    STALE_PUBLICATION,
+}
+
+enum class CameraMediaFailureDisposition {
+    RETRYABLE,
+    ITEM,
+    TERMINAL,
+}
+
+sealed interface CameraDecodedState<out T> {
+    data class DecodedReady<T>(val value: T) : CameraDecodedState<T>
+    data class Failed(
+        val kind: CameraDecodeFailureKind,
+        val message: String,
+        val cause: Throwable? = null,
+    ) : CameraDecodedState<Nothing>
+    data class DegradedDecoded(val encodedSize: Int) : CameraDecodedState<Nothing>
+}
+
+object CameraPreviewPublicationPolicy {
+    fun canPublishLoaded(state: CameraDecodedState<*>): Boolean =
+        state is CameraDecodedState.DecodedReady
+}
+
 object CameraPreviewPayloadValidator {
-    fun kindOf(payload: ByteArray): CameraPreviewPayloadKind? = when {
-        isCompleteJpeg(payload) -> CameraPreviewPayloadKind.JPEG
-        isHeif(payload) -> CameraPreviewPayloadKind.HEIF
-        else -> null
+    fun validate(payload: ByteArray): CameraEncodedValidation = when {
+        isCompleteJpeg(payload) -> CameraEncodedValidation.Complete(CameraPreviewPayloadKind.JPEG)
+        isJpegStart(payload) -> CameraEncodedValidation.Incomplete(
+            CameraPreviewPayloadKind.JPEG,
+            "JPEG payload is missing EOI",
+        )
+        isHeif(payload) -> CameraEncodedValidation.Complete(CameraPreviewPayloadKind.HEIF)
+        looksLikeFtyp(payload) -> CameraEncodedValidation.Incomplete(
+            CameraPreviewPayloadKind.HEIF,
+            "HEIF ftyp box is truncated or unsupported",
+        )
+        else -> CameraEncodedValidation.Unsupported("payload is not a supported preview image")
     }
 
+    fun kindOf(payload: ByteArray): CameraPreviewPayloadKind? =
+        (validate(payload) as? CameraEncodedValidation.Complete)?.kind
+
     private fun isCompleteJpeg(payload: ByteArray): Boolean =
-        payload.size >= 4 &&
-            payload[0] == 0xFF.toByte() &&
-            payload[1] == 0xD8.toByte() &&
+        isJpegStart(payload) &&
             payload[payload.lastIndex - 1] == 0xFF.toByte() &&
             payload[payload.lastIndex] == 0xD9.toByte()
+
+    private fun isJpegStart(payload: ByteArray): Boolean =
+        payload.size >= 2 && payload[0] == 0xFF.toByte() && payload[1] == 0xD8.toByte()
+
+    private fun looksLikeFtyp(payload: ByteArray): Boolean =
+        payload.size >= 8 && ascii(payload, 4) == "ftyp"
 
     private fun isHeif(payload: ByteArray): Boolean {
         if (payload.size < 16 || ascii(payload, 4) != "ftyp") return false

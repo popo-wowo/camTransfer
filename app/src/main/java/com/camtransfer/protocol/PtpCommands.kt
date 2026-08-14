@@ -832,7 +832,6 @@ internal object CameraVendorThumbnailReadPolicy {
 
 internal object CameraVendorPreviewImageReadPolicy {
     const val MAX_SCREEN_PREVIEW_BYTES = 12 * 1024 * 1024
-    private const val MIN_DECODEABLE_INCOMPLETE_JPEG_BYTES = 64 * 1024
     private const val FORCE_COMPRESSED = 1
     private const val FORCE_RESET = 0
 
@@ -844,10 +843,7 @@ internal object CameraVendorPreviewImageReadPolicy {
         if (shouldReadCompressedPreview(objectInfo)) objectInfo.compressedSize else null
 
     fun validationFailure(data: ByteArray): String? =
-        if (
-            CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(data) &&
-            data.size < MIN_DECODEABLE_INCOMPLETE_JPEG_BYTES
-        ) {
+        if (CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(data)) {
             "Preview image missing JPEG EOI"
         } else {
             null

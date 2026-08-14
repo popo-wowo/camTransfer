@@ -13,7 +13,7 @@ import com.camtransfer.download.DownloadRuntimeState
 import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadStopDisposition
 import com.camtransfer.gallery.CameraGallerySession
-import com.camtransfer.gallery.CameraGalleryHDPreviewFocus
+import com.camtransfer.gallery.CameraGalleryHDPreviewFocusPolicy
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryMode
@@ -222,6 +222,7 @@ class DefaultCameraSessionRuntime(
         val viewportRevisionMutex = Mutex()
         var latestRequestedViewportRevision = 0L
         var lastSubmittedViewportRevision = 0L
+        var modeTransitionInProgress = false
     }
 
     private sealed interface GalleryIntentOperation {
@@ -393,7 +394,9 @@ class DefaultCameraSessionRuntime(
         state: GalleryIntentState,
         operation: GalleryIntentOperation.SubmitViewport,
     ): Boolean = state.viewportRevisionMutex.withLock {
-        if (!acceptsGalleryIntent(state) || !acceptsViewportRevision(state, operation.revision)) return@withLock false
+        if (!acceptsGalleryIntent(state) || state.gallery.currentMode != CameraGalleryMode.THUMBNAILS ||
+            !acceptsViewportRevision(state, operation.revision)
+        ) return@withLock false
         val mediaByHandle = state.gallery.snapshot.media.associateBy { it.locator.objectHandle }
         val media = operation.handles.distinct().map { handle ->
             mediaByHandle[handle] ?: return@withLock false
@@ -409,21 +412,43 @@ class DefaultCameraSessionRuntime(
         operation: GalleryIntentOperation.ActivateHd,
     ): Boolean {
         if (!acceptsGalleryIntent(state)) return false
-        val media = state.gallery.snapshot.media.firstOrNull {
-            it.locator.objectHandle == operation.currentHandle
+        val focus = when (operation.mode) {
+            CameraGalleryHDPreviewMode.FULLSCREEN -> CameraGalleryHDPreviewFocusPolicy.fullscreen(
+                state.gallery.snapshot.media,
+                operation.currentHandle,
+            )
+            CameraGalleryHDPreviewMode.LIST -> CameraGalleryHDPreviewFocusPolicy.list(
+                state.gallery.snapshot.media,
+                operation.currentHandle,
+            )
         } ?: return false
-        if (!acceptsGalleryIntent(state)) return false
-        _galleryMode.value = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
-        state.gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
-        state.gallery.activateHighDefinitionFocus(CameraGalleryHDPreviewFocus(operation.mode, media))
-        return true
+        state.modeTransitionInProgress = true
+        return try {
+            state.gallery.closeThumbnailAdmission()
+            cancelMetadataExpansion()
+            state.gallery.suspendAndJoinAll()
+            if (!acceptsGalleryOwner(state)) return false
+            _galleryMode.value = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+            state.gallery.activateOnlyHighDefinition(focus)
+            true
+        } finally {
+            state.modeTransitionInProgress = false
+        }
     }
 
-    private fun exitHd(state: GalleryIntentState): Boolean {
+    private suspend fun exitHd(state: GalleryIntentState): Boolean {
         if (!acceptsGalleryIntent(state)) return false
-        _galleryMode.value = CameraGalleryMode.THUMBNAILS
-        state.gallery.setMode(CameraGalleryMode.THUMBNAILS)
-        return true
+        state.modeTransitionInProgress = true
+        return try {
+            state.gallery.suspendAndJoinAll()
+            if (!acceptsGalleryOwner(state)) return false
+            _galleryMode.value = CameraGalleryMode.THUMBNAILS
+            state.gallery.resumeLatestThumbnailViewport()
+            resumeMetadataExpansionIfPossible()
+            true
+        } finally {
+            state.modeTransitionInProgress = false
+        }
     }
 
     private suspend fun handleTransportLost(reportedIdentity: CameraSessionIdentity?, detail: String) {
@@ -1268,6 +1293,11 @@ class DefaultCameraSessionRuntime(
     }
 
     private fun acceptsGalleryIntent(state: GalleryIntentState): Boolean {
+        if (state.modeTransitionInProgress) return false
+        return acceptsGalleryOwner(state)
+    }
+
+    private fun acceptsGalleryOwner(state: GalleryIntentState): Boolean {
         val phase = _snapshot.value.execution as? CameraExecutionState.GalleryReady ?: return false
         return CameraSessionFence.from(phase.session) == state.fence &&
             phase.catalog == state.catalog &&

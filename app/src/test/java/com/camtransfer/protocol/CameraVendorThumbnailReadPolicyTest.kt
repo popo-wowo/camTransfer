@@ -166,7 +166,7 @@ class CameraVendorThumbnailReadPolicyTest {
             CameraVendorPreviewImageReadPolicy.validationFailure(incompleteJpeg),
         )
         assertEquals(null, CameraVendorPreviewImageReadPolicy.validationFailure(completeJpeg))
-        assertEquals(null, CameraVendorPreviewImageReadPolicy.validationFailure(largeCameraPreviewWithoutEoi))
+        assertEquals("Preview image missing JPEG EOI", CameraVendorPreviewImageReadPolicy.validationFailure(largeCameraPreviewWithoutEoi))
     }
 
     private fun objectInfo(

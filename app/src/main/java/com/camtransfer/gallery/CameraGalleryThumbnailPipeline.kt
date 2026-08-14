@@ -1,9 +1,13 @@
 package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraDecodedState
+import com.camtransfer.media.CameraMediaFailureDisposition
+import com.camtransfer.media.CameraPreviewVariant
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
+import java.util.LinkedHashMap
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +48,9 @@ data class CameraGalleryThumbnailPipelineState(
     val loadedHandles: Set<Long> = emptySet(),
     val inFlightHandle: Long? = null,
     val failedHandles: Set<Long> = emptySet(),
+    val retryableHandles: Set<Long> = emptySet(),
     val cache: Map<Long, ByteArray> = emptyMap(),
+    val decodedCache: Map<Long, CameraDecodedImage> = emptyMap(),
     val isSuspended: Boolean = false,
     val isCancelled: Boolean = false,
     val terminalFailure: CameraGalleryThumbnailTerminalFailure? = null,
@@ -62,15 +68,24 @@ class CameraGalleryThumbnailPipeline(
     private val gateway: GalleryMediaGateway,
     private val scope: CoroutineScope,
     private val isFenceCurrent: (CameraGalleryThumbnailFence) -> Boolean,
-    private val isTerminalFailure: (Throwable) -> Boolean = { false },
+    private val classifyFailure: (Throwable) -> CameraMediaFailureDisposition = {
+        CameraMediaFailureDisposition.ITEM
+    },
     private val onTerminalFailure: suspend (CameraGalleryThumbnailTerminalFailure) -> Unit = {},
+    private val decodeRuntime: CameraGalleryDecodeRuntime,
+    private val maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
 ) {
+    init {
+        require(maxCacheEntries > 0) { "maxCacheEntries must be positive" }
+    }
+
     private val mutex = Mutex()
     private val _state = MutableStateFlow(CameraGalleryThumbnailPipelineState())
     val state: StateFlow<CameraGalleryThumbnailPipelineState> = _state.asStateFlow()
 
     private var pending: ViewportRequest? = null
     private var workerJob: Job? = null
+    private val cacheOrder = LinkedHashMap<Long, Unit>(maxCacheEntries, 0.75f, true)
 
     suspend fun submitViewport(
         fence: CameraGalleryThumbnailFence,
@@ -84,13 +99,20 @@ class CameraGalleryThumbnailPipeline(
         val request = ViewportRequest(fence, media.distinctBy { it.locator.objectHandle })
         mutex.withLock {
             if (_state.value.isCancelled || _state.value.terminalFailure != null) return@withLock
-            if (_state.value.fence != fence) {
+            if (_state.value.fence?.sameCatalogGeneration(fence) != true) {
                 // A Catalog snapshot is a new membership boundary. Nothing from
                 // the previous snapshot may be rendered under the new one.
                 _state.value = CameraGalleryThumbnailPipelineState(
                     fence = fence,
                     isSuspended = _state.value.isSuspended,
                 )
+                cacheOrder.clear()
+            } else if (_state.value.fence != fence) {
+                _state.value = _state.value.copy(fence = fence)
+            }
+            request.media.forEach { item ->
+                val handle = item.locator.objectHandle
+                if (handle in _state.value.loadedHandles) cacheOrder[handle] = Unit
             }
             pending = request
             ensureWorkerLocked()
@@ -108,6 +130,14 @@ class CameraGalleryThumbnailPipeline(
         mutex.withLock {
             workerJob = null
             _state.value = _state.value.copy(inFlightHandle = null)
+        }
+    }
+
+    suspend fun closeAdmission() {
+        mutex.withLock {
+            _state.value = _state.value.copy(isSuspended = true)
+            pending = null
+            workerJob?.cancel()
         }
     }
 
@@ -160,6 +190,7 @@ class CameraGalleryThumbnailPipeline(
 
                     val handle = media.locator.objectHandle
                     val alreadyDone = mutex.withLock {
+                        if (handle in _state.value.loadedHandles) cacheOrder[handle] = Unit
                         handle in _state.value.loadedHandles || handle in _state.value.failedHandles
                     }
                     if (alreadyDone) continue
@@ -175,13 +206,14 @@ class CameraGalleryThumbnailPipeline(
                         }
                         throw cancelled
                     } catch (error: Throwable) {
+                        val disposition = classifyFailure(error)
                         val terminal = mutex.withLock {
-                            val current = _state.value.fence == request.fence &&
+                            val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
                                 isFenceCurrent(request.fence)
                             if (!current) {
                                 _state.value = _state.value.copy(inFlightHandle = null)
                                 null
-                            } else if (isTerminalFailure(error)) {
+                            } else if (disposition == CameraMediaFailureDisposition.TERMINAL) {
                                 val failure = CameraGalleryThumbnailTerminalFailure(
                                     fence = request.fence,
                                     objectHandle = handle,
@@ -193,10 +225,17 @@ class CameraGalleryThumbnailPipeline(
                                 )
                                 pending = null
                                 failure
+                            } else if (disposition == CameraMediaFailureDisposition.RETRYABLE) {
+                                _state.value = _state.value.copy(
+                                    inFlightHandle = null,
+                                    retryableHandles = _state.value.retryableHandles + handle,
+                                )
+                                null
                             } else {
                                 _state.value = _state.value.copy(
                                     inFlightHandle = null,
                                     failedHandles = _state.value.failedHandles + handle,
+                                    retryableHandles = _state.value.retryableHandles - handle,
                                 )
                                 null
                             }
@@ -208,14 +247,57 @@ class CameraGalleryThumbnailPipeline(
                         continue
                     }
 
+                    val decoded = decodeRuntime.decode(
+                        request.fence.catalog,
+                        handle,
+                        CameraPreviewVariant.THUMBNAIL,
+                        bytes,
+                    )
+                    if (decoded !is CameraDecodedState.DecodedReady) {
+                        mutex.withLock {
+                            val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
+                                isFenceCurrent(request.fence)
+                            _state.value = if (current) {
+                                _state.value.copy(
+                                    inFlightHandle = null,
+                                    failedHandles = _state.value.failedHandles + handle,
+                                    retryableHandles = _state.value.retryableHandles - handle,
+                                )
+                            } else {
+                                _state.value.copy(inFlightHandle = null)
+                            }
+                        }
+                        continue
+                    }
+
                     mutex.withLock {
-                        val current = _state.value.fence == request.fence &&
+                        val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
                             isFenceCurrent(request.fence)
                         _state.value = if (current) {
+                            cacheOrder.remove(handle)
+                            cacheOrder[handle] = Unit
+                            val evicted = if (cacheOrder.size > maxCacheEntries) {
+                                cacheOrder.entries.iterator().let { iterator ->
+                                    iterator.next().key.also { iterator.remove() }
+                                }
+                            } else {
+                                null
+                            }
+                            val loadedHandles = (_state.value.loadedHandles + handle).let { loaded ->
+                                if (evicted != null) loaded - evicted else loaded
+                            }
+                            val encodedCache = (_state.value.cache + (handle to bytes.copyOf())).let { cache ->
+                                if (evicted != null) cache - evicted else cache
+                            }
+                            val decodedCache = (_state.value.decodedCache + (handle to decoded.value)).let { cache ->
+                                if (evicted != null) cache - evicted else cache
+                            }
                             _state.value.copy(
                                 inFlightHandle = null,
-                                loadedHandles = _state.value.loadedHandles + handle,
-                                cache = _state.value.cache + (handle to bytes),
+                                loadedHandles = loadedHandles,
+                                retryableHandles = _state.value.retryableHandles - handle,
+                                cache = encodedCache,
+                                decodedCache = decodedCache,
                             )
                         } else {
                             _state.value.copy(inFlightHandle = null)
@@ -244,4 +326,15 @@ class CameraGalleryThumbnailPipeline(
         val fence: CameraGalleryThumbnailFence,
         val media: List<CameraMediaReference>,
     )
+
+    private fun CameraGalleryThumbnailFence.sameCatalogGeneration(
+        other: CameraGalleryThumbnailFence,
+    ): Boolean = session == other.session &&
+        catalog.cameraID == other.catalog.cameraID &&
+        catalog.sessionID == other.catalog.sessionID &&
+        catalog.catalogGeneration == other.catalog.catalogGeneration
+
+    private companion object {
+        const val DEFAULT_CACHE_ENTRIES = 60
+    }
 }

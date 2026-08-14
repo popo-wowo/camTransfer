@@ -1,6 +1,7 @@
 package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraDecodeFailureKind
 import com.camtransfer.runtime.CameraCatalogIdentity
 
 enum class CameraGalleryHDPreviewMode {
@@ -20,12 +21,36 @@ data class CameraGalleryHDPreviewFocus(
     }.distinctBy { it.locator.objectHandle }
 }
 
+object CameraGalleryHDPreviewFocusPolicy {
+    fun fullscreen(
+        catalog: List<CameraMediaReference>,
+        currentHandle: Long,
+    ): CameraGalleryHDPreviewFocus? {
+        val index = catalog.indexOfFirst { it.locator.objectHandle == currentHandle }
+        if (index < 0) return null
+        return CameraGalleryHDPreviewFocus(
+            mode = CameraGalleryHDPreviewMode.FULLSCREEN,
+            current = catalog[index],
+            next = catalog.getOrNull(index + 1),
+            previous = catalog.getOrNull(index - 1),
+        )
+    }
+
+    fun list(
+        catalog: List<CameraMediaReference>,
+        currentHandle: Long,
+    ): CameraGalleryHDPreviewFocus? = catalog.firstOrNull {
+        it.locator.objectHandle == currentHandle
+    }?.let { CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, it) }
+}
+
 sealed interface CameraGalleryHDPreviewLoadState {
     data object Loading : CameraGalleryHDPreviewLoadState
     data class Loaded(val bytes: ByteArray) : CameraGalleryHDPreviewLoadState
     data class Failed(
         val message: String,
         val terminal: Boolean = false,
+        val decodeFailureKind: CameraDecodeFailureKind? = null,
     ) : CameraGalleryHDPreviewLoadState
 }
 

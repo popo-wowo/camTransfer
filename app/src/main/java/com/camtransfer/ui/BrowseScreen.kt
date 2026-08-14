@@ -163,6 +163,7 @@ fun BrowseScreen(
     val loadingPreviewHandles by viewModel.loadingPreviewHandles.collectAsState()
     val failedPreviewHandles by viewModel.failedPreviewHandles.collectAsState()
     val highDefinitionPreviewItems by viewModel.highDefinitionPreviewItems.collectAsState()
+    val runtimeDecodedThumbnails by viewModel.runtimeDecodedThumbnails.collectAsState()
     val error by viewModel.error.collectAsState()
     val files by remember(catalogFiles, objectInfoByHandle) {
         derivedStateOf {
@@ -345,6 +346,21 @@ fun BrowseScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadFilesIfNeeded()
+    }
+
+    LaunchedEffect(runtimeDecodedThumbnails, files) {
+        runtimeDecodedThumbnails.forEach { (handle, bitmap) ->
+            val file = files.firstOrNull { it.info.handle == handle } ?: return@forEach
+            val bytes = viewModel.thumbnailState(handle).value ?: return@forEach
+            decodedThumbnailCache.put(
+                GalleryDecodedThumbnailCache.key(
+                    file = file,
+                    thumbnail = bytes,
+                    maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
+                ),
+                bitmap,
+            )
+        }
     }
 
     LaunchedEffect(files) {

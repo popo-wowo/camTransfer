@@ -2,6 +2,7 @@ package com.camtransfer.gallery
 
 import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaFailureDisposition
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
@@ -18,20 +19,26 @@ enum class CameraGalleryMode {
     HIGH_DEFINITION_PREVIEW,
 }
 
-class CameraGallerySession(
+internal class CameraGallerySession(
     snapshot: CameraGallerySnapshot,
     gateway: GalleryMediaGateway,
     private val isCurrentCatalog: (CameraCatalogIdentity) -> Boolean,
     private val requestDisconnect: suspend (reason: String) -> Unit,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    decodeRuntime: CameraGalleryDecodeRuntime? = null,
 ) {
     @Volatile
     private var gateway: GalleryMediaGateway = gateway
     private val _currentSnapshot = MutableStateFlow(snapshot)
     val currentSnapshot: StateFlow<CameraGallerySnapshot> = _currentSnapshot.asStateFlow()
     val snapshot: CameraGallerySnapshot get() = _currentSnapshot.value
+    private val ownedDecodeRuntime = decodeRuntime ?: CameraGalleryDecodeRuntime.platform(
+        scope = scope,
+        isCurrentCatalog = { isCurrentCatalog(this.snapshot.identity) },
+    )
     @Volatile
     private var mode = CameraGalleryMode.THUMBNAILS
+    val currentMode: CameraGalleryMode get() = mode
 
     private val _thumbnails = MutableStateFlow<Map<Long, ByteArray>>(emptyMap())
     val thumbnails: StateFlow<Map<Long, ByteArray>> = _thumbnails.asStateFlow()
@@ -52,8 +59,12 @@ class CameraGallerySession(
         },
         scope = scope,
         isFenceCurrent = { fence -> isCurrentCatalog(fence.catalog) },
-        isTerminalFailure = CameraMediaTransportFailurePolicy::isFatal,
+        classifyFailure = { error ->
+            if (CameraMediaTransportFailurePolicy.isFatal(error)) CameraMediaFailureDisposition.TERMINAL
+            else CameraMediaFailureDisposition.RETRYABLE
+        },
         onTerminalFailure = { requestDisconnect("gallery-thumbnail-transport-lost") },
+        decodeRuntime = ownedDecodeRuntime,
     )
     private val hdPreviewPipeline = CameraGalleryHDPreviewPipeline(
         catalogIdentity = snapshot.identity,
@@ -67,6 +78,7 @@ class CameraGallerySession(
             scope.launch { requestDisconnect("gallery-hd-transport-lost") }
         },
         scope = scope,
+        decodeRuntime = ownedDecodeRuntime,
     )
 
     val thumbnailPipelineState = thumbnailPipeline.state
@@ -107,21 +119,38 @@ class CameraGallerySession(
     }
 
     suspend fun suspendMediaPipelines() {
+        suspendAndJoinAll()
+    }
+
+    suspend fun suspendAndJoinAll() {
         thumbnailPipeline.suspendAndJoin()
         hdPreviewPipeline.suspendLoading()
     }
 
-    suspend fun resumeMediaPipelines() {
-        thumbnailPipeline.resume()
+    suspend fun closeThumbnailAdmission() {
+        thumbnailPipeline.closeAdmission()
+    }
+
+    suspend fun activateOnlyHighDefinition(focus: CameraGalleryHDPreviewFocus) {
+        mode = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
         hdPreviewPipeline.resume()
+        hdPreviewPipeline.activate(focus)
+    }
+
+    suspend fun resumeLatestThumbnailViewport() {
+        mode = CameraGalleryMode.THUMBNAILS
+        thumbnailPipeline.resume()
         if (latestThumbnailViewport.isNotEmpty()) {
             submitThumbnailViewport(latestThumbnailViewport)
         }
     }
 
+    suspend fun resumeMediaPipelines() = resumeLatestThumbnailViewport()
+
     suspend fun cancelMediaPipelines() {
         thumbnailPipeline.cancelAndJoin()
         hdPreviewPipeline.cancelAndJoin()
+        ownedDecodeRuntime.cancelAndJoin()
     }
 
     fun publishSnapshot(next: CameraGallerySnapshot): Boolean {

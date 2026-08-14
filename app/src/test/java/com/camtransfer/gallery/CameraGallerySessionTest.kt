@@ -33,8 +33,8 @@ class CameraGallerySessionTest {
         assertFalse(fixture.gallery.loadThumbnail(fixture.media))
         assertTrue(fixture.gallery.loadHighDefinitionPreview(fixture.media))
 
-        assertArrayEquals(byteArrayOf(1), fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
-        assertArrayEquals(byteArrayOf(2), fixture.gallery.highDefinitionPreviews.value[fixture.media.locator.objectHandle])
+        assertArrayEquals(jpeg(1), fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
+        assertArrayEquals(jpeg(2), fixture.gallery.highDefinitionPreviews.value[fixture.media.locator.objectHandle])
         assertEquals(listOf("thumbnail:1", "preview:1"), fixture.gateway.calls)
     }
 
@@ -46,7 +46,7 @@ class CameraGallerySessionTest {
         fixture.gateway.thumbnailBlock = {
             started.complete(Unit)
             release.await()
-            byteArrayOf(9)
+            jpeg(9)
         }
         val load = async { fixture.gallery.loadThumbnail(fixture.media) }
         started.await()
@@ -109,6 +109,32 @@ class CameraGallerySessionTest {
         assertEquals(newer.identity.snapshotID, fixture.gallery.currentSnapshot.value.identity.snapshotID)
     }
 
+    @Test
+    fun metadataRevisionKeepsThumbnailCacheWithinCatalogGeneration() = runBlocking {
+        val fixture = fixture()
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
+        eventually { fixture.gallery.thumbnailPipelineState.value.loadedHandles == setOf(1L) }
+        val newer = fixture.snapshot.copy(
+            identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
+            resolvedMetadataCount = 1,
+            metadataRevision = 1,
+        )
+
+        assertTrue(fixture.gallery.publishSnapshot(newer))
+        fixture.currentCatalog = newer.identity
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
+        eventually { fixture.gallery.thumbnailPipelineState.value.inFlightHandle == null }
+
+        assertEquals(setOf(1L), fixture.gallery.thumbnailPipelineState.value.cache.keys)
+        assertEquals(listOf("thumbnail:1"), fixture.gateway.calls)
+    }
+
+    private suspend fun eventually(condition: () -> Boolean) {
+        kotlinx.coroutines.withTimeout(2_000) {
+            while (!condition()) kotlinx.coroutines.delay(1)
+        }
+    }
+
     private fun fixture(): Fixture {
         val session = CameraSessionIdentity(
             sessionID = UUID.randomUUID(),
@@ -133,6 +159,10 @@ class CameraGallerySessionTest {
             gateway = gateway,
             isCurrentCatalog = { it == fixture.currentCatalog },
             requestDisconnect = {},
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+            ),
         )
         fixture = Fixture(snapshot, media, gateway, gallery, snapshot.identity)
         return fixture
@@ -151,7 +181,7 @@ class CameraGallerySessionTest {
     ) : GalleryMediaGateway {
         val calls = mutableListOf<String>()
         var closeCalls = 0
-        var thumbnailBlock: suspend () -> ByteArray = { byteArrayOf(1) }
+        var thumbnailBlock: suspend () -> ByteArray = { jpeg(1) }
 
         override suspend fun readObjectInfo(media: CameraMediaReference): CameraObjectDetails =
             CameraObjectDetails(media.identity.filename, media.identity.size)
@@ -163,7 +193,7 @@ class CameraGallerySessionTest {
 
         override suspend fun readPreview(media: CameraMediaReference): ByteArray {
             calls += "preview:${media.locator.objectHandle}"
-            return byteArrayOf(2)
+            return jpeg(2)
         }
     }
 
@@ -181,4 +211,10 @@ class CameraGallerySessionTest {
         ),
         locator = CameraMediaLocator(session.sessionID, 1, 1),
     )
+
+    private companion object {
+        fun jpeg(value: Int) = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), value.toByte(), 0xFF.toByte(), 0xD9.toByte(),
+        )
+    }
 }

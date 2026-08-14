@@ -106,6 +106,33 @@ class BrowseViewModelSnapshotTest {
         )
     }
 
+    @Test
+    fun metadataRevisionKeepsExistingThumbnailAndHdCaches() = runTest(dispatcher) {
+        val (presentation, media) = presentation()
+        val viewModel = BrowseViewModel()
+        viewModel.attach(
+            presentation.copy(
+                thumbnails = CameraGalleryThumbnailPipelineState(cache = mapOf(1L to byteArrayOf(9))),
+            ),
+            RecordingGalleryIntents(),
+        )
+        val revised = requireNotNull(presentation.catalog).copy(
+            identity = presentation.catalog.identity.copy(snapshotID = UUID.randomUUID()),
+            media = listOf(media.copy(metadataResolved = true)),
+            metadataRevision = 1,
+        )
+
+        viewModel.attach(
+            presentation.copy(
+                catalog = revised,
+                thumbnails = CameraGalleryThumbnailPipelineState(),
+            ),
+            RecordingGalleryIntents(),
+        )
+
+        assertEquals(listOf(9.toByte()), viewModel.thumbnailState(1).value?.toList())
+    }
+
     private class RecordingGalleryIntents(
         private val viewportAccepted: Boolean = true,
         private val hdAccepted: Boolean = true,

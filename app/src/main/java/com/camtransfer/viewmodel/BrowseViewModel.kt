@@ -1,5 +1,6 @@
 package com.camtransfer.viewmodel
 
+import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
@@ -46,6 +47,8 @@ class BrowseViewModel : ViewModel() {
     val failedPreviewHandles = previewStore.failedHandles
     private val _highDefinitionPreviewItems = MutableStateFlow<List<HighDefinitionPreviewItem>>(emptyList())
     val highDefinitionPreviewItems = _highDefinitionPreviewItems.asStateFlow()
+    private val _runtimeDecodedThumbnails = MutableStateFlow<Map<Int, Bitmap>>(emptyMap())
+    val runtimeDecodedThumbnails = _runtimeDecodedThumbnails.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
@@ -58,7 +61,7 @@ class BrowseViewModel : ViewModel() {
             reset()
             return
         }
-        if (catalogIdentity != catalog.identity) {
+        if (!catalogIdentity.sameCatalogGeneration(catalog.identity)) {
             thumbnailStore.clear()
             previewStore.clear()
             viewportRevision = 0L
@@ -69,6 +72,9 @@ class BrowseViewModel : ViewModel() {
         presentation.thumbnails.cache.forEach { (handle, bytes) ->
             thumbnailStore.put(handle.toInt(), bytes)
         }
+        _runtimeDecodedThumbnails.value = presentation.thumbnails.decodedCache.mapNotNull { (handle, decoded) ->
+            decoded.bitmapOrNull()?.let { handle.toInt() to it }
+        }.toMap()
         presentation.thumbnails.terminalFailure?.cause?.message?.let { _error.value = it }
         presentation.hd?.let { state ->
             state.entries.forEach { (handle, loadState) ->
@@ -192,6 +198,7 @@ class BrowseViewModel : ViewModel() {
         _highDefinitionPreviewItems.value = emptyList()
         thumbnailStore.clear()
         previewStore.clear()
+        _runtimeDecodedThumbnails.value = emptyMap()
         selection.clear()
         _error.value = null
     }
@@ -221,4 +228,11 @@ class BrowseViewModel : ViewModel() {
         filename = identity.filename,
         captureDate = identity.captureDate,
     )
+
+    private fun com.camtransfer.runtime.CameraCatalogIdentity?.sameCatalogGeneration(
+        other: com.camtransfer.runtime.CameraCatalogIdentity,
+    ): Boolean = this != null &&
+        cameraID == other.cameraID &&
+        sessionID == other.sessionID &&
+        catalogGeneration == other.catalogGeneration
 }

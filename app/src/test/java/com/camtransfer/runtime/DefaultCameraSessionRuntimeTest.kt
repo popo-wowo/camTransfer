@@ -10,6 +10,7 @@ import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadSinkIntent
 import com.camtransfer.download.DownloadSinkType
 import com.camtransfer.download.DownloadTransferMode
+import com.camtransfer.gallery.CameraGalleryMode
 import com.camtransfer.download.DownloadCompletionPolicy
 import com.camtransfer.download.DownloadBatchOrigin
 import com.camtransfer.catalog.CameraMediaFilterRule
@@ -1400,6 +1401,76 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun hdModeJoinsThumbnailAndMetadataThenExitResumesOnlyLatestViewport() = runBlocking {
+        val metadataStarted = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            catalogMedia = listOf(unresolvedMedia(1), unresolvedMedia(2))
+            objectInfoGate = CompletableDeferred()
+            objectInfoStarted = metadataStarted
+            thumbnailStarted = CompletableDeferred()
+            previewStarted = CompletableDeferred()
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        try {
+            withTimeout(15_000) {
+                runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "mode-connect", "camera-a"))
+                runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "mode-gallery", "all"))
+                metadataStarted.await()
+                val intents = requireNotNull(runtime.galleryIntents.value)
+
+                assertTrue(intents.submitViewport(listOf(1L), revision = 1L))
+                assertTrue(intents.submitViewport(listOf(2L), revision = 2L))
+                assertTrue(
+                    intents.activateHd(
+                        1L,
+                        com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN,
+                    ),
+                )
+                requireNotNull(operations.previewStarted).await()
+
+                assertTrue(runtime.galleryPresentation.value.thumbnails.isSuspended)
+                assertTrue(operations.objectInfoCancelled > 0)
+                assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, runtime.galleryPresentation.value.mode)
+
+                operations.objectInfoGate = null
+                assertTrue(intents.exitHd())
+                requireNotNull(operations.thumbnailStarted).await()
+                assertEquals(CameraGalleryMode.THUMBNAILS, runtime.galleryPresentation.value.mode)
+                assertEquals(listOf(2L), operations.thumbnailReadHandles)
+            }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun metadataRevisionKeepsExistingGalleryIntentAdmission() = runBlocking {
+        val operations = FakeOperations().apply { catalogMedia = listOf(unresolvedMedia(1)) }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "intent-metadata-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "intent-metadata-gallery", "all"))
+        val intents = requireNotNull(runtime.galleryIntents.value)
+        withTimeout(2_000) {
+            while (runtime.galleryPresentation.value.catalog?.metadataRevision != 1L) delay(1)
+        }
+
+        assertTrue(intents.submitViewport(listOf(1L), revision = 1L))
+        runtime.close()
+    }
+
+    @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun queuedDownloadAdmissionWinsBeforeLaterGalleryIntentDispatch() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -1779,6 +1850,10 @@ class DefaultCameraSessionRuntimeTest {
         var closeCount = 0
         var closeFailure: Throwable? = null
         var thumbnailFailure: Throwable? = null
+        var thumbnailGate: CompletableDeferred<Unit>? = null
+        var thumbnailStarted: CompletableDeferred<Unit>? = null
+        val thumbnailReadHandles = mutableListOf<Long>()
+        var previewStarted: CompletableDeferred<Unit>? = null
         var originalWrites = 0
         var compressedWrites = 0
         var queryCount = 0
@@ -1829,7 +1904,15 @@ class DefaultCameraSessionRuntimeTest {
 
         override suspend fun readThumbnail(context: CameraCommandContext, media: CameraMediaReference): ByteArray =
             call {
+                thumbnailReadHandles += media.locator.objectHandle
+                thumbnailStarted?.complete(Unit)
                 thumbnailFailure?.let { throw it }
+                try {
+                    thumbnailGate?.await()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    thumbnailGate = null
+                    throw cancelled
+                }
                 byteArrayOf(7)
             }
 
@@ -1856,7 +1939,10 @@ class DefaultCameraSessionRuntimeTest {
             objectInfoResolved += 1
             CameraObjectDetails("resolved-${media.locator.objectHandle}.JPG", 10, format = 0x3801)
         }
-        override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
+        override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = call {
+            previewStarted?.complete(Unit)
+            byteArrayOf(7)
+        }
         override suspend fun writeCompressed(
             context: CameraCommandContext,
             media: CameraMediaReference,

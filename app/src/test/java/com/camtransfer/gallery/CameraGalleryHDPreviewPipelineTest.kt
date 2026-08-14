@@ -27,12 +27,22 @@ import org.junit.Test
 class CameraGalleryHDPreviewPipelineTest {
 
     @Test
+    fun fullscreenPriorityUsesCatalogOrder() {
+        val identity = catalogIdentity()
+        val catalog = (1L..4L).map { media(identity, it) }
+
+        val focus = CameraGalleryHDPreviewFocusPolicy.fullscreen(catalog, currentHandle = 3L)
+
+        assertEquals(listOf(3L, 4L, 2L), focus?.priority()?.map { it.locator.objectHandle })
+    }
+
+    @Test
     fun listAndFullscreenFocusLoadsCurrentThenNextAndPrevious() = runBlocking {
         val identity = catalogIdentity()
         val calls = mutableListOf<Long>()
         val pipeline = pipeline(identity) { media ->
             calls += media.locator.objectHandle
-            byteArrayOf(media.locator.objectHandle.toByte())
+            jpeg(media.locator.objectHandle)
         }
 
         pipeline.activate(
@@ -57,7 +67,7 @@ class CameraGalleryHDPreviewPipelineTest {
         awaitLoaded(pipeline, 3)
 
         assertEquals(listOf(1L, 2L, 3L), calls)
-        assertArrayEquals(byteArrayOf(1), (pipeline.state.value.entries[1L] as CameraGalleryHDPreviewLoadState.Loaded).bytes)
+        assertArrayEquals(jpeg(1), (pipeline.state.value.entries[1L] as CameraGalleryHDPreviewLoadState.Loaded).bytes)
         assertEquals(CameraGalleryHDPreviewMode.FULLSCREEN, pipeline.state.value.focus?.mode)
         pipeline.cancelAndJoin()
     }
@@ -72,7 +82,7 @@ class CameraGalleryHDPreviewPipelineTest {
             calls.incrementAndGet()
             started.complete(Unit)
             release.await()
-            byteArrayOf(9)
+            jpeg(9)
         }
         val focus = CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 7))
 
@@ -89,7 +99,7 @@ class CameraGalleryHDPreviewPipelineTest {
     @Test
     fun loadedEntriesUseThirtyEntryLruAndEvictLeastRecentlyUsed() = runBlocking {
         val identity = catalogIdentity()
-        val pipeline = pipeline(identity) { media -> byteArrayOf(media.locator.objectHandle.toByte()) }
+        val pipeline = pipeline(identity) { media -> jpeg(media.locator.objectHandle) }
 
         for (handle in 1L..30L) {
             pipeline.activate(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, handle)))
@@ -112,7 +122,7 @@ class CameraGalleryHDPreviewPipelineTest {
         val attempts = AtomicInteger()
         val pipeline = pipeline(identity) {
             if (attempts.incrementAndGet() == 1) error("preview failed")
-            byteArrayOf(4)
+            jpeg(4)
         }
         val focus = CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 8))
 
@@ -138,7 +148,7 @@ class CameraGalleryHDPreviewPipelineTest {
                 cancelled.set(true)
                 throw error
             }
-            byteArrayOf(1)
+            jpeg(1)
         }
         pipeline.activate(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 9)))
         started.await()
@@ -160,7 +170,7 @@ class CameraGalleryHDPreviewPipelineTest {
         val pipeline = pipeline(identity, isCurrentCatalog = { current.get() }) {
             started.complete(Unit)
             release.await()
-            byteArrayOf(5)
+            jpeg(5)
         }
         pipeline.activate(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 10)))
         started.await()
@@ -221,6 +231,10 @@ class CameraGalleryHDPreviewPipelineTest {
         classifyFailure = classifyFailure,
         onTerminalFailure = onTerminalFailure,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+        decodeRuntime = CameraGalleryDecodeRuntime(
+            decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+            isCurrentCatalog = { isCurrentCatalog() },
+        ),
     )
 
     private suspend fun awaitLoaded(pipeline: CameraGalleryHDPreviewPipeline, handle: Long) {
@@ -256,4 +270,10 @@ class CameraGalleryHDPreviewPipelineTest {
         ),
         locator = CameraMediaLocator(identity.sessionID, 1, handle),
     )
+
+    private companion object {
+        fun jpeg(value: Long) = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), value.toByte(), 0xFF.toByte(), 0xD9.toByte(),
+        )
+    }
 }

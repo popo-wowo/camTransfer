@@ -4,6 +4,7 @@ import com.camtransfer.media.CameraMediaIdentity
 import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaFailureDisposition
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
@@ -43,7 +44,7 @@ class CameraGalleryThumbnailPipelineTest {
                 firstStarted.complete(Unit)
                 releaseFirst.await()
             }
-            byteArrayOf(handle.toByte())
+            jpeg(handle)
         }
         val fence = fence(session)
         val pipeline = pipeline(gateway, currentFence = { it == fence })
@@ -74,7 +75,7 @@ class CameraGalleryThumbnailPipelineTest {
                 firstStarted.complete(Unit)
                 releaseFirst.await()
             }
-            byteArrayOf(handle.toByte())
+            jpeg(handle)
         }
         val pipeline = pipeline(gateway, currentFence = { it == currentFence })
 
@@ -100,7 +101,7 @@ class CameraGalleryThumbnailPipelineTest {
         val fence = fence(session)
         val gateway = RecordingGateway(session) { handle ->
             if (handle == 1L) throw IllegalStateException("thumbnail unavailable")
-            byteArrayOf(handle.toByte())
+            jpeg(handle)
         }
         val failures = mutableListOf<CameraGalleryThumbnailTerminalFailure>()
         val pipeline = pipeline(gateway, currentFence = { it == fence }, failures = failures)
@@ -115,6 +116,57 @@ class CameraGalleryThumbnailPipelineTest {
     }
 
     @Test
+    fun retryableFailureCanBeResubmittedWithoutMessageMatching() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        var attempts = 0
+        val gateway = RecordingGateway(session) { handle ->
+            attempts += 1
+            if (attempts == 1) error("opaque content failure")
+            jpeg(handle)
+        }
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            classifyFailure = { CameraMediaFailureDisposition.RETRYABLE },
+            decodeRuntime = decodeRuntime { it == fence },
+        )
+
+        pipeline.submitViewport(fence, listOf(media(session, 1)))
+        await { 1L in pipeline.state.value.retryableHandles }
+        pipeline.submitViewport(fence, listOf(media(session, 1)))
+        await { pipeline.state.value.loadedHandles == setOf(1L) }
+
+        assertEquals(2, attempts)
+        assertTrue(pipeline.state.value.retryableHandles.isEmpty())
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
+    fun loadedThumbnailCachesUseBoundedLru() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val gateway = RecordingGateway(session) { jpeg(it) }
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            decodeRuntime = decodeRuntime { it == fence },
+            maxCacheEntries = 2,
+        )
+
+        pipeline.submitViewport(fence, listOf(media(session, 1), media(session, 2)))
+        await { pipeline.state.value.loadedHandles.size == 2 }
+        pipeline.submitViewport(fence, listOf(media(session, 1)))
+        pipeline.submitViewport(fence, listOf(media(session, 3)))
+        await { 3L in pipeline.state.value.loadedHandles }
+
+        assertEquals(setOf(1L, 3L), pipeline.state.value.cache.keys)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
     fun suspendAndJoinCancelsInflightReadSilentlyAndAllowsLaterResume() = runBlocking {
         val session = session()
         val fence = fence(session)
@@ -124,7 +176,7 @@ class CameraGalleryThumbnailPipelineTest {
                 firstStarted.complete(Unit)
                 CompletableDeferred<Unit>().await()
             }
-            byteArrayOf(handle.toByte())
+            jpeg(handle)
         }
         val failures = mutableListOf<CameraGalleryThumbnailTerminalFailure>()
         val pipeline = pipeline(gateway, currentFence = { it == fence }, failures = failures)
@@ -150,7 +202,7 @@ class CameraGalleryThumbnailPipelineTest {
         val terminal = TerminalTransportException()
         val gateway = RecordingGateway(session) { handle ->
             if (handle == 1L) throw terminal
-            byteArrayOf(handle.toByte())
+            jpeg(handle)
         }
         val failures = mutableListOf<CameraGalleryThumbnailTerminalFailure>()
         val pipeline = pipeline(
@@ -176,7 +228,7 @@ class CameraGalleryThumbnailPipelineTest {
     fun cancelAndJoinIsTerminalAndRejectsLaterSubmissions() = runBlocking {
         val session = session()
         val fence = fence(session)
-        val gateway = RecordingGateway(session) { byteArrayOf(it.toByte()) }
+        val gateway = RecordingGateway(session) { jpeg(it) }
         val pipeline = pipeline(gateway, currentFence = { it == fence })
 
         pipeline.cancelAndJoin()
@@ -191,7 +243,7 @@ class CameraGalleryThumbnailPipelineTest {
     fun submissionRejectsMediaFromAnotherSessionBeforeStartingWorker() = runBlocking {
         val session = session()
         val fence = fence(session)
-        val gateway = RecordingGateway(session) { byteArrayOf(it.toByte()) }
+        val gateway = RecordingGateway(session) { jpeg(it) }
         val pipeline = pipeline(gateway, currentFence = { it == fence })
         val staleMedia = media(
             session.copy(sessionID = UUID.randomUUID()),
@@ -216,9 +268,26 @@ class CameraGalleryThumbnailPipelineTest {
         gateway = gateway,
         scope = scope,
         isFenceCurrent = currentFence,
-        isTerminalFailure = isTerminal,
+        classifyFailure = { error ->
+            if (isTerminal(error)) CameraMediaFailureDisposition.TERMINAL
+            else CameraMediaFailureDisposition.ITEM
+        },
         onTerminalFailure = { failures += it },
+        decodeRuntime = decodeRuntime(currentFence),
     )
+
+    private fun decodeRuntime(currentFence: (CameraGalleryThumbnailFence) -> Boolean) =
+        CameraGalleryDecodeRuntime(
+            decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+            isCurrentCatalog = { catalog ->
+                currentFence(
+                    CameraGalleryThumbnailFence(
+                        session = sessionFor(catalog),
+                        catalog = catalog,
+                    ),
+                )
+            },
+        )
 
     private suspend fun await(condition: () -> Boolean) {
         withTimeout(2_000) {
@@ -265,6 +334,13 @@ class CameraGalleryThumbnailPipelineTest {
         generation = 3,
     )
 
+    private fun sessionFor(catalog: CameraCatalogIdentity) = CameraSessionIdentity(
+        sessionID = catalog.sessionID,
+        cameraID = catalog.cameraID,
+        transport = CameraTransportKind.WIFI_PTP,
+        generation = 3,
+    )
+
     private fun fence(session: CameraSessionIdentity) = CameraGalleryThumbnailFence(
         session = session,
         catalog = CameraCatalogIdentity(
@@ -289,4 +365,10 @@ class CameraGalleryThumbnailPipelineTest {
         ),
         locator = CameraMediaLocator(session.sessionID, 1, handle),
     )
+
+    private companion object {
+        fun jpeg(value: Long) = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), value.toByte(), 0xFF.toByte(), 0xD9.toByte(),
+        )
+    }
 }

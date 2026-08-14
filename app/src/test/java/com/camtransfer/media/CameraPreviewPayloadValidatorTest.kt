@@ -1,7 +1,9 @@
 package com.camtransfer.media
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraPreviewPayloadValidatorTest {
@@ -38,6 +40,14 @@ class CameraPreviewPayloadValidatorTest {
         assertNull(CameraPreviewPayloadValidator.kindOf(byteArrayOf()))
         assertNull(CameraPreviewPayloadValidator.kindOf(byteArrayOf(0, 0, 0, 12, 'f'.code.toByte())))
         assertNull(CameraPreviewPayloadValidator.kindOf(ftyp("isom", "mp42")))
+    }
+
+    @Test
+    fun missingEoiIsIncompleteAndCannotBecomeNormalLoaded() {
+        val payload = byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + ByteArray(64 * 1024)
+
+        assertTrue(CameraPreviewPayloadValidator.validate(payload) is CameraEncodedValidation.Incomplete)
+        assertFalse(CameraPreviewPublicationPolicy.canPublishLoaded(CameraDecodedState.DegradedDecoded(payload.size)))
     }
 
     private fun ftyp(majorBrand: String, compatibleBrand: String): ByteArray {
