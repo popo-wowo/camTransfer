@@ -156,6 +156,38 @@ class SessionMutationCoordinatorTest {
     }
 
     @Test
+    fun transportLossFencesPublishesClosesPhysicalTransportThenJoinsChildren() = runBlocking {
+        val events = mutableListOf<String>()
+        lateinit var openContext: CameraSessionOpenContext
+        val coordinator = SessionMutationCoordinator(
+            sessionFactory = CameraSessionFactory { context ->
+                openContext = context
+                CameraConnectionOrchestratorContract {
+                    prepared(
+                        identity = context.identity,
+                        operations = RecordingTransportOperations(),
+                        cleanup = { events += "transport-terminated" },
+                    )
+                }
+            },
+            children = ActiveSessionChildren { events += "children-joined" },
+        )
+        val session = coordinator.connect("camera-a", CameraTransportKind.WIFI_PTP)
+
+        coordinator.terminateTransportLoss(session.identity, "fatal-ptp") {
+            assertFalse(openContext.acceptsCallback(session.identity.cameraID))
+            events += "fence-invalidated"
+            events += "failure-published"
+        }
+
+        assertEquals(
+            listOf("fence-invalidated", "failure-published", "transport-terminated", "children-joined"),
+            events,
+        )
+        assertNull(coordinator.currentSession())
+    }
+
+    @Test
     fun orchestratorFailureCannotLeaveAnActiveSessionInstalled() = runBlocking {
         val coordinator = SessionMutationCoordinator(
             sessionFactory = CameraSessionFactory {

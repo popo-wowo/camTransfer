@@ -60,26 +60,50 @@ class ActiveCameraSession private constructor(
     }
 
     suspend fun close(reason: String): PhysicalCleanupOutcome = closeMutex.withLock {
+        closeOnce(reason, transportLoss = false)
+    }
+
+    internal suspend fun closeAfterTransportLoss(reason: String): PhysicalCleanupOutcome = closeMutex.withLock {
+        closeOnce(reason, transportLoss = true)
+    }
+
+    private suspend fun closeOnce(
+        reason: String,
+        transportLoss: Boolean,
+    ): PhysicalCleanupOutcome {
         val terminal = closeResult ?: runCatching {
             withContext(NonCancellable) {
                 var operationsOutcome: PhysicalCleanupOutcome? = null
                 var operationsFailure: Throwable? = null
                 try {
                     arbiter.close()
-                    operationsOutcome = scheduler.close(reason)
+                    operationsOutcome = if (transportLoss) {
+                        scheduler.closeTransportBeforeJoiningCommands(reason)
+                    } else {
+                        scheduler.close(reason)
+                    }
                 } catch (failure: Throwable) {
                     operationsFailure = failure
                 }
                 try {
                     physicalCleanupOwner?.close(reason)
                 } catch (cleanupFailure: Throwable) {
-                    operationsFailure?.addSuppressed(cleanupFailure) ?: throw cleanupFailure
+                    if (operationsFailure == null) operationsFailure = cleanupFailure
+                    else operationsFailure.addSuppressed(cleanupFailure)
+                }
+                if (transportLoss) {
+                    try {
+                        scheduler.cancelAndJoinTerminalCommands()
+                    } catch (joinFailure: Throwable) {
+                        if (operationsFailure == null) operationsFailure = joinFailure
+                        else operationsFailure.addSuppressed(joinFailure)
+                    }
                 }
                 operationsFailure?.let { throw it }
                 requireNotNull(operationsOutcome)
             }
         }.also { closeResult = it }
-        terminal.getOrThrow()
+        return terminal.getOrThrow()
     }
 
     companion object {
@@ -87,7 +111,7 @@ class ActiveCameraSession private constructor(
             identity: CameraSessionIdentity,
             capabilities: CameraMediaCapabilities,
             operations: CameraTransportOperations,
-            onTransportLost: (CameraMediaTransportLoss) -> Unit = {},
+            onTransportLost: suspend (CameraMediaTransportLoss) -> Unit = {},
         ): ActiveCameraSession {
             val arbiter = CameraMediaOperationArbiter(identity)
             val scheduler = CameraMediaScheduler(identity, capabilities, operations, arbiter, onTransportLost)
@@ -97,7 +121,7 @@ class ActiveCameraSession private constructor(
         internal suspend fun create(
             prepared: PreparedCameraSession,
             installProbe: ActiveSessionInstallProbe = ActiveSessionInstallProbe.None,
-            onTransportLost: (CameraMediaTransportLoss) -> Unit = {},
+            onTransportLost: suspend (CameraMediaTransportLoss) -> Unit = {},
         ): ActiveCameraSession {
             val arbiter = CameraMediaOperationArbiter(prepared.identity)
             val scheduler = CameraMediaScheduler(

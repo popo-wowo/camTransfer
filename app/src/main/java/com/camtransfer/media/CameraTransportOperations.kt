@@ -30,15 +30,31 @@ class CameraCommandContext internal constructor(
 data class CameraMediaTransportLoss(
     val identity: CameraSessionIdentity,
     val operation: CameraMediaCommandOperation,
+    val causeKind: CameraMediaTransportCauseKind,
+    val commandID: UUID,
     val cause: Throwable,
 )
 
+enum class CameraMediaTransportCauseKind {
+    END_OF_STREAM,
+    SOCKET_FAILURE,
+    SOCKET_TIMEOUT,
+    CLOSED_CHANNEL,
+}
+
 internal object CameraMediaTransportFailurePolicy {
-    fun isFatal(error: Throwable): Boolean = generateSequence(error, Throwable::cause).any { cause ->
-        cause is EOFException ||
-            cause is SocketException ||
-            cause is SocketTimeoutException ||
-            cause is ClosedChannelException
+    fun isFatal(error: Throwable): Boolean = causeKind(error) != null
+
+    fun causeKind(error: Throwable): CameraMediaTransportCauseKind? {
+        return generateSequence(error, Throwable::cause).mapNotNull { cause ->
+            when (cause) {
+                is EOFException -> CameraMediaTransportCauseKind.END_OF_STREAM
+                is SocketTimeoutException -> CameraMediaTransportCauseKind.SOCKET_TIMEOUT
+                is SocketException -> CameraMediaTransportCauseKind.SOCKET_FAILURE
+                is ClosedChannelException -> CameraMediaTransportCauseKind.CLOSED_CHANNEL
+                else -> null
+            }
+        }.firstOrNull()
     }
 }
 

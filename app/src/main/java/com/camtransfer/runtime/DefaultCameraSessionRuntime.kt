@@ -31,6 +31,7 @@ import com.camtransfer.quickdownload.QuickDownloadUseCase
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
+import com.camtransfer.runtime.connection.CameraTransportFailureContext
 import com.camtransfer.service.CameraPairingIssueException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -206,6 +207,9 @@ class DefaultCameraSessionRuntime(
         data class TransportLost(
             val identity: CameraSessionIdentity?,
             val detail: String,
+            val transport: CameraTransportFailureContext?,
+            val originalCause: Throwable?,
+            val failurePublished: CompletableDeferred<Unit>? = null,
         ) : Message
 
         data class GalleryIntent(
@@ -319,21 +323,46 @@ class DefaultCameraSessionRuntime(
     }
 
     override fun notifyTransportLost(networkHandle: Long) {
+        val identity = mutation.currentSession()?.identity
         mailbox.trySend(
             Message.TransportLost(
-                identity = mutation.currentSession()?.identity,
+                identity = identity,
                 detail = "Camera Wi-Fi transport was lost",
+                transport = identity?.let {
+                    CameraTransportFailureContext(
+                        sessionID = it.sessionID,
+                        generation = it.generation,
+                        commandID = null,
+                        operation = "WIFI_NETWORK",
+                        causeKind = "WIFI_NETWORK_LOST",
+                        causeClass = "WifiNetworkLost",
+                    )
+                },
+                originalCause = null,
             ),
         )
     }
 
-    override fun notifyTransportLost(loss: CameraMediaTransportLoss) {
-        mailbox.trySend(
+    override suspend fun notifyTransportLost(loss: CameraMediaTransportLoss) {
+        val published = CompletableDeferred<Unit>()
+        mailbox.send(
             Message.TransportLost(
                 identity = loss.identity,
-                detail = "Camera PTP transport was lost during ${loss.operation.name}",
+                detail = "Camera PTP transport was lost during ${loss.operation.name}: " +
+                    (loss.cause.message ?: loss.cause::class.java.simpleName),
+                transport = CameraTransportFailureContext(
+                    sessionID = loss.identity.sessionID,
+                    generation = loss.identity.generation,
+                    commandID = loss.commandID,
+                    operation = loss.operation.name,
+                    causeKind = loss.causeKind.name,
+                    causeClass = loss.cause::class.java.name,
+                ),
+                originalCause = loss.cause,
+                failurePublished = published,
             ),
         )
+        published.await()
     }
 
     override suspend fun cancelAndJoin(identity: CameraSessionIdentity) {
@@ -373,7 +402,7 @@ class DefaultCameraSessionRuntime(
                     publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(message.batchID)))
                 }
             }
-            is Message.TransportLost -> handleTransportLost(message.identity, message.detail)
+            is Message.TransportLost -> handleTransportLost(message)
             is Message.GalleryIntent -> handleGalleryIntent(message)
         }
     }
@@ -473,43 +502,35 @@ class DefaultCameraSessionRuntime(
         }
     }
 
-    private suspend fun handleTransportLost(reportedIdentity: CameraSessionIdentity?, detail: String) {
-        val identity = reportedIdentity ?: return
-        if (mutation.currentSession()?.identity != identity) return
-        requestConnectionCancellation()
-        runCatching { _gallerySession.value?.cancelMediaPipelines() }
-        runCatching { galleryAccess?.release() }
-        galleryAccess = null
-        clearGalleryPublication()
-        var cleanupFailure: Throwable? = null
-        try {
-            cancelMetadataExpansion()
-        } catch (failure: Throwable) {
-            cleanupFailure = failure
+    private suspend fun handleTransportLost(message: Message.TransportLost) {
+        val identity = message.identity
+        if (identity == null || mutation.currentSession()?.identity != identity) {
+            message.failurePublished?.complete(Unit)
+            return
         }
         try {
-            catalogRuntime.clearSession(identity)
-        } catch (failure: Throwable) {
-            cleanupFailure = cleanupFailure?.also { it.addSuppressed(failure) } ?: failure
+            mutation.terminateTransportLoss(identity, "transport-lost") {
+                requestConnectionCancellation()
+                publish(
+                    CameraRuntimeEvent.TransportLost(
+                        identity = identity,
+                        issueID = UUID.randomUUID(),
+                        failure = CameraConnectionFailure(
+                            kind = CameraConnectionFailureKind.TRANSPORT_LOST,
+                            barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+                            detail = message.detail,
+                            transport = message.transport,
+                        ),
+                    ),
+                )
+                message.failurePublished?.complete(Unit)
+            }
+        } catch (cleanupFailure: Throwable) {
+            message.originalCause?.addSuppressed(cleanupFailure)
+            if (message.failurePublished?.isCompleted == false) {
+                message.failurePublished.completeExceptionally(cleanupFailure)
+            }
         }
-        try {
-            mutation.disconnect("transport-lost")
-        } catch (failure: Throwable) {
-            cleanupFailure = cleanupFailure?.also { it.addSuppressed(failure) } ?: failure
-        }
-        publish(
-            CameraRuntimeEvent.TransportLost(
-                identity = identity,
-                issueID = UUID.randomUUID(),
-                failure = CameraConnectionFailure(
-                    kind = CameraConnectionFailureKind.TRANSPORT_LOST,
-                    barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
-                    detail = cleanupFailure?.let {
-                        "$detail; cleanup failed: ${it.message ?: it::class.java.simpleName}"
-                    } ?: detail,
-                ),
-            ),
-        )
     }
 
     private fun handleEvent(message: EventMessage) {
@@ -680,15 +701,17 @@ class DefaultCameraSessionRuntime(
             gateway = newGalleryAccess.gateway,
             isCurrentCatalog = catalogRuntime::isCurrentPublished,
             requestDisconnect = { reason ->
-                scope.launch {
-                    send(
-                        CameraRuntimeCommandEnvelope(
-                            commandID = UUID.randomUUID(),
-                            idempotencyKey = "gallery-exit:${prepared.identity.snapshotID}",
-                            payloadFingerprint = reason.ifBlank { "gallery-exit" },
-                            command = CameraRuntimeCommand.Disconnect(reason),
-                        ),
-                    )
+                if (mutation.isCurrent(session.identity)) {
+                    scope.launch {
+                        send(
+                            CameraRuntimeCommandEnvelope(
+                                commandID = UUID.randomUUID(),
+                                idempotencyKey = "gallery-exit:${prepared.identity.snapshotID}",
+                                payloadFingerprint = reason.ifBlank { "gallery-exit" },
+                                command = CameraRuntimeCommand.Disconnect(reason),
+                            ),
+                        )
+                    }
                 }
             },
             scope = scope,
