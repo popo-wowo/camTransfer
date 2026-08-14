@@ -289,7 +289,7 @@ class CameraMediaSchedulerTest {
             identity = identity,
             capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
             operations = operations,
-            onTransportLost = losses::add,
+            onTransportLost = { losses += it },
         )
 
         val first = runCatching {
@@ -306,6 +306,51 @@ class CameraMediaSchedulerTest {
         assertEquals(1, losses.size)
         assertEquals(identity, losses.single().identity)
         assertEquals(CameraMediaCommandOperation.READ_PREVIEW, losses.single().operation)
+        assertEquals(CameraMediaTransportCauseKind.END_OF_STREAM, losses.single().causeKind)
+        assertTrue(losses.single().commandID.toString().isNotBlank())
+    }
+
+    @Test
+    fun fatalCommandWaitsForAuthoritativeTransportLossPublicationBeforePropagatingOriginalCause() = runBlocking {
+        val identity = sessionIdentity()
+        val notificationStarted = kotlinx.coroutines.CompletableDeferred<CameraMediaTransportLoss>()
+        val failurePublished = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val original = EOFException("terminal PTP EOF")
+        val operations = object : StubTransportOperations() {
+            override suspend fun readPreview(
+                context: CameraCommandContext,
+                media: CameraMediaReference,
+            ): ByteArray = throw original
+        }
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+            onTransportLost = { loss ->
+                notificationStarted.complete(loss)
+                failurePublished.await()
+            },
+        )
+
+        val command = async {
+            runCatching {
+                session.acquireGalleryAccess("ordered-fatal").gateway.readPreview(
+                    mediaReference(9, identity.sessionID),
+                )
+            }.exceptionOrNull()
+        }
+        val loss = notificationStarted.await()
+
+        assertFalse(command.isCompleted)
+        assertEquals(identity.sessionID, loss.identity.sessionID)
+        assertEquals(identity.generation, loss.identity.generation)
+        assertEquals(CameraMediaCommandOperation.READ_PREVIEW, loss.operation)
+        assertEquals(CameraMediaTransportCauseKind.END_OF_STREAM, loss.causeKind)
+        assertSame(original, loss.cause)
+        failurePublished.complete(Unit)
+        val propagated = command.await()
+        assertTrue(propagated is EOFException)
+        assertEquals(original.message, propagated?.message)
     }
 
     private suspend fun schedulerFixture(script: FakeTransportScript): SchedulerFixture {

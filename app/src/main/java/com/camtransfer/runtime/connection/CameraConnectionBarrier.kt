@@ -332,8 +332,25 @@ data class CameraConnectionFailure(
     val kind: CameraConnectionFailureKind,
     val barrier: CameraConnectionBarrier,
     val detail: String,
+    val transport: CameraTransportFailureContext? = null,
 ) {
     init {
         require(detail.isNotBlank()) { "failure detail must not be blank" }
+    }
+}
+
+data class CameraTransportFailureContext(
+    val sessionID: UUID,
+    val generation: Long,
+    val commandID: UUID?,
+    val operation: String,
+    val causeKind: String,
+    val causeClass: String,
+) {
+    init {
+        require(generation > 0) { "transport failure generation must be positive" }
+        require(operation.isNotBlank()) { "transport failure operation must not be blank" }
+        require(causeKind.isNotBlank()) { "transport failure cause kind must not be blank" }
+        require(causeClass.isNotBlank()) { "transport failure cause class must not be blank" }
     }
 }

@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 fun interface ActiveSessionChildren {
     suspend fun cancelAndJoin(identity: CameraSessionIdentity)
 
-    fun notifyTransportLost(loss: CameraMediaTransportLoss) = Unit
+    suspend fun notifyTransportLost(loss: CameraMediaTransportLoss) = Unit
 
     companion object {
         val None = ActiveSessionChildren { }
@@ -110,6 +110,40 @@ class SessionMutationCoordinator private constructor(
     suspend fun disconnect(reason: String): PhysicalCleanupOutcome = mutationMutex.withLock {
         generation.incrementAndGet()
         terminateActiveSession(reason)
+    }
+
+    suspend fun terminateTransportLoss(
+        identity: CameraSessionIdentity,
+        reason: String,
+        afterFenceInvalidated: suspend () -> Unit,
+    ): PhysicalCleanupOutcome = mutationMutex.withLock {
+        val session = activeSession?.takeIf { it.identity == identity } ?: return@withLock lastTermination
+        generation.incrementAndGet()
+        try {
+            var terminationFailure: Throwable? = null
+            var outcome: PhysicalCleanupOutcome? = null
+            try {
+                afterFenceInvalidated()
+            } catch (publicationFailure: Throwable) {
+                terminationFailure = publicationFailure
+            }
+            try {
+                outcome = session.closeAfterTransportLoss(reason)
+            } catch (failure: Throwable) {
+                if (terminationFailure == null) terminationFailure = failure
+                else terminationFailure.addSuppressed(failure)
+            }
+            try {
+                children.cancelAndJoin(session.identity)
+            } catch (childrenFailure: Throwable) {
+                if (terminationFailure == null) terminationFailure = childrenFailure
+                else terminationFailure.addSuppressed(childrenFailure)
+            }
+            terminationFailure?.let { throw it }
+            requireNotNull(outcome).also { lastTermination = it }
+        } finally {
+            if (activeSession === session) activeSession = null
+        }
     }
 
     private suspend fun terminateActiveSession(reason: String): PhysicalCleanupOutcome {

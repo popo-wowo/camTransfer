@@ -30,7 +30,7 @@ internal class CameraMediaScheduler(
     private val capabilities: CameraMediaCapabilities,
     private val operations: CameraTransportOperations,
     private val arbiter: CameraMediaOperationArbiter,
-    private val onTransportLost: (CameraMediaTransportLoss) -> Unit = {},
+    private val onTransportLost: suspend (CameraMediaTransportLoss) -> Unit = {},
 ) {
     private val lane = CameraMediaCommandLane()
     private val lifecycleMutex = Mutex()
@@ -157,6 +157,17 @@ internal class CameraMediaScheduler(
         return operations.close(reason)
     }
 
+    suspend fun closeTransportBeforeJoiningCommands(reason: String): PhysicalCleanupOutcome {
+        lifecycleMutex.withLock { closed = true }
+        return operations.close(reason)
+    }
+
+    suspend fun cancelAndJoinTerminalCommands() {
+        val jobs = lifecycleMutex.withLock { activeJobs.toList() }
+        jobs.forEach(Job::cancel)
+        withContext(NonCancellable) { jobs.joinAll() }
+    }
+
     private suspend fun <T> runPhysicalCommand(
         operation: CameraMediaCommandOperation,
         priority: CameraMediaCommandPriority,
@@ -185,10 +196,25 @@ internal class CameraMediaScheduler(
                 check(cleanup == PhysicalCleanupOutcome.DRAINED || cleanup == PhysicalCleanupOutcome.CLOSED)
                 throw error
             } catch (error: Throwable) {
-                if (CameraMediaTransportFailurePolicy.isFatal(error)) {
+                val causeKind = CameraMediaTransportFailurePolicy.causeKind(error)
+                if (causeKind != null) {
                     transportTerminal = true
                     if (transportLossReported.compareAndSet(false, true)) {
-                        onTransportLost(CameraMediaTransportLoss(identity, operation, error))
+                        try {
+                            withContext(NonCancellable) {
+                                onTransportLost(
+                                    CameraMediaTransportLoss(
+                                        identity = identity,
+                                        operation = operation,
+                                        causeKind = causeKind,
+                                        commandID = context.commandID,
+                                        cause = error,
+                                    ),
+                                )
+                            }
+                        } catch (notificationFailure: Throwable) {
+                            error.addSuppressed(notificationFailure)
+                        }
                     }
                 }
                 throw error

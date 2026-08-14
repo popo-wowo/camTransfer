@@ -27,6 +27,7 @@ import com.camtransfer.media.CameraMediaIdentity
 import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaTransportLoss
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
@@ -1737,7 +1738,9 @@ class DefaultCameraSessionRuntimeTest {
         runtime.notifyTransportLost(networkHandle = 55740L)
 
         withTimeout(2_000) {
-            while (runtime.snapshot.value.session !is CameraSessionState.Failed) delay(1)
+            while (runtime.snapshot.value.session !is CameraSessionState.Failed ||
+                runtime.gallerySession.value != null || operations.closeCount != 1
+            ) delay(1)
         }
         assertFalse(runtime.snapshot.value.galleryReady)
         assertNull(runtime.gallerySession.value)
@@ -1773,13 +1776,101 @@ class DefaultCameraSessionRuntimeTest {
         runtime.notifyTransportLost(networkHandle = 55740L)
 
         withTimeout(2_000) {
-            while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST) {
+            while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST ||
+                runtime.gallerySession.value != null || operations.closeCount != 1
+            ) {
                 delay(1)
             }
         }
         assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
         assertFalse(runtime.snapshot.value.galleryReady)
         assertNull(runtime.gallerySession.value)
+        assertEquals(1, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
+    fun concurrentPtpAndWifiFatalSignalsPublishOriginalTypedFailureAndCloseOnce() = runBlocking {
+        val operations = FakeOperations().apply {
+            closeFailure = IllegalStateException("secondary cleanup failure")
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "concurrent-loss-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "concurrent-loss-gallery", "all"))
+        val identity = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        val commandID = UUID.randomUUID()
+        val original = java.io.EOFException("original PTP EOF")
+        val loss = CameraMediaTransportLoss(
+            identity = identity,
+            operation = com.camtransfer.media.CameraMediaCommandOperation.READ_PREVIEW,
+            causeKind = com.camtransfer.media.CameraMediaTransportCauseKind.END_OF_STREAM,
+            commandID = commandID,
+            cause = original,
+        )
+
+        kotlinx.coroutines.coroutineScope {
+            val ptp = async(start = CoroutineStart.UNDISPATCHED) { runtime.notifyTransportLost(loss) }
+            runtime.notifyTransportLost(networkHandle = 55740L)
+            ptp.await()
+        }
+
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.session !is CameraSessionState.Failed || operations.closeCount != 1 ||
+                runtime.gallerySession.value != null || original.suppressed.isEmpty()
+            ) delay(1)
+        }
+        val failure = requireNotNull(runtime.snapshot.value.connection?.firstFailure)
+        assertEquals(CameraConnectionFailureKind.TRANSPORT_LOST, failure.kind)
+        assertEquals(identity.sessionID, failure.transport?.sessionID)
+        assertEquals(identity.generation, failure.transport?.generation)
+        assertEquals(commandID, failure.transport?.commandID)
+        assertEquals("READ_PREVIEW", failure.transport?.operation)
+        assertEquals("END_OF_STREAM", failure.transport?.causeKind)
+        assertTrue(failure.detail.contains("original PTP EOF"))
+        assertFalse(failure.detail.contains("secondary cleanup failure"))
+        assertEquals(listOf("secondary cleanup failure"), original.suppressed.map { it.message })
+        assertEquals(1, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
+    fun fatalThumbnailPipelinePublishesTypedRuntimeFailureBeforePipelineCanLoseTheCause() = runBlocking {
+        val original = java.io.EOFException("thumbnail pipeline EOF")
+        val thumbnailStarted = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            thumbnailFailure = original
+            this.thumbnailStarted = thumbnailStarted
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "pipeline-loss-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "pipeline-loss-gallery", "all"))
+
+        assertTrue(requestThumbnail(runtime, awaitLoaded = false))
+        withTimeout(2_000) { thumbnailStarted.await() }
+
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.session !is CameraSessionState.Failed ||
+                runtime.gallerySession.value != null
+            ) delay(1)
+        }
+        val failure = requireNotNull(runtime.snapshot.value.connection?.firstFailure)
+        assertEquals(CameraConnectionFailureKind.TRANSPORT_LOST, failure.kind)
+        assertEquals("READ_THUMBNAIL", failure.transport?.operation)
+        assertEquals("END_OF_STREAM", failure.transport?.causeKind)
+        assertTrue(failure.transport?.commandID != null)
+        assertTrue(failure.detail.contains("thumbnail pipeline EOF"))
         assertEquals(1, operations.closeCount)
         runtime.close()
     }
@@ -1982,6 +2073,7 @@ class DefaultCameraSessionRuntimeTest {
         var closeFailure: Throwable? = null
         var thumbnailGate: CompletableDeferred<Unit>? = null
         var thumbnailStarted: CompletableDeferred<Unit>? = null
+        var thumbnailFailure: Throwable? = null
         val thumbnailReadHandles = mutableListOf<Long>()
         var previewStarted: CompletableDeferred<Unit>? = null
         var originalWrites = 0
@@ -2042,6 +2134,7 @@ class DefaultCameraSessionRuntimeTest {
                     thumbnailGate = null
                     throw cancelled
                 }
+                thumbnailFailure?.let { throw it }
                 jpeg(7)
             }
 
