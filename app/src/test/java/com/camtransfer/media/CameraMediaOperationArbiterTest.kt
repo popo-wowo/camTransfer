@@ -41,6 +41,28 @@ class CameraMediaOperationArbiterTest {
         assertNotNull(arbiter.acquireGalleryShared("thumbnail-resumed"))
     }
 
+    @Test
+    fun secondExclusiveCannotSupersedeAnExistingPendingAcquisition() = runBlocking {
+        val arbiter = CameraMediaOperationArbiter(identity())
+        val joinStarted = CompletableDeferred<Unit>()
+        val releaseJoin = CompletableDeferred<Unit>()
+        val first = async {
+            arbiter.acquireDownloadExclusive("batch-1") {
+                joinStarted.complete(Unit)
+                releaseJoin.await()
+            }
+        }
+        joinStarted.await()
+
+        val second = runCatching {
+            arbiter.acquireCatalogReplacement("catalog-2") { }
+        }.exceptionOrNull()
+
+        assertTrue(second is CameraMediaAdmissionDenied)
+        releaseJoin.complete(Unit)
+        arbiter.release(first.await())
+    }
+
     private fun identity() = CameraSessionIdentity(
         sessionID = UUID.randomUUID(),
         cameraID = "camera-a",

@@ -13,17 +13,22 @@ import com.camtransfer.runtime.connection.CameraCompatibilityEvidenceTier
 import com.camtransfer.runtime.connection.CameraCompatibilityFacts
 import com.camtransfer.runtime.connection.CameraCompatibilityRegistry
 import com.camtransfer.runtime.connection.CameraCompatibilityRule
+import com.camtransfer.runtime.connection.ActivationStrategyID
 import com.camtransfer.runtime.connection.CameraConnectionOrchestrator
 import com.camtransfer.runtime.connection.CameraConnectionRetryPolicy
 import com.camtransfer.runtime.connection.CameraConnectionStrategies
 import com.camtransfer.runtime.connection.CameraConnectionTimeoutPolicy
 import com.camtransfer.runtime.connection.CameraPairingPersistenceEvidence
+import com.camtransfer.runtime.connection.CameraPtpInitEvidence
+import com.camtransfer.runtime.connection.CameraPtpTransport
 import com.camtransfer.runtime.connection.CameraRuleProvenance
 import com.camtransfer.runtime.connection.CameraSupportStatus
 import com.camtransfer.runtime.connection.DefaultFujifilmProtocolEngine
 import com.camtransfer.runtime.connection.FujifilmClosableConnectionResource
 import com.camtransfer.runtime.connection.FujifilmPreparedGallerySessionResult
 import com.camtransfer.runtime.connection.FujifilmProductionProtocolPrimitiveFactory
+import com.camtransfer.runtime.connection.InitialCatalogStrategyID
+import com.camtransfer.runtime.connection.PtpInitStrategyID
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.wifi.WifiConnector
@@ -37,9 +42,14 @@ internal fun productionConnectionTimeoutPolicy() = CameraConnectionTimeoutPolicy
 internal fun productionWifiAttemptTimeoutMillis(): Long =
     com.camtransfer.wifi.CameraVendorWifiJoinPolicy.AUTO_JOIN_TIMEOUT_MS + PRODUCTION_WIFI_CLEANUP_MARGIN_MS
 
+internal data class VendorWifiRuntimeHandshakeLease(
+    val handshake: CameraVendorBleHandshake,
+    val reusable: Boolean,
+)
+
 internal data class VendorWifiProductionConnectionPrimitives(
     val scanner: CameraVendorBleScanner,
-    val handshake: CameraVendorBleHandshake,
+    val handshakeLease: (String) -> VendorWifiRuntimeHandshakeLease,
     val wifiConnector: WifiConnector,
     val connection: PtpConnection,
     val gallerySource: PtpCameraGallerySource,
@@ -59,10 +69,13 @@ internal class VendorWifiCameraSessionFactory(
         fun production(
             primitives: VendorWifiProductionConnectionPrimitives,
         ): VendorWifiCameraSessionFactory = VendorWifiCameraSessionFactory { context ->
+            val handshakeLease = primitives.handshakeLease(context.expectedCameraID)
+            val handshake = handshakeLease.handshake
             val engine = DefaultFujifilmProtocolEngine(
                 FujifilmProductionProtocolPrimitiveFactory(
                     scanner = primitives.scanner,
-                    handshake = primitives.handshake,
+                    handshake = handshake,
+                    canReuseHandshake = { handshakeLease.reusable },
                     wifiConnector = primitives.wifiConnector,
                     ptpConnection = primitives.connection,
                     pairingRecordEvidence = { cameraID ->
@@ -73,7 +86,7 @@ internal class VendorWifiCameraSessionFactory(
                             CameraVendorBleTransferActivationPolicy.credentialReferenceDigest(record.cameraId),
                         )
                     },
-                    mediaSession = { identity, connection, acquired ->
+                    mediaSession = { identity, connection, initialCatalogStrategy, acquired ->
                         val port = PtpVendorWifiMediaPort(
                             connection = connection,
                             gallerySource = primitives.gallerySource,
@@ -84,7 +97,11 @@ internal class VendorWifiCameraSessionFactory(
                         FujifilmPreparedGallerySessionResult(
                             identity = identity,
                             capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
-                            operations = VendorWifiTransportOperations(identity, port),
+                            operations = VendorWifiTransportOperations(
+                                identity = identity,
+                                port = port,
+                                initialCatalogStrategy = initialCatalogStrategy,
+                            ),
                             resource = LogicalGallerySessionResource(identity.sessionID.toString()).also(acquired),
                         )
                     },
@@ -130,9 +147,16 @@ internal fun productionCompatibilityRegistry(
     )
     val productionStrategies = CameraConnectionStrategies.baseline().copy(
         retryPolicy = CameraConnectionRetryPolicy.DEFAULT.copy(
+            wifiMaxAttempts = 3,
             attemptTimeoutMillisByBarrier = CameraConnectionRetryPolicy.DEFAULT.attemptTimeoutMillisByBarrier +
                 (com.camtransfer.runtime.connection.CameraConnectionBarrier.WIFI_BOUND to wifiAttemptTimeoutMillis),
         ),
+    )
+    val clientIpInitStrategies = productionStrategies.copy(
+        initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_CLIENT_IP_INIT,
+    )
+    val zeroIpInitStrategies = productionStrategies.copy(
+        initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_ZERO_IP_INIT,
     )
     return CameraCompatibilityRegistry(
         schemaVersion = 1,
@@ -159,7 +183,9 @@ internal fun productionCompatibilityRegistry(
                     source = "android-current-wire-baseline",
                     evidence = "legacy pairing and transfer activation capabilities",
                 ),
-                strategies = productionStrategies,
+                strategies = productionStrategies.copy(
+                    activation = ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
+                ),
             ),
             CameraCompatibilityRule(
                 id = "android-modern-gatt-baseline",
@@ -171,7 +197,39 @@ internal fun productionCompatibilityRegistry(
                     source = "android-current-wire-baseline",
                     evidence = "modern pairing and transfer activation capabilities",
                 ),
-                strategies = productionStrategies,
+                strategies = productionStrategies.copy(
+                    activation = ActivationStrategyID.MODERN_IMAGE_TRANSFER,
+                ),
+            ),
+            CameraCompatibilityRule(
+                id = "android-vendor-legacy-client-ip-init",
+                evidenceTier = CameraCompatibilityEvidenceTier.TYPED_WIRE_EVIDENCE,
+                successfulInit = CameraPtpInitEvidence(
+                    PtpInitStrategyID.VERIFIED_LEGACY_CLIENT_IP,
+                    CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                ),
+                operationTransport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance(
+                    source = "android-current-wire-baseline",
+                    evidence = "accepted vendor PTP INIT with client IP GUID",
+                ),
+                strategies = clientIpInitStrategies,
+            ),
+            CameraCompatibilityRule(
+                id = "android-vendor-legacy-zero-ip-init",
+                evidenceTier = CameraCompatibilityEvidenceTier.TYPED_WIRE_EVIDENCE,
+                successfulInit = CameraPtpInitEvidence(
+                    PtpInitStrategyID.VERIFIED_LEGACY_ZERO_IP,
+                    CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                ),
+                operationTransport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+                supportStatus = CameraSupportStatus.EXPERIMENTAL,
+                provenance = CameraRuleProvenance(
+                    source = "android-current-wire-baseline",
+                    evidence = "accepted vendor PTP INIT without client IP GUID",
+                ),
+                strategies = zeroIpInitStrategies,
             ),
         ),
     )

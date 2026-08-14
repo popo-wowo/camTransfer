@@ -339,7 +339,7 @@ class CameraConnectionOrchestrator(
         committedResources: MutableList<FujifilmConnectionResource>,
         roundState: CameraOpenRoundState,
     ): InitializedPtp {
-        val variants = CameraVendorPtpInitPolicy.sequenceForStrategy(executionState.plan.ptpInitStrategy.value)
+        val variants = FujifilmPtpInitStrategyDispatcher.sequence(executionState.plan.ptpInitStrategy)
         var lastFailure: CameraConnectionException? = null
         variants.forEachIndexed { index, (strategyID, _) ->
             try {
@@ -718,6 +718,10 @@ class CameraConnectionOrchestrator(
 
     private fun reviseAfterGatt(evidence: CameraConnectionEvidence.PairedOrReconnected) {
         val facts = copyFacts(
+            compatibilityFamily = evidence.compatibilityFamily ?: executionState.facts.compatibilityFamily,
+            modelName = evidence.modelName ?: executionState.facts.modelName,
+            firmwareVersion = evidence.firmwareVersion ?: executionState.facts.firmwareVersion,
+            advertisedServices = executionState.facts.advertisedServices + evidence.advertisedServices,
             discoveredServices = executionState.facts.discoveredServices + evidence.discoveredServices,
             discoveredCharacteristics = executionState.facts.discoveredCharacteristics + evidence.discoveredCharacteristics,
         )
@@ -750,10 +754,34 @@ class CameraConnectionOrchestrator(
             revision = currentPlan.revision + 1,
             revisionCheckpoint = checkpoint,
             revisionReason = "resolver checkpoint $checkpoint",
+            // A later checkpoint may add higher-confidence facts, but it must
+            // not replace a strategy whose wire mutation already ran. GATT is
+            // intentionally the last point at which activation may change;
+            // PTP/function revisions only resolve the remaining stages.
+            pairingStrategy = currentPlan.pairingStrategy,
+            activationStrategy = if (checkpoint == CameraPlanRevisionCheckpoint.GATT_DISCOVERY) {
+                decision.plan.activationStrategy
+            } else {
+                currentPlan.activationStrategy
+            },
+            // The PTP INIT wire strategy is already selected/executed by the
+            // time the PTP checkpoint is resolved. Typed INIT facts may still
+            // select catalog behavior, but must not rewrite the completed
+            // INIT strategy itself.
+            ptpInitStrategy = currentPlan.ptpInitStrategy,
+            negotiationStrategy = if (checkpoint == CameraPlanRevisionCheckpoint.FUNCTION_NEGOTIATION) {
+                currentPlan.negotiationStrategy
+            } else {
+                decision.plan.negotiationStrategy
+            },
         )
     }
 
     private fun copyFacts(
+        compatibilityFamily: CameraCompatibilityFamily? = executionState.facts.compatibilityFamily,
+        modelName: String? = executionState.facts.modelName,
+        firmwareVersion: String? = executionState.facts.firmwareVersion,
+        advertisedServices: Set<UUID> = executionState.facts.advertisedServices,
         discoveredServices: Set<UUID> = executionState.facts.discoveredServices,
         discoveredCharacteristics: Set<UUID> = executionState.facts.discoveredCharacteristics,
         successfulInit: CameraPtpInitEvidence? = executionState.facts.successfulInit,
@@ -761,10 +789,10 @@ class CameraConnectionOrchestrator(
         functionEvidence: CameraFunctionEvidence? = executionState.facts.functionEvidence,
     ) = CameraCompatibilityFacts(
         bootstrap = false,
-        compatibilityFamily = executionState.facts.compatibilityFamily,
-        modelName = executionState.facts.modelName,
-        firmwareVersion = executionState.facts.firmwareVersion,
-        advertisedServices = executionState.facts.advertisedServices,
+        compatibilityFamily = compatibilityFamily,
+        modelName = modelName,
+        firmwareVersion = firmwareVersion,
+        advertisedServices = advertisedServices,
         discoveredServices = discoveredServices,
         discoveredCharacteristics = discoveredCharacteristics,
         successfulInit = successfulInit,

@@ -17,6 +17,7 @@ import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CatalogMediaGateway
+import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadedMediaJournalRecord
 import com.camtransfer.persistence.RoomRuntimeJournal
@@ -97,6 +98,48 @@ class QuickDownloadUseCaseTest {
         )
 
         assertEquals(listOf(fresh), selection.media)
+    }
+
+    @Test
+    fun selectsJpgFromPlaceholderFormatHintBeforeObjectInfoResolution() = runBlocking {
+        val session = sessionIdentity()
+        val catalogRuntime = CameraCatalogRuntime()
+        catalogRuntime.beginSession(session)
+        val hinted = media(session, 1, "0x00000001", 0x3000)
+            .copy(formatHints = setOf(CameraFileFormatHint.JPG), metadataResolved = false)
+
+        val selection = QuickDownloadUseCase(journal, today = { LocalDate.of(2026, 8, 13) }).select(
+            catalogRuntime = catalogRuntime,
+            gateway = FakeCatalogGateway(session, listOf(hinted)),
+            rule = CameraMediaFilterRule(formats = setOf(CameraMediaFormat.JPG)),
+            queryFingerprint = "quick:hinted-jpg",
+        )
+
+        assertEquals(listOf(hinted), selection.media)
+    }
+
+    @Test
+    fun jpgPlaceholderHintCanBeSelectedBeforeMetadataResolution() = runBlocking {
+        val session = sessionIdentity()
+        val placeholder = media(session, 9, "0x00000009", 0x3000).copy(
+            identity = media(session, 9, "0x00000009", 0x3000).identity.copy(
+                strength = CameraMediaIdentityStrength.SESSION_ONLY,
+                size = 0,
+            ),
+            formatHints = setOf(CameraFileFormatHint.JPG),
+            metadataResolved = false,
+        )
+        val catalogRuntime = CameraCatalogRuntime()
+        catalogRuntime.beginSession(session)
+
+        val selection = QuickDownloadUseCase(journal).select(
+            catalogRuntime,
+            FakeCatalogGateway(session, listOf(placeholder)),
+            CameraMediaFilterRule(formats = setOf(CameraMediaFormat.JPG)),
+            "quick:jpg-placeholder",
+        )
+
+        assertEquals(listOf(placeholder), selection.media)
     }
 
     private class FakeCatalogGateway(

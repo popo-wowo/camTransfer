@@ -24,4 +24,20 @@ class MediaStoreCollectionPolicyTest {
             MediaStoreCollectionPolicy.target("DSCF0004.RAF", "application/octet-stream"),
         )
     }
+
+    @Test
+    fun fallsBackToFilenameWhenMimeTypeIsGeneric() {
+        assertEquals(
+            MediaStoreTarget(MediaStoreCollectionKind.IMAGES, "Pictures/CamTransfer"),
+            MediaStoreCollectionPolicy.target("DSCF0100.JPG", "application/octet-stream"),
+        )
+        assertEquals(
+            MediaStoreTarget(MediaStoreCollectionKind.IMAGES, "Pictures/CamTransfer"),
+            MediaStoreCollectionPolicy.target("DSCF0101.HIF", ""),
+        )
+        assertEquals(
+            MediaStoreTarget(MediaStoreCollectionKind.VIDEO, "Movies/CamTransfer"),
+            MediaStoreCollectionPolicy.target("DSCF0102.MP4", "application/octet-stream"),
+        )
+    }
 }

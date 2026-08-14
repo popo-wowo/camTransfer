@@ -30,5 +30,7 @@ sealed interface CameraRuntimeCommandResult {
 interface CameraSessionRuntime : Closeable {
     val snapshot: StateFlow<CameraRuntimeSnapshot>
     val gallerySession: StateFlow<CameraGallerySession?>
+    fun requestConnectionCancellation()
+    fun notifyTransportLost(networkHandle: Long)
     suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult
 }

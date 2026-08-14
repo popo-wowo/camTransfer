@@ -17,6 +17,7 @@ data class DownloadSinkIntent(
     val displayName: String,
     val mimeType: String,
     val relativePath: String,
+    val expectedBytes: Long = 0L,
 )
 
 data class DownloadCommitResult(
@@ -66,6 +67,7 @@ data class ProviderDownloadObject(
     val finalUri: String?,
     val committed: Boolean,
     val finalDisplayName: String,
+    val observedSize: Long? = null,
 )
 
 interface DownloadDocumentProvider {
@@ -117,12 +119,16 @@ open class ProviderBackedDownloadSink(
     ): DownloadReconciliation {
         val objectRef = provider.find(intent.externalAllocationKey, stagingDescriptor)
             ?: return DownloadReconciliation.Allocate
-        if (objectRef.committed) {
+        if (objectRef.committed && (intent.expectedBytes <= 0L || objectRef.observedSize == intent.expectedBytes)) {
             return DownloadReconciliation.AlreadyCommitted(
                 requireNotNull(objectRef.finalUri ?: finalUri) {
                     "committed provider object must expose a final URI"
                 },
             )
+        }
+        if (objectRef.committed) {
+            provider.delete(objectRef)
+            return DownloadReconciliation.Allocate
         }
         return DownloadReconciliation.Adopt(
             stagingDescriptor = objectRef.stagingDescriptor,

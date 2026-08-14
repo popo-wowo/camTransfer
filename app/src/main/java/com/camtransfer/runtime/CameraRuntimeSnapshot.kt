@@ -15,6 +15,12 @@ sealed interface CameraSessionState {
     ) : CameraSessionState
 }
 
+enum class CameraPairingState {
+    IDLE,
+    SCANNING,
+    AWAITING_CONFIRMATION,
+}
+
 sealed interface CameraCatalogState {
     data object Absent : CameraCatalogState
     data class Loading(
@@ -74,6 +80,7 @@ enum class ForegroundExecutionState {
 
 data class CameraRuntimeSnapshot(
     val session: CameraSessionState,
+    val pairing: CameraPairingState,
     val connection: CameraConnectionExecutionSnapshot?,
     val catalog: CameraCatalogState,
     val download: CameraDownloadState,
@@ -94,6 +101,7 @@ data class CameraRuntimeSnapshot(
     companion object {
         fun initial(): CameraRuntimeSnapshot = CameraRuntimeSnapshot(
             session = CameraSessionState.Idle,
+            pairing = CameraPairingState.IDLE,
             connection = null,
             catalog = CameraCatalogState.Absent,
             download = CameraDownloadState.Idle,

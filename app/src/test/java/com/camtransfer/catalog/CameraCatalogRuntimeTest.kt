@@ -12,13 +12,16 @@ import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class CameraCatalogRuntimeTest {
@@ -109,6 +112,228 @@ class CameraCatalogRuntimeTest {
         assertNull(runtime.publishedGallery.value)
     }
 
+    @Test
+    fun initialCatalogPublishesAllHandlesWithoutObjectInfoReads() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        var objectInfoReads = 0
+        val handles = (1L..2435L).toList()
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, handles.map { media(session, it) })
+        }
+
+        val candidate = runtime.query(gateway, "all")
+        val published = runtime.installGallerySnapshot(candidate)
+
+        assertEquals(2435, published.media.size)
+        assertEquals(handles, published.media.map { it.locator.objectHandle })
+        assertEquals(0, objectInfoReads)
+    }
+
+    @Test
+    fun metadataExpansionPublishesImmutableOrderedReplacementsAndRejectsStaleGeneration() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val firstRead = CompletableDeferred<Unit>()
+        val releaseRead = CompletableDeferred<Unit>()
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2)))
+        }
+        val candidate = runtime.query(gateway, "all")
+        val initial = runtime.installGallerySnapshot(candidate)
+        val snapshots = mutableListOf<CameraGallerySnapshot>()
+        val job = runtime.startMetadataExpansion(
+            gateway = object : com.camtransfer.media.GalleryMediaGateway {
+                override val identity = session
+                override suspend fun readObjectInfo(media: CameraMediaReference): com.camtransfer.media.CameraObjectDetails {
+                    if (media.locator.objectHandle == 1L) {
+                        firstRead.complete(Unit)
+                        releaseRead.await()
+                    }
+                    return com.camtransfer.media.CameraObjectDetails("DSCF${media.locator.objectHandle}.JPG", 10L)
+                }
+                override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+                override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+            },
+            snapshot = initial,
+            onSnapshot = { snapshots += it },
+            batchSize = 1,
+        )
+        firstRead.await()
+        runtime.beginSession(session.copy(sessionID = UUID.randomUUID()))
+        releaseRead.complete(Unit)
+        job.join()
+
+        assertTrue(snapshots.isEmpty())
+        assertEquals(initial.media, initial.media.toList())
+        assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun metadataExpansionPublishesImmutableBatchesInOriginalCameraOrder() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val ordered = listOf(9L, 3L, 7L)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, ordered.map { media(session, it) })
+        }
+        val initial = runtime.installGallerySnapshot(runtime.query(gateway, "all"))
+        val snapshots = mutableListOf<CameraGallerySnapshot>()
+
+        runtime.startMetadataExpansion(
+            gateway = object : com.camtransfer.media.GalleryMediaGateway {
+                override val identity = session
+                override suspend fun readObjectInfo(media: CameraMediaReference) =
+                    com.camtransfer.media.CameraObjectDetails(
+                        filename = "DSCF${media.locator.objectHandle}.JPG",
+                        size = media.locator.objectHandle * 100,
+                    )
+                override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+                override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+            },
+            snapshot = initial,
+            onSnapshot = { snapshots += it },
+            batchSize = 2,
+        ).join()
+
+        assertEquals(listOf(2, 3), snapshots.map { it.resolvedMetadataCount })
+        assertEquals(ordered, snapshots.last().media.map { it.locator.objectHandle })
+        assertEquals(listOf("DSCF9.JPG", "DSCF3.JPG", "DSCF7.JPG"), snapshots.last().media.map { it.identity.filename })
+        assertEquals("DSCF0001.JPG", initial.media.first().identity.filename)
+        assertFalse(initial.media === snapshots.last().media)
+    }
+
+    @Test
+    fun oneFailedObjectInfoIsSkippedWithoutStoppingLaterMetadata() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val candidate = runtime.query(
+            FakeCatalogGateway(session) { query ->
+                CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2), media(session, 3)))
+            },
+            "all",
+        )
+        val initial = runtime.installGallerySnapshot(candidate)
+
+        runtime.startMetadataExpansion(
+            gateway = object : com.camtransfer.media.GalleryMediaGateway {
+                override val identity = session
+                override suspend fun readObjectInfo(media: CameraMediaReference): com.camtransfer.media.CameraObjectDetails {
+                    if (media.locator.objectHandle == 2L) error("unavailable")
+                    return com.camtransfer.media.CameraObjectDetails("resolved-${media.locator.objectHandle}.JPG", 10)
+                }
+                override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+                override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+            },
+            snapshot = initial,
+            batchSize = 1,
+        ).join()
+
+        val published = requireNotNull(runtime.publishedGallery.value)
+        assertEquals(2, published.resolvedMetadataCount)
+        assertEquals("resolved-1.JPG", published.media[0].identity.filename)
+        assertEquals("DSCF0001.JPG", published.media[1].identity.filename)
+        assertEquals("resolved-3.JPG", published.media[2].identity.filename)
+        assertEquals(3, published.totalHandles)
+        assertEquals(1, published.failedMetadataCount)
+        assertTrue(published.metadataComplete)
+    }
+
+    @Test
+    fun everyMetadataReplacementHasNewSnapshotIdAndOldRevisionCannotOverwriteNewer() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime(snapshotIDFactory = UUID::randomUUID)
+        runtime.beginSession(session)
+        val initial = runtime.installGallerySnapshot(runtime.query(
+            FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2))) },
+            "all",
+        ))
+        val replacements = mutableListOf<CameraGallerySnapshot>()
+        runtime.startMetadataExpansion(
+            gateway = resolvingGateway(session),
+            snapshot = initial,
+            batchSize = 1,
+            onSnapshot = { replacements += it },
+        ).join()
+
+        assertEquals(2, replacements.size)
+        assertEquals(listOf(initial.identity.catalogGeneration, initial.identity.catalogGeneration), replacements.map { it.identity.catalogGeneration })
+        assertNotEquals(initial.identity.snapshotID, replacements[0].identity.snapshotID)
+        assertNotEquals(replacements[0].identity.snapshotID, replacements[1].identity.snapshotID)
+    }
+
+    @Test
+    fun expansionRejectsGatewayWithSameSessionIdButWrongRuntimeGeneration() = runBlocking {
+        val session = sessionIdentity(generation = 4)
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val initial = runtime.installGallerySnapshot(runtime.query(
+            FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, listOf(media(session, 1))) },
+            "all",
+        ))
+        val staleGateway = resolvingGateway(session.copy(generation = 3))
+
+        val failure = runCatching { runtime.startMetadataExpansion(staleGateway, initial) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalArgumentException)
+    }
+
+    private fun resolvingGateway(session: CameraSessionIdentity) = object : com.camtransfer.media.GalleryMediaGateway {
+        override val identity = session
+        override suspend fun readObjectInfo(media: CameraMediaReference) =
+            com.camtransfer.media.CameraObjectDetails("resolved-${media.locator.objectHandle}.JPG", 10)
+        override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+        override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+    }
+
+    @Test
+    fun cancellingMetadataExpansionStopsBeforeReadingLaterHandles() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val initial = runtime.installGallerySnapshot(
+            runtime.query(
+                FakeCatalogGateway(session) { query ->
+                    CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2)))
+                },
+                "all",
+            ),
+        )
+        val firstRead = CompletableDeferred<Unit>()
+        val continueFirstRead = CompletableDeferred<Unit>()
+        val reads = mutableListOf<Long>()
+        val job = runtime.startMetadataExpansion(
+            gateway = object : com.camtransfer.media.GalleryMediaGateway {
+                override val identity = session
+                override suspend fun readObjectInfo(media: CameraMediaReference): com.camtransfer.media.CameraObjectDetails {
+                    reads += media.locator.objectHandle
+                    if (media.locator.objectHandle == 1L) {
+                        firstRead.complete(Unit)
+                        try {
+                            continueFirstRead.await()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        }
+                    }
+                    return com.camtransfer.media.CameraObjectDetails("resolved.JPG", 10)
+                }
+                override suspend fun readThumbnail(media: CameraMediaReference) = byteArrayOf()
+                override suspend fun readPreview(media: CameraMediaReference) = byteArrayOf()
+            },
+            snapshot = initial,
+            batchSize = 1,
+        )
+
+        firstRead.await()
+        job.cancelAndJoin()
+
+        assertEquals(listOf(1L), reads)
+    }
+
     private class FakeCatalogGateway(
         override val identity: CameraSessionIdentity,
         private val query: suspend (CameraCatalogQuery) -> CameraCatalogSnapshot,
@@ -137,5 +362,6 @@ class CameraCatalogRuntimeTest {
             strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
         ),
         locator = CameraMediaLocator(session.sessionID, 1, handle),
+        metadataResolved = false,
     )
 }

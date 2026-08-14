@@ -1,6 +1,7 @@
 package com.camtransfer.ble
 
 import java.util.UUID
+import com.camtransfer.runtime.connection.CameraCompatibilityFamily
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -20,6 +21,33 @@ class CameraVendorBleHandshakeCoordinatorTest {
         assertEquals(setOf(service), facts.services)
         assertEquals(setOf(characteristic), facts.characteristics)
         assertEquals(CameraVendorBleProfileType.MODERN_TOKEN, facts.profile)
+    }
+
+    @Test
+    fun discoveredGattFactsCarryDeviceInformationAndDeriveFamilyOnlyFromGattProfile() {
+        val facts = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE to setOf(
+                    CameraVendorBleProfile.SECURE_STATUS_CHAR,
+                ),
+            ),
+            metadata = CameraVendorBleGattMetadata(
+                modelName = "X-CAMERA",
+                firmwareVersion = "1.23",
+            ),
+        )
+
+        assertEquals("X-CAMERA", facts.modelName)
+        assertEquals("1.23", facts.firmwareVersion)
+        assertEquals(CameraCompatibilityFamily.RED, facts.compatibilityFamily)
+
+        val unknown = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(
+                UUID.randomUUID() to setOf(UUID.randomUUID()),
+            ),
+            metadata = CameraVendorBleGattMetadata(modelName = "X-CAMERA", firmwareVersion = "1.23"),
+        )
+        assertEquals(null, unknown.compatibilityFamily)
     }
 
     @Test

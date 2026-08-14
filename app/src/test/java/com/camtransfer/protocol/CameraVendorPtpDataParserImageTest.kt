@@ -8,6 +8,66 @@ import org.junit.Test
 
 class CameraVendorPtpDataParserImageTest {
     @Test
+    fun strictSpecifiedObjectCountRequiresExactlyOneUint32() {
+        val emptyFailure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectCount(ByteArray(0))
+        }.exceptionOrNull()
+        val trailingFailure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectCount(uint32(2) + uint32(99))
+        }.exceptionOrNull()
+
+        assertTrue(emptyFailure is CameraVendorSpecifiedObjectCountParseException)
+        assertTrue(trailingFailure is CameraVendorSpecifiedObjectCountParseException)
+    }
+
+    @Test
+    fun strictSpecifiedObjectHandlesRejectsEmptyPayloadWithTypedFailure() {
+        val failure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectHandles(ByteArray(0), expectedCount = 0)
+        }.exceptionOrNull()
+
+        assertTrue(failure is CameraVendorSpecifiedObjectHandlesParseException)
+        assertEquals(
+            CameraVendorSpecifiedObjectHandlesFailureKind.EMPTY_PAYLOAD,
+            (failure as CameraVendorSpecifiedObjectHandlesParseException).kind,
+        )
+    }
+
+    @Test
+    fun strictSpecifiedObjectHandlesRejectsTruncatedAndDuplicatePayloads() {
+        val truncated = uint32(2) + uint32(0x1001)
+        val truncatedFailure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectHandles(truncated, expectedCount = 2)
+        }.exceptionOrNull()
+        assertEquals(
+            CameraVendorSpecifiedObjectHandlesFailureKind.TRUNCATED_PAYLOAD,
+            (truncatedFailure as CameraVendorSpecifiedObjectHandlesParseException).kind,
+        )
+
+        val duplicate = uint32(2) + uint32(0x1001) + uint32(0x1001)
+        val duplicateFailure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectHandles(duplicate, expectedCount = 2)
+        }.exceptionOrNull()
+        assertEquals(
+            CameraVendorSpecifiedObjectHandlesFailureKind.DUPLICATE_HANDLE,
+            (duplicateFailure as CameraVendorSpecifiedObjectHandlesParseException).kind,
+        )
+    }
+
+    @Test
+    fun strictSpecifiedObjectHandlesRejectsD620DeclaredCountMismatch() {
+        val payload = uint32(2) + uint32(0x1001) + uint32(0x1002)
+        val failure = runCatching {
+            CameraVendorPtpDataParser.parseSpecifiedObjectHandles(payload, expectedCount = 3)
+        }.exceptionOrNull()
+
+        assertEquals(
+            CameraVendorSpecifiedObjectHandlesFailureKind.DECLARED_COUNT_MISMATCH,
+            (failure as CameraVendorSpecifiedObjectHandlesParseException).kind,
+        )
+    }
+
+    @Test
     fun parsesCountPrefixedPtpStringDateCounts() {
         val payload = uint32(2) +
             ptpString("20260620") + uint32(12) +

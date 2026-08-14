@@ -2,8 +2,13 @@ package com.camtransfer.gallery
 
 import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,20 +19,58 @@ enum class CameraGalleryMode {
 }
 
 class CameraGallerySession(
-    val snapshot: CameraGallerySnapshot,
-    private val gateway: GalleryMediaGateway,
+    snapshot: CameraGallerySnapshot,
+    gateway: GalleryMediaGateway,
     private val isCurrentCatalog: (CameraCatalogIdentity) -> Boolean,
     private val requestDisconnect: suspend (reason: String) -> Unit,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
 ) {
     @Volatile
+    private var gateway: GalleryMediaGateway = gateway
+    private val _currentSnapshot = MutableStateFlow(snapshot)
+    val currentSnapshot: StateFlow<CameraGallerySnapshot> = _currentSnapshot.asStateFlow()
+    val snapshot: CameraGallerySnapshot get() = _currentSnapshot.value
+    @Volatile
     private var mode = CameraGalleryMode.THUMBNAILS
-    private val mediaHandles = snapshot.media.mapTo(mutableSetOf()) { it.locator.objectHandle }
 
     private val _thumbnails = MutableStateFlow<Map<Long, ByteArray>>(emptyMap())
     val thumbnails: StateFlow<Map<Long, ByteArray>> = _thumbnails.asStateFlow()
 
     private val _highDefinitionPreviews = MutableStateFlow<Map<Long, ByteArray>>(emptyMap())
     val highDefinitionPreviews: StateFlow<Map<Long, ByteArray>> = _highDefinitionPreviews.asStateFlow()
+
+    private var latestThumbnailViewport: List<CameraMediaReference> = emptyList()
+    private val thumbnailPipeline = CameraGalleryThumbnailPipeline(
+        gateway = object : GalleryMediaGateway {
+            override val identity get() = this@CameraGallerySession.gateway.identity
+            override suspend fun readObjectInfo(media: CameraMediaReference) =
+                this@CameraGallerySession.gateway.readObjectInfo(media)
+            override suspend fun readThumbnail(media: CameraMediaReference) =
+                this@CameraGallerySession.gateway.readThumbnail(media)
+            override suspend fun readPreview(media: CameraMediaReference) =
+                this@CameraGallerySession.gateway.readPreview(media)
+        },
+        scope = scope,
+        isFenceCurrent = { fence -> isCurrentCatalog(fence.catalog) },
+        isTerminalFailure = CameraMediaTransportFailurePolicy::isFatal,
+        onTerminalFailure = { requestDisconnect("gallery-thumbnail-transport-lost") },
+    )
+    private val hdPreviewPipeline = CameraGalleryHDPreviewPipeline(
+        catalogIdentity = snapshot.identity,
+        loader = { media -> this.gateway.readPreview(media) },
+        isCurrentCatalog = { isCurrentCatalog(this.snapshot.identity) },
+        classifyFailure = { error ->
+            if (CameraMediaTransportFailurePolicy.isFatal(error)) CameraGalleryHDPreviewFailureDisposition.TERMINAL
+            else CameraGalleryHDPreviewFailureDisposition.ITEM
+        },
+        onTerminalFailure = {
+            scope.launch { requestDisconnect("gallery-hd-transport-lost") }
+        },
+        scope = scope,
+    )
+
+    val thumbnailPipelineState = thumbnailPipeline.state
+    val hdPreviewPipelineState = hdPreviewPipeline.state
 
     init {
         require(snapshot.identity.sessionID == gateway.identity.sessionID) {
@@ -40,6 +83,56 @@ class CameraGallerySession(
 
     fun setMode(next: CameraGalleryMode) {
         mode = next
+    }
+
+    fun replaceGateway(next: GalleryMediaGateway) {
+        require(next.identity.sessionID == snapshot.identity.sessionID) {
+            "replacement Gallery gateway belongs to a stale session"
+        }
+        gateway = next
+    }
+
+    suspend fun submitThumbnailViewport(media: List<CameraMediaReference>) {
+        mode = CameraGalleryMode.THUMBNAILS
+        latestThumbnailViewport = media
+        thumbnailPipeline.submitViewport(
+            CameraGalleryThumbnailFence(gateway.identity, snapshot.identity),
+            media,
+        )
+    }
+
+    suspend fun activateHighDefinitionFocus(focus: CameraGalleryHDPreviewFocus) {
+        mode = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+        hdPreviewPipeline.activate(focus)
+    }
+
+    suspend fun suspendMediaPipelines() {
+        thumbnailPipeline.suspendAndJoin()
+        hdPreviewPipeline.suspendLoading()
+    }
+
+    suspend fun resumeMediaPipelines() {
+        thumbnailPipeline.resume()
+        hdPreviewPipeline.resume()
+        if (latestThumbnailViewport.isNotEmpty()) {
+            submitThumbnailViewport(latestThumbnailViewport)
+        }
+    }
+
+    suspend fun cancelMediaPipelines() {
+        thumbnailPipeline.cancelAndJoin()
+        hdPreviewPipeline.cancelAndJoin()
+    }
+
+    fun publishSnapshot(next: CameraGallerySnapshot): Boolean {
+        val current = snapshot.identity
+        if (next.identity.cameraID != current.cameraID ||
+            next.identity.sessionID != current.sessionID ||
+            next.identity.catalogGeneration != current.catalogGeneration ||
+            next.snapshotRevision <= snapshot.snapshotRevision
+        ) return false
+        _currentSnapshot.value = next
+        return true
     }
 
     suspend fun loadThumbnail(media: CameraMediaReference): Boolean {
@@ -78,7 +171,9 @@ class CameraGallerySession(
     }
 
     private fun validateMedia(media: CameraMediaReference) {
-        require(media.locator.objectHandle in mediaHandles) { "media is not part of the published Gallery snapshot" }
+        require(snapshot.media.any { it.locator.objectHandle == media.locator.objectHandle }) {
+            "media is not part of the published Gallery snapshot"
+        }
         require(media.locator.sessionID == snapshot.identity.sessionID) { "media belongs to a stale session" }
         require(media.identity.cameraID == snapshot.identity.cameraID) { "media belongs to another camera" }
     }

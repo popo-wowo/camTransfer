@@ -19,6 +19,8 @@ interface GalleryMediaGateway {
 interface DownloadMediaGateway {
     val identity: CameraSessionIdentity
     val capabilities: CameraMediaCapabilities
+    suspend fun readObjectInfo(media: CameraMediaReference): CameraObjectDetails =
+        error("download metadata hydration is not implemented")
     suspend fun writeOriginal(media: CameraMediaReference, sink: CameraDownloadSink): Long
     suspend fun writeCompressed(media: CameraMediaReference, sink: CameraDownloadSink): Long
 }

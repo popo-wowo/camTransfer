@@ -5,6 +5,7 @@ import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.download.DownloadRecoveryPolicy
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.ObjectInfo
@@ -18,6 +19,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VendorWifiTransportOperationsTest {
@@ -31,10 +33,12 @@ class VendorWifiTransportOperationsTest {
         val session = activeSession(identity, port)
         val catalogIdentity = catalogIdentity(identity)
 
-        val snapshot = session.catalogGateway.queryCatalog(CameraCatalogQuery(catalogIdentity))
+        val catalog = session.acquireCatalogReplacementAccess("catalog") { }
+        val snapshot = try { catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity)) }
+        finally { catalog.release() }
 
         assertSame(catalogIdentity, snapshot.identity)
-        assertEquals(listOf("load-catalog", "list-files"), port.calls)
+        assertEquals(listOf("load-catalog", "fast-initial-files"), port.calls)
         val media = snapshot.media.single()
         assertEquals(0xF0000001L, media.locator.objectHandle)
         assertEquals(0xFFFFFFFFL, media.identity.size)
@@ -48,15 +52,17 @@ class VendorWifiTransportOperationsTest {
         val port = FakeVendorWifiMediaPort(files = listOf(file))
         val identity = sessionIdentity()
         val session = activeSession(identity, port)
-        val media = session.catalogGateway
-            .queryCatalog(CameraCatalogQuery(catalogIdentity(identity)))
-            .media
-            .single()
+        val catalog = session.acquireCatalogReplacementAccess("catalog") { }
+        val media = try {
+            catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity(identity))).media.single()
+        } finally { catalog.release() }
         val originalSink = RecordingDownloadSink()
         val compressedSink = RecordingDownloadSink()
 
-        assertEquals(3L, session.downloadGateway.writeOriginal(media, originalSink))
-        assertEquals(3L, session.downloadGateway.writeCompressed(media, compressedSink))
+        val download = session.acquireDownloadExclusiveAccess("download") { }
+        assertEquals(3L, download.gateway.writeOriginal(media, originalSink))
+        assertEquals(3L, download.gateway.writeCompressed(media, compressedSink))
+        download.release()
         assertEquals(byteArrayOf(1, 2, 3).toList(), originalSink.bytes().toList())
         assertEquals(byteArrayOf(1, 2, 3).toList(), compressedSink.bytes().toList())
 
@@ -65,13 +71,33 @@ class VendorWifiTransportOperationsTest {
         assertEquals(
             listOf(
                 "load-catalog",
-                "list-files",
+                "fast-initial-files",
                 "write:7:ORIGINAL",
                 "write:7:COMPRESSED",
                 "close:user-exit",
             ),
             port.calls,
         )
+    }
+
+    @Test
+    fun largeCatalogSeedPublishesEveryOrderedPlaceholderWithoutResolvingObjectInfo() = runBlocking {
+        val files = (2435 downTo 1).map { handle -> cameraFile(handle, 0) }
+        val port = FakeVendorWifiMediaPort(files)
+        val identity = sessionIdentity()
+
+        val session = activeSession(identity, port)
+        val catalog = session.acquireCatalogReplacementAccess("catalog") { }
+        val snapshot = try {
+            catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity(identity)))
+        } finally { catalog.release() }
+
+        assertEquals(2435, snapshot.media.size)
+        assertEquals((2435L downTo 1L).toList(), snapshot.media.map { it.locator.objectHandle })
+        assertEquals(0, port.resolveCalls)
+        assertTrue(snapshot.media.all { it.formatHints.isEmpty() })
+        assertTrue(snapshot.media.all { it.identity.strength == CameraMediaIdentityStrength.SESSION_ONLY })
+        assertTrue(snapshot.media.all { DownloadRecoveryPolicy.stableMediaKey(it.identity) == null })
     }
 
     private fun activeSession(
@@ -87,9 +113,15 @@ class VendorWifiTransportOperationsTest {
         private val files: List<CameraFile>,
     ) : VendorWifiMediaPort {
         val calls = mutableListOf<String>()
+        var resolveCalls = 0
 
         override suspend fun loadCatalog() {
             calls += "load-catalog"
+        }
+
+        override suspend fun fastInitialFiles(): List<CameraFile> {
+            calls += "fast-initial-files"
+            return files
         }
 
         override suspend fun listFiles(): List<CameraFile> {
@@ -97,8 +129,10 @@ class VendorWifiTransportOperationsTest {
             return files
         }
 
-        override suspend fun resolveFile(handle: Int): CameraFile? =
-            files.firstOrNull { it.info.handle == handle }
+        override suspend fun resolveFile(handle: Int): CameraFile? {
+            resolveCalls += 1
+            return files.firstOrNull { it.info.handle == handle }
+        }
 
         override suspend fun readThumbnail(handle: Int): ByteArray = byteArrayOf(4)
 

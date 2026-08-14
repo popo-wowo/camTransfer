@@ -35,10 +35,14 @@ class CameraVendorOfficialGalleryStartupPolicyTest {
     }
 
     @Test
-    fun expandedGalleryStartupPassOnlyChecksStillExpansionFormats() {
+    fun formatHintStartupPassIncludesJpgAndExtendedStillFormats() {
         assertEquals(
-            listOf(CameraVendorSearchMode.FORMAT_HEIF, CameraVendorSearchMode.FORMAT_RAW),
-            CameraVendorOfficialGalleryStartupPolicy.expandedStillFormatMasks(),
+            listOf(
+                CameraVendorSearchMode.FORMAT_JPEG,
+                CameraVendorSearchMode.FORMAT_HEIF,
+                CameraVendorSearchMode.FORMAT_RAW,
+            ),
+            CameraVendorOfficialGalleryStartupPolicy.formatHintMasks(),
         )
     }
 

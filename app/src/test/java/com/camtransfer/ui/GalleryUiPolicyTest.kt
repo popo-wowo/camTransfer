@@ -260,6 +260,20 @@ class GalleryUiPolicyTest {
     }
 
     @Test
+    fun jpgFilterKeepsUnresolvedUnhintedPlaceholdersVisibleWhileMetadataIsLoading() {
+        val unresolved = file(1, PtpObjectFormat.UNDEFINED, "20260529")
+        val resolvedHeif = file(2, PtpObjectFormat.HEIF, "20260529")
+
+        val filtered = GalleryUiPolicy.filteredFiles(
+            files = listOf(unresolved, resolvedHeif),
+            state = GalleryFilterState(formats = setOf(GalleryFormatFilter.Jpg)),
+            today = LocalDate.of(2026, 5, 29),
+        )
+
+        assertEquals(listOf(1), filtered.map { it.info.handle })
+    }
+
+    @Test
     fun gallerySectionsGroupFilesByDateAndHourForExpandedDays() {
         val files = listOf(
             file(1, PtpObjectFormat.JPEG, "20260520T151500"),

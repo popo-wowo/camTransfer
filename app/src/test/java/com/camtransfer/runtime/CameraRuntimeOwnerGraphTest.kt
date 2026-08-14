@@ -80,6 +80,30 @@ class CameraRuntimeOwnerGraphTest {
     }
 
     @Test
+    fun pairingConfirmationHandsOffTheServiceOwnedBleHandshakeToRuntime() {
+        val cameraService = source("src/main/java/com/camtransfer/service/CameraService.kt")
+        val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
+        assertTrue(cameraService.contains("runtimeHandshake"))
+        assertTrue(cameraService.contains("runtimeHandshakeAgeMs"))
+        assertTrue(factory.contains("VendorWifiRuntimeHandshakeLease"))
+        assertTrue(cameraService.contains("handshake = null"))
+        assertTrue(cameraService.contains("handshakeUpdatedAtMs = 0L"))
+        assertFalse(
+            cameraService.contains(
+                "internal suspend fun confirmPairingForRuntime() {\n" +
+                    "        confirmPairing()\n" +
+                    "        val cameraID = requireNotNull(rememberedPairing()?.cameraId) {\n" +
+                    "            \"paired camera identity was not persisted\"\n" +
+                    "        }\n" +
+                    "        handshake?.disconnect()",
+            ),
+        )
+        assertTrue(factory.contains("val handshakeLease = primitives.handshakeLease(context.expectedCameraID)"))
+        assertTrue(factory.contains("canReuseHandshake = { handshakeLease.reusable }"))
+        assertTrue(cameraService.contains("CameraVendorBleSessionReusePolicy.canReuseForTransferActivation"))
+    }
+
+    @Test
     fun legacyConnectionOwnersAreDeletedAndCameraServiceIsFactsFacadeOnly() {
         listOf(
             "src/main/java/com/camtransfer/service/connection/CameraGalleryConnectionCoordinator.kt",
@@ -130,10 +154,20 @@ class CameraRuntimeOwnerGraphTest {
         val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
 
         assertTrue(runtime.contains("is CameraRuntimeCommand.LoadGallery -> loadGallery(command)"))
-        assertTrue(runtime.contains("catalogRuntime.query(session.catalogGateway"))
+        assertTrue(runtime.contains("catalogRuntime.query(catalogAccess.gateway"))
         assertFalse(orchestrator.contains("loadCameraVendorGalleryObjectHandles"))
         assertFalse(orchestrator.contains("catalogRuntime"))
         assertFalse(factory.contains("loadCameraVendorGalleryObjectHandles"))
+    }
+
+    @Test
+    fun productionWifiLossIsInjectedIntoTheSingleRuntimeOwner() {
+        val runtimeService = source("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt")
+        val cameraService = source("src/main/java/com/camtransfer/service/CameraService.kt")
+
+        assertTrue(runtimeService.contains("cameraService.setTransportLossListener(runtime::notifyTransportLost)"))
+        assertTrue(cameraService.contains("wifiConnector.setTransportEventListener"))
+        assertFalse(cameraService.contains("DefaultCameraSessionRuntime"))
     }
 
     private fun source(path: String): String = File(path).readText()

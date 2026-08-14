@@ -23,10 +23,6 @@ class ActiveCameraSession private constructor(
     private val scheduler: CameraMediaScheduler,
     private val physicalCleanupOwner: PreparedCameraSessionOwnership?,
 ) {
-    val catalogGateway: CatalogMediaGateway = scheduler.catalogGateway
-    val galleryGateway: GalleryMediaGateway = scheduler.galleryGateway
-    val downloadGateway: DownloadMediaGateway = scheduler.downloadGateway
-
     private val closeMutex = Mutex()
     private var closeResult: Result<PhysicalCleanupOutcome>? = null
 
@@ -91,15 +87,17 @@ class ActiveCameraSession private constructor(
             identity: CameraSessionIdentity,
             capabilities: CameraMediaCapabilities,
             operations: CameraTransportOperations,
+            onTransportLost: (CameraMediaTransportLoss) -> Unit = {},
         ): ActiveCameraSession {
             val arbiter = CameraMediaOperationArbiter(identity)
-            val scheduler = CameraMediaScheduler(identity, capabilities, operations, arbiter)
+            val scheduler = CameraMediaScheduler(identity, capabilities, operations, arbiter, onTransportLost)
             return ActiveCameraSession(identity, capabilities, arbiter, scheduler, physicalCleanupOwner = null)
         }
 
         internal suspend fun create(
             prepared: PreparedCameraSession,
             installProbe: ActiveSessionInstallProbe = ActiveSessionInstallProbe.None,
+            onTransportLost: (CameraMediaTransportLoss) -> Unit = {},
         ): ActiveCameraSession {
             val arbiter = CameraMediaOperationArbiter(prepared.identity)
             val scheduler = CameraMediaScheduler(
@@ -107,6 +105,7 @@ class ActiveCameraSession private constructor(
                 prepared.capabilities,
                 prepared.operations,
                 arbiter,
+                onTransportLost,
             )
             val ownership = prepared.transferOwnership()
             return try {

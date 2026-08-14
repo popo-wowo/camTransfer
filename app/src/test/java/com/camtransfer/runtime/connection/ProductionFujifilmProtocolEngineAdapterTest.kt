@@ -1,5 +1,6 @@
 package com.camtransfer.runtime.connection
 
+import com.camtransfer.ble.CameraVendorBleProfile
 import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CameraCatalogSnapshot
 import com.camtransfer.media.CameraCommandContext
@@ -306,7 +307,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         }
         listOf(ActivationStrategyID.UNSUPPORTED, ActivationStrategyID("unknown-activation")).forEach { strategy ->
             val failure = runCatching {
-                FujifilmBleStrategyDispatcher.activation(strategy) { wireCalls += 1 }
+                FujifilmBleStrategyDispatcher.activation(strategy) { _ -> wireCalls += 1 }
             }.exceptionOrNull()
             assertTrue(failure is FujifilmProtocolStrategyException)
         }
@@ -626,14 +627,19 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            lateinit var network: Network") >= 0,
         )
-        assertTrue(
-            productionSource.indexOf("acquired(resource)\n            val opened = ptpConnection.openTransportOnce") >= 0,
+        val ptpResourceAcquired = productionSource.indexOf(
+            "val resource = PtpTransportResource(ptpConnection, attempt.fence())\n            acquired(resource)",
         )
+        val ptpOpenAttempted = productionSource.indexOf("ptpConnection.openTransportOnce(", ptpResourceAcquired)
+        assertTrue(ptpResourceAcquired >= 0)
+        assertTrue(ptpOpenAttempted > ptpResourceAcquired)
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            val response = connection.openSessionOnce") >= 0,
         )
         assertTrue(
-            productionSource.contains("mediaSession(attempt.expectedIdentity, inspected.connection, acquired)"),
+            productionSource.contains(
+                "mediaSession(\n                attempt.expectedIdentity,\n                inspected.connection,\n                attempt.plan.initialCatalogStrategy,\n                acquired,\n            )",
+            ),
         )
         assertTrue(
             productionSource.contains("ptpConnection.reopenTransportForInitRetry()"),
@@ -682,6 +688,10 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertEquals("bssid-digest", wifi.evidence.bssid)
         assertEquals("192.168.0.138", wifi.evidence.routeAddress)
         assertTrue(wifi.evidence.network.socketBoundToTargetNetwork)
+        assertEquals(setOf(CameraVendorBleProfile.MODERN_SECURE_ADVERT), ble.evidence.advertisedServices)
+        assertEquals(CameraCompatibilityFamily.RED, ble.evidence.compatibilityFamily)
+        assertEquals("X-CAMERA", ble.evidence.modelName)
+        assertEquals("1.23", ble.evidence.firmwareVersion)
         assertEquals(attempt.plan.ptpInitStrategy, initialized.evidence.strategy)
         assertEquals(CameraPtpTransport.CAMERA_VENDOR_LEGACY, initialized.evidence.transport)
         assertTrue(function.evidence.outcome is CameraNegotiationOutcome.Required)
@@ -852,6 +862,10 @@ class ProductionFujifilmProtocolEngineAdapterTest {
                 discoveredCharacteristics = setOf(UUID.fromString("85b9163e-62d1-49ff-a6f5-054b4630d4a1")),
                 handle = Handle("ble-handle"),
                 resource = Resource("ble"),
+                advertisedServices = setOf(CameraVendorBleProfile.MODERN_SECURE_ADVERT),
+                compatibilityFamily = CameraCompatibilityFamily.RED,
+                modelName = "X-CAMERA",
+                firmwareVersion = "1.23",
             )
         }
 

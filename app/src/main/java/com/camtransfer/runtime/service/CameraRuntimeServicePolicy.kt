@@ -1,7 +1,13 @@
 package com.camtransfer.runtime.service
 
 import com.camtransfer.runtime.CameraRuntimeSnapshot
+import com.camtransfer.runtime.CameraPairingState
+import com.camtransfer.runtime.CameraRuntimeCommand
+import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
+import com.camtransfer.runtime.CameraRuntimeCommandResult
+import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.CameraSessionState
+import java.util.UUID
 
 enum class CameraRuntimeNullIntentAction {
     PUBLISH_RECOVERY_OFFER_ONLY,
@@ -20,7 +26,10 @@ object CameraRuntimeServicePolicy {
         hasBoundClients: Boolean,
     ): CameraRuntimeServiceDecision {
         val connected = snapshot.session is CameraSessionState.TransportReady
-        val active = snapshot.session !is CameraSessionState.Idle
+        val active = snapshot.session is CameraSessionState.Connecting ||
+            snapshot.session is CameraSessionState.TransportReady ||
+            snapshot.session is CameraSessionState.Disconnecting ||
+            snapshot.pairing != CameraPairingState.IDLE
         return CameraRuntimeServiceDecision(
             foregroundRequired = active,
             holdWifiLock = connected,
@@ -31,4 +40,42 @@ object CameraRuntimeServicePolicy {
 
     fun nullIntentAction(): CameraRuntimeNullIntentAction =
         CameraRuntimeNullIntentAction.PUBLISH_RECOVERY_OFFER_ONLY
+}
+
+object CameraRuntimeServiceStartPolicy {
+    fun requiresStartedService(command: CameraRuntimeCommand): Boolean =
+        command == CameraRuntimeCommand.PairAndConnect ||
+            command == CameraRuntimeCommand.ConfirmPairingAndConnect ||
+            command is CameraRuntimeCommand.Connect
+}
+
+object CameraRuntimeNotificationPolicy {
+    fun text(snapshot: CameraRuntimeSnapshot): String = when {
+        snapshot.download.ownsExclusiveMediaLane -> "正在从相机下载文件"
+        snapshot.pairing == CameraPairingState.SCANNING -> "正在搜索配对相机"
+        snapshot.pairing == CameraPairingState.AWAITING_CONFIRMATION -> "等待完成相机配对确认"
+        snapshot.session is CameraSessionState.Connecting -> "正在连接相机"
+        snapshot.session is CameraSessionState.Disconnecting -> "正在安全断开相机"
+        snapshot.session is CameraSessionState.TransportReady -> "相机已连接，后台保持媒体会话"
+        else -> "相机会话未连接"
+    }
+}
+
+object CameraRuntimeServiceDisconnect {
+    suspend fun execute(
+        runtime: CameraSessionRuntime,
+        source: String,
+        reason: String,
+    ): CameraRuntimeCommandResult {
+        runtime.requestConnectionCancellation()
+        val token = UUID.randomUUID()
+        return runtime.send(
+            CameraRuntimeCommandEnvelope(
+                commandID = UUID.randomUUID(),
+                idempotencyKey = "disconnect-$source:$token",
+                payloadFingerprint = reason,
+                command = CameraRuntimeCommand.Disconnect(reason),
+            ),
+        )
+    }
 }

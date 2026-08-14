@@ -1,10 +1,13 @@
 package com.camtransfer.runtime
 
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
+import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.service.CameraConnectionIssue
 import java.util.UUID
 
 sealed interface CameraRuntimeEvent {
+    data object PairingScanStarted : CameraRuntimeEvent
+    data object PairingCleared : CameraRuntimeEvent
     data class ConnectionExecutionChanged(
         val execution: CameraConnectionExecutionSnapshot,
         val admitted: Boolean = false,
@@ -20,6 +23,11 @@ sealed interface CameraRuntimeEvent {
     ) : CameraRuntimeEvent
     data class Disconnecting(val identity: CameraSessionIdentity) : CameraRuntimeEvent
     data class Disconnected(val identity: CameraSessionIdentity) : CameraRuntimeEvent
+    data class TransportLost(
+        val identity: CameraSessionIdentity,
+        val issueID: UUID,
+        val failure: CameraConnectionFailure,
+    ) : CameraRuntimeEvent
     data class RecoveryChanged(val state: CameraRecoveryState) : CameraRuntimeEvent
     data class Failed(
         val identity: CameraSessionIdentity?,
@@ -34,12 +42,23 @@ object CameraRuntimeReducer {
         current: CameraRuntimeSnapshot,
         event: CameraRuntimeEvent,
     ): CameraRuntimeSnapshot = when (event) {
+        CameraRuntimeEvent.PairingScanStarted -> current.copy(
+            pairing = CameraPairingState.SCANNING,
+            connection = null,
+            foregroundExecution = ForegroundExecutionState.CONNECTING,
+            issueID = null,
+            startupIssue = null,
+        )
+        CameraRuntimeEvent.PairingCleared -> CameraRuntimeSnapshot.initial().copy(
+            recovery = current.recovery,
+        )
         is CameraRuntimeEvent.ConnectionExecutionChanged ->
             if (event.admitted && current.accepts(event.execution)) current.copy(
                 session = if (current.session is CameraSessionState.Idle ||
                     current.session is CameraSessionState.Failed ||
                     current.session is CameraSessionState.Connecting
                 ) CameraSessionState.Connecting(event.execution.generation) else current.session,
+                pairing = CameraPairingState.IDLE,
                 connection = event.execution,
                 catalog = if (current.connection?.connectionSessionID != event.execution.connectionSessionID) {
                     CameraCatalogState.Absent
@@ -51,6 +70,7 @@ object CameraRuntimeReducer {
         is CameraRuntimeEvent.SessionReady ->
             if (current.accepts(event.identity)) current.copy(
                 session = CameraSessionState.TransportReady(event.identity),
+                pairing = CameraPairingState.IDLE,
                 catalog = CameraCatalogState.Absent,
                 foregroundExecution = ForegroundExecutionState.CONNECTED_DEVICE,
                 issueID = null,
@@ -81,6 +101,18 @@ object CameraRuntimeReducer {
                 recovery = current.recovery,
             ) else current
         }
+        is CameraRuntimeEvent.TransportLost ->
+            if (current.accepts(event.identity)) current.copy(
+                session = CameraSessionState.Failed(event.identity, event.issueID),
+                catalog = CameraCatalogState.Absent,
+                foregroundExecution = ForegroundExecutionState.NONE,
+                issueID = event.issueID,
+                startupIssue = null,
+                connection = current.connection?.copy(
+                    currentBarrier = event.failure.barrier,
+                    firstFailure = event.failure,
+                ),
+            ) else current
         is CameraRuntimeEvent.RecoveryChanged -> current.copy(recovery = event.state)
         is CameraRuntimeEvent.Failed ->
             if ((event.identity == null && (current.session == CameraSessionState.Idle ||
@@ -88,6 +120,11 @@ object CameraRuntimeReducer {
                 (event.identity != null && current.accepts(event.identity))
             ) current.copy(
                 session = CameraSessionState.Failed(event.identity, event.issueID),
+                pairing = if (event.startupIssue?.step == com.camtransfer.service.CameraConnectionStep.PairingConfirmation) {
+                    CameraPairingState.AWAITING_CONFIRMATION
+                } else {
+                    CameraPairingState.IDLE
+                },
                 foregroundExecution = ForegroundExecutionState.NONE,
                 issueID = event.issueID,
                 startupIssue = event.startupIssue,

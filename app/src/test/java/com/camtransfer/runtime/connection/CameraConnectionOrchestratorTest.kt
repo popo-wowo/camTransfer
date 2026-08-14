@@ -718,6 +718,79 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun productionPlanRetriesWifiBarrierWithoutRepeatingBleActivation() = runTest {
+        val engine = ScriptedEngine(
+            failOnceAt = "joinCameraWifi",
+            gattServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
+            gattCharacteristics = setOf(
+                CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+                CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+                CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+                CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+                CameraVendorBleProfile.AP_STATE_CHAR,
+            ),
+        )
+        val identity = UUID.randomUUID()
+        val orchestrator = CameraConnectionOrchestrator(
+            expectedCameraID = "camera-a",
+            connectionSessionID = identity,
+            generation = 1,
+            isCurrent = { true },
+            initialFacts = CameraCompatibilityFacts(bootstrap = true),
+            registry = productionCompatibilityRegistry(),
+            engine = engine,
+            timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
+        )
+
+        orchestrator.connect()
+
+        assertEquals(2, engine.calls.count { it == "joinCameraWifi" })
+        assertEquals(1, engine.calls.count { it == "reconnectOrPair" })
+        assertEquals(1, engine.calls.count { it == "activateWirelessGallery" })
+    }
+
+    @Test
+    fun gattRevisionMergesLiveFamilyModelFirmwareAndOnlyObservedAdvertisementServices() = runTest {
+        val advertised = CameraVendorBleProfile.MODERN_SECURE_ADVERT
+        val engine = ScriptedEngine(
+            gattServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
+            gattCharacteristics = setOf(
+                CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+                CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+                CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+                CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+                CameraVendorBleProfile.AP_STATE_CHAR,
+            ),
+            gattCompatibilityFamily = CameraCompatibilityFamily.RED,
+            gattModelName = "X-CAMERA",
+            gattFirmwareVersion = "1.23",
+            advertisedServices = setOf(advertised),
+        )
+        val orchestrator = CameraConnectionOrchestrator(
+            expectedCameraID = "camera-a",
+            connectionSessionID = UUID.fromString("00000000-0000-0000-0000-000000000100"),
+            generation = 7,
+            isCurrent = { true },
+            initialFacts = CameraCompatibilityFacts(bootstrap = true),
+            registry = productionCompatibilityRegistry(wifiAttemptTimeoutMillis = 45_000L),
+            engine = engine,
+            timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
+        )
+
+        orchestrator.connect().close("done")
+
+        assertEquals(CameraCompatibilityFamily.RED, orchestrator.executionState.facts.compatibilityFamily)
+        assertEquals("X-CAMERA", orchestrator.executionState.facts.modelName)
+        assertEquals("1.23", orchestrator.executionState.facts.firmwareVersion)
+        assertEquals(setOf(advertised), orchestrator.executionState.facts.advertisedServices)
+        assertEquals(listOf(ActivationStrategyID.MODERN_IMAGE_TRANSFER), engine.activationStrategies)
+        assertEquals(
+            ActivationStrategyID.MODERN_IMAGE_TRANSFER,
+            orchestrator.executionState.revisionHistory.last().newStrategies.activation,
+        )
+    }
+
+    @Test
     fun pairedGattIdentitiesMustBothMatchExpectedCamera() = runTest {
         val engine = ScriptedEngine(gattIdentity = "camera-b", targetRecordIdentity = "camera-b")
         val orchestrator = orchestrator(engine)
@@ -943,6 +1016,10 @@ class CameraConnectionOrchestratorTest {
         private val untypedPtpInitFailure: Boolean = false,
         private val gattServices: Set<UUID> = setOf(SERVICE),
         private val gattCharacteristics: Set<UUID> = setOf(CHARACTERISTIC),
+        private val gattCompatibilityFamily: CameraCompatibilityFamily? = null,
+        private val gattModelName: String? = null,
+        private val gattFirmwareVersion: String? = null,
+        private val advertisedServices: Set<UUID> = emptySet(),
         private val failBleEndpointStrategies: Set<BleEndpointStrategyID> = emptySet(),
         private val delayMillisByEndpointStage: Map<BleEndpointStrategyID, Long> = emptyMap(),
         private val delayMillisByEndpointReconnect: Map<BleEndpointStrategyID, Long> = emptyMap(),
@@ -952,6 +1029,7 @@ class CameraConnectionOrchestratorTest {
         val cleanedResources = mutableListOf<String>()
         val cleanupBatches = mutableListOf<List<String>>()
         val ptpInitStrategies = mutableListOf<String>()
+        val activationStrategies = mutableListOf<ActivationStrategyID>()
         val bleEndpointStrategies = mutableListOf<BleEndpointStrategyID>()
         var cleanupCalls = 0
         var catalogCalls = 0
@@ -1004,6 +1082,10 @@ class CameraConnectionOrchestratorTest {
                     CameraPairingPersistenceEvidence.RememberedRecordVerified("record-digest"),
                     gattServices,
                     gattCharacteristics,
+                    advertisedServices,
+                    gattCompatibilityFamily,
+                    gattModelName,
+                    gattFirmwareVersion,
                 ),
                 TestResource("ble"),
             )
@@ -1029,15 +1111,18 @@ class CameraConnectionOrchestratorTest {
             ).evidence)
         }
 
-        override suspend fun activateWirelessGallery(authorization: TransferAuthorization, attempt: FujifilmConnectionAttempt) = CameraAccessPoint(attempt.fence(), step(
-            "activateWirelessGallery",
-            CameraConnectionEvidence.CameraAccessPointReady(
-                attempt.plan.revision,
-                "red-gatt",
-                true,
-                CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
-            ),
-        ).evidence)
+        override suspend fun activateWirelessGallery(authorization: TransferAuthorization, attempt: FujifilmConnectionAttempt): CameraAccessPoint {
+            activationStrategies += attempt.plan.activationStrategy
+            return CameraAccessPoint(attempt.fence(), step(
+                "activateWirelessGallery",
+                CameraConnectionEvidence.CameraAccessPointReady(
+                    attempt.plan.revision,
+                    "red-gatt",
+                    true,
+                    CameraAccessPointTransferState.READY_TO_JOIN_WIFI,
+                ),
+            ).evidence)
+        }
 
         override suspend fun joinCameraWifi(accessPoint: CameraAccessPoint, attempt: FujifilmConnectionAttempt): WifiBinding {
             val step = step(

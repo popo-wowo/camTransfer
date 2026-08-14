@@ -9,6 +9,7 @@ import com.camtransfer.catalog.CameraMediaFilterRule
 import com.camtransfer.catalog.CatalogCandidateKind
 import com.camtransfer.download.DownloadRecoveryPolicy
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.media.CatalogMediaGateway
 import com.camtransfer.persistence.RuntimeJournal
 import java.time.LocalDate
@@ -49,7 +50,15 @@ class QuickDownloadUseCase(
                     formats = CameraMediaFilterEngine.resolvedFormat(
                         media.identity.format,
                         media.identity.filename,
-                    ),
+                    ) + media.formatHints.mapNotNull {
+                        when (it) {
+                            CameraFileFormatHint.JPG -> com.camtransfer.catalog.CameraMediaFormat.JPG
+                            CameraFileFormatHint.HEIF -> com.camtransfer.catalog.CameraMediaFormat.HEIF
+                            CameraFileFormatHint.RAW,
+                            CameraFileFormatHint.EXTENDED_STILL_CANDIDATE -> com.camtransfer.catalog.CameraMediaFormat.RAW
+                            CameraFileFormatHint.VIDEO -> com.camtransfer.catalog.CameraMediaFormat.VIDEO
+                        }
+                    },
                     captureDate = media.identity.captureDate,
                     stableMediaKey = DownloadRecoveryPolicy.stableMediaKey(media.identity),
                 )

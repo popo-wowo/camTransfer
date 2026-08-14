@@ -14,6 +14,7 @@ import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.protocol.CameraVendorConst
 import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
 import com.camtransfer.protocol.CameraVendorPtpInitPolicy
+import com.camtransfer.protocol.CameraVendorPtpInitVariant
 import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.protocol.PtpInitRejectedException
@@ -357,6 +358,10 @@ internal data class FujifilmBleSessionResult(
     val discoveredCharacteristics: Set<UUID>,
     val handle: FujifilmBackendHandle,
     val resource: FujifilmConnectionResource,
+    val advertisedServices: Set<UUID> = emptySet(),
+    val compatibilityFamily: CameraCompatibilityFamily? = null,
+    val modelName: String? = null,
+    val firmwareVersion: String? = null,
 )
 
 internal data class FujifilmTransferAuthorizationResult(
@@ -418,21 +423,39 @@ internal data class FujifilmPreparedGallerySessionResult(
 internal class FujifilmProtocolStrategyException(
     val strategyKind: String,
     val strategyID: String,
-) : IllegalArgumentException("unsupported $strategyKind strategy: $strategyID")
+    cause: Throwable? = null,
+) : IllegalArgumentException("unsupported $strategyKind strategy: $strategyID", cause)
+
+internal enum class FujifilmActivationPrimitive {
+    REFERENCE_APP_IMAGE_TRANSFER,
+}
+
+internal data class FujifilmActivationDispatch(
+    val strategy: ActivationStrategyID,
+    val primitive: FujifilmActivationPrimitive,
+)
 
 internal object FujifilmBleStrategyDispatcher {
     suspend fun pairing(strategy: PairingStrategyID, pair: suspend () -> Unit) {
         when (strategy) {
-            PairingStrategyID("current-baseline") -> pair()
+            PairingStrategyID.VERIFIED_IMAGE_TRANSFER -> pair()
             else -> throw FujifilmProtocolStrategyException("pairing", strategy.value)
         }
     }
 
-    suspend fun activation(strategy: ActivationStrategyID, activate: suspend () -> Unit) {
+    fun selectActivation(strategy: ActivationStrategyID): FujifilmActivationDispatch =
         when (strategy) {
-            ActivationStrategyID("current-baseline") -> activate()
+            ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
+            ActivationStrategyID.MODERN_IMAGE_TRANSFER,
+            -> FujifilmActivationDispatch(strategy, FujifilmActivationPrimitive.REFERENCE_APP_IMAGE_TRANSFER)
             else -> throw FujifilmProtocolStrategyException("activation", strategy.value)
         }
+
+    suspend fun activation(
+        strategy: ActivationStrategyID,
+        activate: suspend (FujifilmActivationDispatch) -> Unit,
+    ) {
+        activate(selectActivation(strategy))
     }
 }
 
@@ -498,13 +521,19 @@ internal object FujifilmProductionWifiHandoff {
 }
 
 internal object FujifilmPtpInitStrategyDispatcher {
+    fun sequence(strategy: PtpInitStrategyID): List<Pair<String, CameraVendorPtpInitVariant>> = try {
+        CameraVendorPtpInitPolicy.sequenceForStrategy(strategy.value)
+    } catch (failure: IllegalArgumentException) {
+        throw FujifilmProtocolStrategyException("PTP INIT sequence", strategy.value, failure)
+    }
+
     suspend fun initialize(
         sequence: PtpInitStrategyID,
         variant: PtpInitStrategyID,
         reopenTransport: suspend () -> Unit,
         initialize: suspend (PtpInitStrategyID) -> Unit,
     ) {
-        val variants = CameraVendorPtpInitPolicy.sequenceForStrategy(sequence.value).map { PtpInitStrategyID(it.first) }
+        val variants = sequence(sequence).map { PtpInitStrategyID(it.first) }
         val index = variants.indexOf(variant)
         if (index < 0) throw FujifilmProtocolStrategyException("PTP INIT", variant.value)
         if (index > 0) reopenTransport()
@@ -554,6 +583,30 @@ internal object FujifilmGalleryStrategyDispatcher {
         cameraFunctionVersion = cameraFunctionVersion,
         selectedFunctionVersion = selectedFunctionVersion,
     )
+}
+
+internal enum class FujifilmInitialCatalogPrimitive {
+    VENDOR_SPECIFIED_HANDLES,
+}
+
+internal data class FujifilmInitialCatalogDispatch(
+    val strategy: InitialCatalogStrategyID,
+    val primitive: FujifilmInitialCatalogPrimitive,
+)
+
+internal object FujifilmInitialCatalogStrategyDispatcher {
+    fun select(strategy: InitialCatalogStrategyID): FujifilmInitialCatalogDispatch = when (strategy) {
+        InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
+        InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_CLIENT_IP_INIT,
+        InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_ZERO_IP_INIT,
+        -> FujifilmInitialCatalogDispatch(strategy, FujifilmInitialCatalogPrimitive.VENDOR_SPECIFIED_HANDLES)
+        else -> throw FujifilmProtocolStrategyException("initial catalog", strategy.value)
+    }
+
+    suspend fun <T> query(
+        strategy: InitialCatalogStrategyID,
+        queryVendorSpecifiedHandles: suspend (FujifilmInitialCatalogDispatch) -> T,
+    ): T = queryVendorSpecifiedHandles(select(strategy))
 }
 
 /**
@@ -660,10 +713,16 @@ internal class PrimitiveFujifilmProtocolEngineBackend(
 internal class FujifilmProductionProtocolPrimitiveFactory(
     private val scanner: CameraVendorBleScanner,
     private val handshake: CameraVendorBleHandshake,
+    private val canReuseHandshake: () -> Boolean,
     private val wifiConnector: WifiConnector,
     private val ptpConnection: PtpConnection,
     private val pairingRecordEvidence: (String) -> CameraPairingPersistenceEvidence,
-    private val mediaSession: (CameraSessionIdentity, PtpConnection, FujifilmPrimitiveAcquired) -> FujifilmPreparedGallerySessionResult,
+    private val mediaSession: (
+        CameraSessionIdentity,
+        PtpConnection,
+        InitialCatalogStrategyID,
+        FujifilmPrimitiveAcquired,
+    ) -> FujifilmPreparedGallerySessionResult,
     private val ptpClientName: () -> String,
     private val targetPairingRecord: (String) -> CameraVendorPairedCameraRecord?,
     private val directBluetoothDevice: (String) -> BluetoothDevice,
@@ -721,17 +780,19 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             acquired(resource)
             try {
                 FujifilmBleStrategyDispatcher.pairing(attempt.plan.pairingStrategy) {
-                    when (val endpoint = resolved.endpoint) {
-                        is DirectDeviceHandle -> handshake.performHandshake(
-                            endpoint.device,
-                            autoConnect = true,
-                            mode = CameraVendorBleHandshakeMode.RememberedGallery,
-                        )
-                        is DiscoveredScanHandle -> handshake.performHandshake(
-                            endpoint.result,
-                            mode = CameraVendorBleHandshakeMode.RememberedGallery,
-                        )
-                        else -> error("unsupported BLE endpoint handle")
+                    if (!canReuseHandshake()) {
+                        when (val endpoint = resolved.endpoint) {
+                            is DirectDeviceHandle -> handshake.performHandshake(
+                                endpoint.device,
+                                autoConnect = true,
+                                mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                            )
+                            is DiscoveredScanHandle -> handshake.performHandshake(
+                                endpoint.result,
+                                mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                            )
+                            else -> error("unsupported BLE endpoint handle")
+                        }
                     }
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -759,6 +820,10 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 discoveredCharacteristics = gatt.characteristics,
                 handle = BleHandshakeHandle(handshake),
                 resource = resource,
+                advertisedServices = gatt.advertisedServices,
+                compatibilityFamily = gatt.compatibilityFamily,
+                modelName = gatt.modelName,
+                firmwareVersion = gatt.firmwareVersion,
             )
         },
         authorizeTransfer = { handle, _, _ ->
@@ -777,12 +842,15 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
         },
         activateWirelessGallery = { handle, attempt, _ ->
             val authorized = handle as AuthorizedWifiHandle
-            FujifilmBleStrategyDispatcher.activation(attempt.plan.activationStrategy) {
-                FujifilmProductionActivation.execute(
-                    preferCompressedDownloads = preferCompressedDownloads(),
-                    write = authorized.handshake::writeTransferActivationRequest,
-                    awaitReady = authorized.handshake::waitForTransferWifiReady,
-                )
+            FujifilmBleStrategyDispatcher.activation(attempt.plan.activationStrategy) { dispatch ->
+                when (dispatch.primitive) {
+                    FujifilmActivationPrimitive.REFERENCE_APP_IMAGE_TRANSFER ->
+                        FujifilmProductionActivation.execute(
+                            preferCompressedDownloads = preferCompressedDownloads(),
+                            write = authorized.handshake::writeTransferActivationRequest,
+                            awaitReady = authorized.handshake::waitForTransferWifiReady,
+                        )
+                }
             }
             FujifilmCameraAccessPointResult(
                 activationAcknowledged = true,
@@ -816,12 +884,19 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             val wifi = handle as WifiNetworkHandle
             val resource = PtpTransportResource(ptpConnection, attempt.fence())
             acquired(resource)
-            val opened = ptpConnection.openTransportOnce(
-                host = CameraVendorConst.DEFAULT_CAMERA_IP,
-                socketFactory = wifi.network.socketFactory,
-                connectTimeoutMs = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
-                initReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
-            )
+            wifiConnector.recordConnectionDiagnostic("PTP transport open started")
+            val opened = try {
+                ptpConnection.openTransportOnce(
+                    host = CameraVendorConst.DEFAULT_CAMERA_IP,
+                    socketFactory = wifi.network.socketFactory,
+                    connectTimeoutMs = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
+                    initReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
+                )
+            } catch (failure: Throwable) {
+                wifiConnector.recordConnectionDiagnostic("PTP transport open failed", failure)
+                throw failure
+            }
+            wifiConnector.recordConnectionDiagnostic("PTP transport open succeeded")
             FujifilmPtpTransportResult(
                 host = opened.host,
                 port = opened.port,
@@ -893,7 +968,12 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                     inspected.connection.bootstrapCameraVendorGallerySessionOnce(inspection)
                 },
             )
-            val result = mediaSession(attempt.expectedIdentity, inspected.connection, acquired)
+            val result = mediaSession(
+                attempt.expectedIdentity,
+                inspected.connection,
+                attempt.plan.initialCatalogStrategy,
+                acquired,
+            )
             acquired(result.resource)
             result
         },
@@ -951,7 +1031,10 @@ private data class WifiNetworkResource(
     val fence: FujifilmAttemptFence,
 ) : FujifilmClosableConnectionResource {
     override val resourceID = "wifi:${fence.connectionSessionID}:${fence.generation}"
-    override suspend fun close(reason: String) = connector.disconnect()
+    override suspend fun close(reason: String) {
+        connector.recordConnectionDiagnostic("WiFi cleanup reason=$reason")
+        connector.disconnect()
+    }
 }
 private data class PtpTransportResource(
     val connection: PtpConnection,
@@ -1007,6 +1090,7 @@ internal class DefaultFujifilmProtocolEngine(
                 CameraConnectionEvidence.PairedOrReconnected(
                     revision(attempt), rule(attempt), result.gattIdentity, result.targetRecordIdentity,
                     result.persistence, result.discoveredServices, result.discoveredCharacteristics,
+                    result.advertisedServices, result.compatibilityFamily, result.modelName, result.firmwareVersion,
                 ),
                 result.resource,
                 result.handle,

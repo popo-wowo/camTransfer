@@ -3,6 +3,7 @@ package com.camtransfer.runtime
 import com.camtransfer.media.ActiveCameraSession
 import com.camtransfer.media.ActiveSessionInstallProbe
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.media.CameraMediaTransportLoss
 import com.camtransfer.runtime.connection.PreparedCameraSession
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import java.util.UUID
@@ -14,6 +15,8 @@ import kotlinx.coroutines.withContext
 
 fun interface ActiveSessionChildren {
     suspend fun cancelAndJoin(identity: CameraSessionIdentity)
+
+    fun notifyTransportLost(loss: CameraMediaTransportLoss) = Unit
 
     companion object {
         val None = ActiveSessionChildren { }
@@ -79,7 +82,11 @@ class SessionMutationCoordinator private constructor(
             check(prepared.identity == identity) {
                 "prepared camera session identity does not match connection mutation"
             }
-            val installed = ActiveCameraSession.create(prepared, activeSessionInstallProbe)
+            val installed = ActiveCameraSession.create(
+                prepared,
+                activeSessionInstallProbe,
+                children::notifyTransportLost,
+            )
             check(activeSession == null) { "active camera session must be installed atomically" }
             activeSession = installed
             prepared = null

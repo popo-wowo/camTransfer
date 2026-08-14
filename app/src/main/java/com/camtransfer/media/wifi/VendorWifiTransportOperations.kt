@@ -14,21 +14,26 @@ import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.connection.FujifilmInitialCatalogStrategyDispatcher
+import com.camtransfer.runtime.connection.InitialCatalogStrategyID
 
 internal class VendorWifiTransportOperations(
     private val identity: CameraSessionIdentity,
     private val port: VendorWifiMediaPort,
+    private val initialCatalogStrategy: InitialCatalogStrategyID = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
 ) : CameraTransportOperations {
     override suspend fun queryCatalog(
         context: CameraCommandContext,
         query: CameraCatalogQuery,
     ): CameraCatalogSnapshot {
         requireContext(context)
-        port.loadCatalog()
-        return CameraCatalogSnapshot(
-            identity = query.identity,
-            media = port.listFiles().map(::mediaReference),
-        )
+        return FujifilmInitialCatalogStrategyDispatcher.query(initialCatalogStrategy) { _ ->
+            port.loadCatalog()
+            CameraCatalogSnapshot(
+                identity = query.identity,
+                media = port.fastInitialFiles().map(::mediaReference),
+            )
+        }
     }
 
     override suspend fun readObjectInfo(
@@ -42,6 +47,9 @@ internal class VendorWifiTransportOperations(
         return CameraObjectDetails(
             filename = file.info.filename,
             size = Integer.toUnsignedLong(file.info.compressedSize),
+            format = file.info.format,
+            captureDate = file.info.captureDate,
+            formatHints = file.formatHints,
         )
     }
 
@@ -100,15 +108,26 @@ internal class VendorWifiTransportOperations(
                 size = Integer.toUnsignedLong(info.compressedSize),
                 captureDate = info.captureDate,
                 filename = info.filename,
-                strength = CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE,
+                strength = if (file.info.isPlaceholder()) {
+                    CameraMediaIdentityStrength.SESSION_ONLY
+                } else {
+                    CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE
+                },
             ),
             locator = CameraMediaLocator(
                 sessionID = identity.sessionID,
                 storageID = Integer.toUnsignedLong(info.storageId),
                 objectHandle = Integer.toUnsignedLong(info.handle),
             ),
+            formatHints = file.formatHints,
+            metadataResolved = !info.isPlaceholder(),
         )
     }
+
+    private fun com.camtransfer.model.ObjectInfo.isPlaceholder(): Boolean =
+        format == com.camtransfer.protocol.PtpObjectFormat.UNDEFINED ||
+            compressedSize == 0 ||
+            filename.startsWith("0x", ignoreCase = true)
 
     private fun ptpHandle(media: CameraMediaReference): Int {
         val handle = media.locator.objectHandle

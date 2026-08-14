@@ -61,6 +61,31 @@ class DownloadSinkReconciliationTest {
         assertEquals("content://final/existing", (reconciliation as DownloadReconciliation.AlreadyCommitted).finalUri)
     }
 
+    @Test
+    fun committedProviderObjectWithWrongSizeIsDeletedAndReallocated() = runBlocking {
+        val provider = FakeProvider()
+        val sink = ProviderBackedDownloadSink(DownloadSinkType.MEDIA_STORE, provider)
+        val intent = intent().copy(expectedBytes = 10)
+        provider.objects[intent.externalAllocationKey] = ProviderDownloadObject(
+            allocationKey = intent.externalAllocationKey,
+            stagingDescriptor = "content://staging/truncated",
+            finalUri = "content://final/truncated",
+            committed = true,
+            finalDisplayName = intent.displayName,
+            observedSize = 3,
+        )
+
+        val reconciliation = sink.reconcile(
+            intent,
+            DownloadCommitJournalPhase.COMMIT_STARTED,
+            stagingDescriptor = "content://staging/truncated",
+            finalUri = null,
+        )
+
+        assertEquals(DownloadReconciliation.Allocate, reconciliation)
+        assertEquals(1, provider.deleteCalls)
+    }
+
     private fun intent() = DownloadSinkIntent(
         itemID = UUID.randomUUID(),
         ordinal = 0,
@@ -73,6 +98,7 @@ class DownloadSinkReconciliationTest {
     private class FakeProvider : DownloadDocumentProvider {
         val objects = mutableMapOf<String, ProviderDownloadObject>()
         var allocateCalls = 0
+        var deleteCalls = 0
 
         override suspend fun find(
             allocationKey: String,
@@ -99,6 +125,8 @@ class DownloadSinkReconciliationTest {
         override suspend fun commit(objectRef: ProviderDownloadObject, expectedBytes: Long): DownloadCommitResult =
             DownloadCommitResult("content://final/new", expectedBytes, null)
 
-        override suspend fun delete(objectRef: ProviderDownloadObject) = Unit
+        override suspend fun delete(objectRef: ProviderDownloadObject) {
+            deleteCalls += 1
+        }
     }
 }

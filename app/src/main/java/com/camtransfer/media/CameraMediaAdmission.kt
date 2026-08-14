@@ -89,8 +89,11 @@ internal class CameraMediaOperationArbiter(
         ownerID: String,
         suspendAndJoin: suspend () -> Unit,
     ): CameraMediaLease {
-        mutex.withLock {
+        val acquisitionRevision = mutex.withLock {
             checkOpen()
+            if (_state.value is CameraMediaAdmissionState.PendingExclusive) {
+                throw CameraMediaAdmissionDenied("exclusive media admission is already pending")
+            }
             if (activeLeases.values.any { it.kind != CameraMediaAdmissionKind.GALLERY_SHARED }) {
                 throw CameraMediaAdmissionDenied("exclusive media admission is already active")
             }
@@ -100,12 +103,13 @@ internal class CameraMediaOperationArbiter(
                 kind = kind,
                 ownerID = ownerID,
             )
+            revision
         }
         return try {
             suspendAndJoin()
             mutex.withLock {
                 checkOpen()
-                check(_state.value is CameraMediaAdmissionState.PendingExclusive) {
+                check(_state.value == CameraMediaAdmissionState.PendingExclusive(kind, ownerID) && revision == acquisitionRevision) {
                     "download admission was superseded"
                 }
                 issue(kind, ownerID)

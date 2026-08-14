@@ -9,6 +9,7 @@ import com.camtransfer.service.gallery.PtpCameraGallerySource
 
 internal interface VendorWifiMediaPort {
     suspend fun loadCatalog()
+    suspend fun fastInitialFiles(): List<CameraFile>
     suspend fun listFiles(): List<CameraFile>
     suspend fun resolveFile(handle: Int): CameraFile?
     suspend fun readThumbnail(handle: Int): ByteArray
@@ -31,6 +32,8 @@ internal class PtpVendorWifiMediaPort(
     override suspend fun loadCatalog() {
         connection.loadCameraVendorGalleryObjectHandles()
     }
+
+    override suspend fun fastInitialFiles(): List<CameraFile> = gallerySource.fastInitialFiles()
 
     override suspend fun listFiles(): List<CameraFile> = gallerySource.listFiles()
 

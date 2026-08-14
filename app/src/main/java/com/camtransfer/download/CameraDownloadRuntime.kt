@@ -395,6 +395,7 @@ class CameraDownloadRuntime(
         displayName = media.identity.filename,
         mimeType = mimeType(media.identity.filename),
         relativePath = "Pictures/CamTransfer",
+        expectedBytes = record.expectedBytes,
     )
 
     private fun mimeType(filename: String): String = when (filename.substringAfterLast('.', "").lowercase()) {

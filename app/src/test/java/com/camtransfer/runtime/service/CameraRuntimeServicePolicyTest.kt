@@ -7,7 +7,15 @@ import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionState
 import com.camtransfer.runtime.CameraTransportKind
 import com.camtransfer.runtime.ForegroundExecutionState
+import com.camtransfer.runtime.CameraPairingState
+import com.camtransfer.runtime.CameraRuntimeCommand
+import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
+import com.camtransfer.runtime.CameraRuntimeCommandResult
+import com.camtransfer.runtime.CameraSessionRuntime
+import com.camtransfer.gallery.CameraGallerySession
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -73,5 +81,62 @@ class CameraRuntimeServicePolicyTest {
             CameraRuntimeNullIntentAction.PUBLISH_RECOVERY_OFFER_ONLY,
             CameraRuntimeServicePolicy.nullIntentAction(),
         )
+    }
+
+    @Test
+    fun pairingCommandsStartTheServiceBeforeBinding() {
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.PairAndConnect))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.ConfirmPairingAndConnect))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.Connect("camera-a")))
+        assertFalse(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.LoadGallery("all")))
+    }
+
+    @Test
+    fun ordinaryPairingFailureStopsButAwaitingConfirmationStaysForeground() {
+        val failed = CameraRuntimeSnapshot.initial().copy(
+            session = CameraSessionState.Failed(null, UUID.randomUUID()),
+        )
+        val awaiting = failed.copy(pairing = CameraPairingState.AWAITING_CONFIRMATION)
+
+        assertFalse(CameraRuntimeServicePolicy.decide(failed, hasBoundClients = false).foregroundRequired)
+        assertTrue(CameraRuntimeServicePolicy.decide(failed, hasBoundClients = false).stopSelf)
+        assertTrue(CameraRuntimeServicePolicy.decide(awaiting, hasBoundClients = false).foregroundRequired)
+        assertFalse(CameraRuntimeServicePolicy.decide(awaiting, hasBoundClients = false).stopSelf)
+        assertEquals("等待完成相机配对确认", CameraRuntimeNotificationPolicy.text(awaiting))
+    }
+
+    @Test
+    fun serviceDisconnectActionsCancelOutOfBandAndNeverReuseJournalKeys() = runBlocking {
+        val runtime = RecordingRuntime()
+
+        CameraRuntimeServiceDisconnect.execute(runtime, source = "notification", reason = "notification-action")
+        CameraRuntimeServiceDisconnect.execute(runtime, source = "notification", reason = "notification-action")
+        CameraRuntimeServiceDisconnect.execute(runtime, source = "service-destroy", reason = "service-destroy")
+        CameraRuntimeServiceDisconnect.execute(runtime, source = "service-destroy", reason = "service-destroy")
+
+        assertEquals(4, runtime.cancellationCount)
+        assertEquals(4, runtime.envelopes.map { it.idempotencyKey }.distinct().size)
+        assertTrue(runtime.envelopes.take(2).all { it.idempotencyKey.startsWith("disconnect-notification:") })
+        assertTrue(runtime.envelopes.drop(2).all { it.idempotencyKey.startsWith("disconnect-service-destroy:") })
+    }
+
+    private class RecordingRuntime : CameraSessionRuntime {
+        override val snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
+        override val gallerySession = MutableStateFlow<CameraGallerySession?>(null)
+        var cancellationCount = 0
+        val envelopes = mutableListOf<CameraRuntimeCommandEnvelope>()
+
+        override fun requestConnectionCancellation() {
+            cancellationCount += 1
+        }
+
+        override fun notifyTransportLost(networkHandle: Long) = Unit
+
+        override suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult {
+            envelopes += envelope
+            return CameraRuntimeCommandResult.Completed(envelope.commandID, "disconnected")
+        }
+
+        override fun close() = Unit
     }
 }

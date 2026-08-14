@@ -9,6 +9,17 @@ internal object CameraVendorWifiJoinEvidencePolicy {
             .digest(ByteBuffer.allocate(Long.SIZE_BYTES).putLong(networkHandle).array())
             .joinToString("") { "%02x".format(it) }
 
+    fun identityMatches(
+        expectedSsid: String,
+        expectedBssid: String?,
+        actualSsid: String?,
+        actualBssid: String?,
+    ): Boolean {
+        val normalizedActualSsid = actualSsid?.trim()?.removeSurrounding("\"")
+        return normalizedActualSsid.equals(expectedSsid.trim(), ignoreCase = true) &&
+            (expectedBssid == null || actualBssid.equals(expectedBssid, ignoreCase = true))
+    }
+
     fun isExactTargetEvidence(
         expectedSsid: String,
         expectedBssid: String?,
@@ -16,10 +27,17 @@ internal object CameraVendorWifiJoinEvidencePolicy {
         actualBssid: String?,
         routeAddress: String?,
         networkBound: Boolean,
+        deliveredByExactRequest: Boolean = false,
     ): Boolean {
-        val normalizedActualSsid = actualSsid?.trim()?.removeSurrounding("\"")
-        if (!normalizedActualSsid.equals(expectedSsid.trim(), ignoreCase = true)) return false
-        if (expectedBssid != null && !actualBssid.equals(expectedBssid, ignoreCase = true)) return false
+        if (!identityMatches(expectedSsid, expectedBssid, actualSsid, actualBssid) &&
+            !deliveredByExactRequest
+        ) return false
         return !routeAddress.isNullOrBlank() && networkBound
     }
+
+    fun hasExactRequestProvenance(
+        exactSsidApplied: Boolean,
+        expectedBssid: String?,
+        exactBssidApplied: Boolean,
+    ): Boolean = exactSsidApplied && (expectedBssid == null || exactBssidApplied)
 }

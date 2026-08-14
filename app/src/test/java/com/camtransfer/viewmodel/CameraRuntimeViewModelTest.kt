@@ -2,6 +2,7 @@ package com.camtransfer.viewmodel
 
 import com.camtransfer.runtime.CameraCatalogState
 import com.camtransfer.runtime.CameraRuntimeSnapshot
+import com.camtransfer.runtime.CameraPairingState
 import com.camtransfer.runtime.CameraSessionState
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
@@ -13,10 +14,32 @@ import com.camtransfer.ui.ConnectionFailureActionPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraRuntimeViewModelTest {
+    @Test
+    fun transportReadyWhileCatalogLoadsIsNotPresentedAsConnected() {
+        val session = com.camtransfer.runtime.CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = com.camtransfer.runtime.CameraTransportKind.WIFI_PTP,
+            generation = 7,
+        )
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.TransportReady(session),
+                catalog = CameraCatalogState.Loading(session, catalogGeneration = 3),
+            ),
+            hasRememberedPairing = true,
+        )
+
+        assertEquals(ConnectionState.CATALOG_LOADING, presentation.state)
+        assertEquals("正在读取相机相册", presentation.statusText)
+        assertFalse(presentation.galleryReady)
+    }
+
     @Test
     fun presentationComesFromRuntimeBarrierAndFirstFailure() {
         val failure = CameraConnectionFailure(
@@ -186,42 +209,163 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
-    fun firstPairingRequiresExplicitPreparationConfirmationBeforeRuntimeIntent() {
-        val gate = CameraPairingPreflightGate()
-        val idle = CameraRuntimeConnectionPresentation.from(
-            CameraRuntimeSnapshot.initial(),
-            hasRememberedPairing = false,
+    fun transportLossOffersRememberedReconnectWithoutResettingPairing() {
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Connecting(1),
+                connection = execution(
+                    1,
+                    CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+                    CameraConnectionFailure(
+                        CameraConnectionFailureKind.TRANSPORT_LOST,
+                        CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+                        "camera Wi-Fi transport was lost",
+                    ),
+                ),
+            ),
+            hasRememberedPairing = true,
         )
 
-        assertFalse(gate.requestConnection(hasRememberedPairing = false))
-        assertTrue(gate.isAwaitingConfirmation)
-        val awaiting = idle.withPairingPreflight(gate.isAwaitingConfirmation)
-        assertEquals(ConnectionState.ERROR, awaiting.state)
         assertEquals(
-            com.camtransfer.service.CameraConnectionAction.ConfirmCameraPairingMode,
-            ConnectionFailureActionPolicy.primaryAction(awaiting.connectionIssue),
+            com.camtransfer.service.CameraConnectionAction.RetryConnection,
+            presentation.connectionIssue?.primaryAction,
         )
-        assertTrue(gate.confirmPairingMode())
-        assertEquals(
-            ConnectionState.IDLE,
-            idle.withPairingPreflight(gate.isAwaitingConfirmation).state,
-        )
-        assertFalse(gate.isAwaitingConfirmation)
-        assertFalse(gate.confirmPairingMode())
     }
 
     @Test
-    fun connectScreenRoutesPairingPreparationActionToExplicitConfirmationIntent() {
+    fun pairingScanImmediatelyReplacesAnEarlierFailurePresentation() {
+        val failedExecution = execution(
+            generation = 3,
+            barrier = CameraConnectionBarrier.DISCOVERING,
+            failure = CameraConnectionFailure(
+                CameraConnectionFailureKind.BLE_DISCOVERY_FAILED,
+                CameraConnectionBarrier.DISCOVERING,
+                "old discovery failure",
+            ),
+        )
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Failed(null, UUID.randomUUID()),
+                pairing = CameraPairingState.SCANNING,
+                connection = failedExecution,
+                startupIssue = com.camtransfer.service.CameraConnectionIssue.cameraPairingModeRequired(),
+            ),
+            hasRememberedPairing = false,
+        )
+
+        assertEquals(ConnectionState.SCANNING, presentation.state)
+        assertEquals("正在发现相机", presentation.statusText)
+        assertNull(presentation.connectionIssue)
+        assertNull(presentation.error)
+    }
+
+    @Test
+    fun connectionIntentAdmissionKeepsOneStableAttemptUntilCompletion() {
+        val tokens = ArrayDeque(listOf("attempt-1", "attempt-2"))
+        val admission = CameraConnectionIntentAdmission { tokens.removeFirst() }
+
+        val first = admission.begin()
+
+        assertEquals("attempt-1", first)
+        assertNull(admission.begin())
+        assertTrue(admission.isActive)
+        assertFalse(admission.finish("not-the-active-attempt"))
+        assertTrue(admission.isActive)
+        assertTrue(admission.finish(requireNotNull(first)))
+        assertFalse(admission.isActive)
+        assertEquals("attempt-2", admission.begin())
+    }
+
+    @Test
+    fun disconnectIntentCanOnlyBeConsumedOnceUntilANewConnectionAttemptStarts() {
+        val tokens = ArrayDeque(listOf("disconnect-1", "disconnect-2"))
+        val keys = CameraDisconnectIntentKeys { tokens.removeFirst() }
+
+        assertEquals("disconnect-user:disconnect-1", keys.take("disconnect-user"))
+        assertNull(keys.take("disconnect-user"))
+
+        keys.beginNewConnectionAttempt()
+
+        assertEquals("disconnect-user:disconnect-2", keys.take("disconnect-user"))
+        assertNull(keys.take("disconnect-user"))
+    }
+
+    @Test
+    fun galleryEntryReusesCurrentSessionInsteadOfReplacingIt() {
+        val identity = com.camtransfer.runtime.CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = com.camtransfer.runtime.CameraTransportKind.WIFI_PTP,
+            generation = 3,
+        )
+        val catalog = com.camtransfer.runtime.CameraCatalogIdentity(
+            cameraID = identity.cameraID,
+            sessionID = identity.sessionID,
+            catalogGeneration = 2,
+            snapshotID = UUID.randomUUID(),
+            queryFingerprint = "all-media",
+        )
+
+        assertEquals(
+            CameraGalleryEntryAction.NONE,
+            CameraGalleryEntryPolicy.action(
+                CameraRuntimeSnapshot.initial().copy(
+                    session = CameraSessionState.TransportReady(identity),
+                    catalog = CameraCatalogState.PublishedGallerySnapshot(catalog),
+                ),
+                cameraID = "camera-a",
+            ),
+        )
+        assertEquals(
+            CameraGalleryEntryAction.LOAD_GALLERY,
+            CameraGalleryEntryPolicy.action(
+                CameraRuntimeSnapshot.initial().copy(
+                    session = CameraSessionState.TransportReady(identity),
+                    catalog = CameraCatalogState.Absent,
+                ),
+                cameraID = "camera-a",
+            ),
+        )
+        assertEquals(
+            CameraGalleryEntryAction.CONNECT_AND_LOAD,
+            CameraGalleryEntryPolicy.action(CameraRuntimeSnapshot.initial(), cameraID = "camera-a"),
+        )
+        assertEquals(
+            CameraGalleryEntryAction.PAIR,
+            CameraGalleryEntryPolicy.action(CameraRuntimeSnapshot.initial(), cameraID = null),
+        )
+    }
+
+    @Test
+    fun rememberedDirectReconnectIsNotPresentedAsFreshCameraDiscovery() {
+        val presentation = CameraRuntimeConnectionPresentation.from(
+            CameraRuntimeSnapshot.initial().copy(
+                session = CameraSessionState.Connecting(4),
+                connection = execution(4, CameraConnectionBarrier.DISCOVERING, failure = null),
+            ),
+            hasRememberedPairing = true,
+        )
+
+        assertEquals(ConnectionState.CONNECTING_BLE, presentation.state)
+        assertEquals("正在直连已配对相机", presentation.statusText)
+    }
+
+    @Test
+    fun connectStartsPairingImmediatelyAndDoesNotRouteThroughASecondPreparationAction() {
         val viewModel = File("src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt").readText()
         val connectScreen = File("src/main/java/com/camtransfer/ui/ConnectScreen.kt").readText()
 
-        assertTrue(viewModel.contains("fun confirmPairingModeAndConnect()"))
-        assertTrue(viewModel.contains("submitConnect(pairWhenMissing = true)"))
-        assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()"))
+        assertTrue(viewModel.contains("private val connectionIntentAdmission = CameraConnectionIntentAdmission()"))
+        assertTrue(viewModel.contains("submitConnect(pairWhenMissing = _pairedCameras.value.isEmpty())"))
+        assertFalse(viewModel.contains("CameraPairingPreflightGate"))
+        assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()"))
         assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()"))
         assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmWifiJoined"))
-        assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()"))
-        assertTrue(viewModel.contains(".withPairingPreflight(awaitingPreflight)"))
+        assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()"))
+        assertFalse(viewModel.contains("runConnectAndLoadGallery(CameraRuntimeCommand.ConfirmPairingAndConnect"))
+        assertTrue(viewModel.contains("client.send(\n                CameraRuntimeCommand.ResetPairing"))
+        assertFalse(viewModel.contains("pairingStore.clear()"))
+        assertFalse(viewModel.contains("pairingStore::remove"))
     }
 
     private fun execution(

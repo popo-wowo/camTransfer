@@ -134,6 +134,10 @@ sealed interface CameraConnectionEvidence {
         val persistence: CameraPairingPersistenceEvidence,
         val discoveredServices: Set<UUID>,
         val discoveredCharacteristics: Set<UUID>,
+        val advertisedServices: Set<UUID>,
+        val compatibilityFamily: CameraCompatibilityFamily?,
+        val modelName: String?,
+        val firmwareVersion: String?,
     ) : CameraConnectionEvidence {
         override val barrier = CameraConnectionBarrier.PAIRED_OR_RECONNECTED
         init {
@@ -154,6 +158,10 @@ sealed interface CameraConnectionEvidence {
                 persistence: CameraPairingPersistenceEvidence,
                 discoveredServices: Set<UUID>,
                 discoveredCharacteristics: Set<UUID>,
+                advertisedServices: Set<UUID> = emptySet(),
+                compatibilityFamily: CameraCompatibilityFamily? = null,
+                modelName: String? = null,
+                firmwareVersion: String? = null,
             ) = PairedOrReconnected(
                 planRevision,
                 ruleId,
@@ -162,6 +170,10 @@ sealed interface CameraConnectionEvidence {
                 persistence,
                 discoveredServices.toSet(),
                 discoveredCharacteristics.toSet(),
+                advertisedServices.toSet(),
+                compatibilityFamily,
+                modelName,
+                firmwareVersion,
             )
         }
     }

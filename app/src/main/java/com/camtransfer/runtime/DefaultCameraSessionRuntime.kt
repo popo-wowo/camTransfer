@@ -13,21 +13,32 @@ import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadStopDisposition
 import com.camtransfer.gallery.CameraGallerySession
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaAccess
+import com.camtransfer.media.CatalogMediaGateway
+import com.camtransfer.media.GalleryMediaGateway
+import com.camtransfer.media.DownloadMediaGateway
+import com.camtransfer.media.CameraMediaTransportLoss
 import com.camtransfer.persistence.DownloadBatchJournalRecord
 import com.camtransfer.persistence.RuntimeCommandAdmission
 import com.camtransfer.persistence.RuntimeJournal
 import com.camtransfer.quickdownload.QuickDownloadUseCase
+import com.camtransfer.runtime.connection.CameraConnectionBarrier
+import com.camtransfer.runtime.connection.CameraConnectionFailure
+import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.service.CameraPairingIssueException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -53,6 +64,9 @@ class DefaultCameraSessionRuntime(
     private val confirmPairing: suspend () -> String = {
         error("camera pairing confirmation is not configured")
     },
+    private val cancelPairing: () -> Unit = {},
+    private val connectionPreflight: suspend (String) -> Unit = {},
+    private val resetPairingAction: suspend () -> Unit = {},
     private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(),
     private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal),
     private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal),
@@ -76,6 +90,10 @@ class DefaultCameraSessionRuntime(
         ) : Message
 
         data class RecoveryOfferFound(val batchID: UUID) : Message
+        data class TransportLost(
+            val identity: CameraSessionIdentity?,
+            val detail: String,
+        ) : Message
     }
 
     private sealed interface EventMessage {
@@ -95,9 +113,13 @@ class DefaultCameraSessionRuntime(
     override val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
     private var activeDownloadJob: Job? = null
     private var activeDownloadBatchID: UUID? = null
+    private var galleryAccess: CameraMediaAccess<GalleryMediaGateway>? = null
+    private var metadataExpansionJob: Job? = null
     private var connectionAttemptCameraID: String? = null
     private var connectionAttemptIdentity: CameraSessionIdentity? = null
     private var catalogAttemptPrevious: CameraCatalogIdentity? = null
+    @Volatile
+    private var activeConnectionTask: Deferred<String>? = null
 
     init {
         mutation.installChildrenOwner(this)
@@ -122,7 +144,31 @@ class DefaultCameraSessionRuntime(
         return completed
     }
 
+    override fun requestConnectionCancellation() {
+        activeConnectionTask?.cancel()
+        cancelPairing()
+    }
+
+    override fun notifyTransportLost(networkHandle: Long) {
+        mailbox.trySend(
+            Message.TransportLost(
+                identity = mutation.currentSession()?.identity,
+                detail = "Camera Wi-Fi transport was lost",
+            ),
+        )
+    }
+
+    override fun notifyTransportLost(loss: CameraMediaTransportLoss) {
+        mailbox.trySend(
+            Message.TransportLost(
+                identity = loss.identity,
+                detail = "Camera PTP transport was lost during ${loss.operation.name}",
+            ),
+        )
+    }
+
     override suspend fun cancelAndJoin(identity: CameraSessionIdentity) {
+        cancelMetadataExpansion()
         activeDownloadBatchID?.let { batchID ->
             downloadRuntime.requestStop(batchID, DownloadStopDisposition.PAUSE)
             activeDownloadJob?.cancelAndJoin()
@@ -130,11 +176,15 @@ class DefaultCameraSessionRuntime(
             activeDownloadJob = null
             activeDownloadBatchID = null
         }
+        _gallerySession.value?.cancelMediaPipelines()
+        galleryAccess?.release()
+        galleryAccess = null
         _gallerySession.value = null
         catalogRuntime.clearSession(identity)
     }
 
     override fun close() {
+        requestConnectionCancellation()
         mailbox.close()
         eventMailbox.close()
         scope.cancel()
@@ -154,7 +204,47 @@ class DefaultCameraSessionRuntime(
                     publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(message.batchID)))
                 }
             }
+            is Message.TransportLost -> handleTransportLost(message.identity, message.detail)
         }
+    }
+
+    private suspend fun handleTransportLost(reportedIdentity: CameraSessionIdentity?, detail: String) {
+        val identity = reportedIdentity ?: return
+        if (mutation.currentSession()?.identity != identity) return
+        requestConnectionCancellation()
+        runCatching { _gallerySession.value?.cancelMediaPipelines() }
+        runCatching { galleryAccess?.release() }
+        galleryAccess = null
+        _gallerySession.value = null
+        var cleanupFailure: Throwable? = null
+        try {
+            cancelMetadataExpansion()
+        } catch (failure: Throwable) {
+            cleanupFailure = failure
+        }
+        try {
+            catalogRuntime.clearSession(identity)
+        } catch (failure: Throwable) {
+            cleanupFailure = cleanupFailure?.also { it.addSuppressed(failure) } ?: failure
+        }
+        try {
+            mutation.disconnect("transport-lost")
+        } catch (failure: Throwable) {
+            cleanupFailure = cleanupFailure?.also { it.addSuppressed(failure) } ?: failure
+        }
+        publish(
+            CameraRuntimeEvent.TransportLost(
+                identity = identity,
+                issueID = UUID.randomUUID(),
+                failure = CameraConnectionFailure(
+                    kind = CameraConnectionFailureKind.TRANSPORT_LOST,
+                    barrier = CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED,
+                    detail = cleanupFailure?.let {
+                        "$detail; cleanup failed: ${it.message ?: it::class.java.simpleName}"
+                    } ?: detail,
+                ),
+            ),
+        )
     }
 
     private fun handleEvent(message: EventMessage) {
@@ -238,15 +328,25 @@ class DefaultCameraSessionRuntime(
 
     private suspend fun execute(command: CameraRuntimeCommand): String? = when (command) {
         CameraRuntimeCommand.PairAndConnect -> {
-            val cameraID = pairNewCamera()
-            connect(CameraRuntimeCommand.Connect(cameraID))
+            val pendingIssue = _snapshot.value.startupIssue
+            if (_snapshot.value.pairing == CameraPairingState.AWAITING_CONFIRMATION && pendingIssue != null) {
+                throw CameraPairingIssueException(pendingIssue)
+            }
+            runConnectionAttempt(beforeStart = { publish(CameraRuntimeEvent.PairingScanStarted) }) {
+                val cameraID = pairNewCamera()
+                connect(CameraRuntimeCommand.Connect(cameraID))
+            }
         }
         CameraRuntimeCommand.ConfirmPairingAndConnect -> {
-            val cameraID = confirmPairing()
-            connect(CameraRuntimeCommand.Connect(cameraID))
+            runConnectionAttempt {
+                val cameraID = confirmPairing()
+                publish(CameraRuntimeEvent.PairingCleared)
+                cameraID
+            }
         }
-        is CameraRuntimeCommand.Connect -> connect(command)
+        is CameraRuntimeCommand.Connect -> runConnectionAttempt { connect(command) }
         is CameraRuntimeCommand.Disconnect -> disconnect(command)
+        CameraRuntimeCommand.ResetPairing -> resetPairing()
         is CameraRuntimeCommand.LoadGallery -> loadGallery(command)
         is CameraRuntimeCommand.StartManualDownload -> startManualDownload(command)
         is CameraRuntimeCommand.StartQuickDownload -> startQuickDownload(command)
@@ -256,7 +356,22 @@ class DefaultCameraSessionRuntime(
         is CameraRuntimeCommand.DiscardRecovery -> discardRecovery(command)
     }
 
+    private suspend fun runConnectionAttempt(
+        beforeStart: suspend () -> Unit = {},
+        attempt: suspend () -> String,
+    ): String {
+        val task = scope.async(start = CoroutineStart.LAZY) { attempt() }
+        activeConnectionTask = task
+        return try {
+            beforeStart()
+            task.await()
+        } finally {
+            if (activeConnectionTask === task) activeConnectionTask = null
+        }
+    }
+
     private suspend fun connect(command: CameraRuntimeCommand.Connect): String {
+        connectionPreflight(command.cameraID)
         prepareForNewConnection("replace-session")
         connectionAttemptCameraID = command.cameraID
         val session = connectMutation(command.cameraID)
@@ -270,16 +385,28 @@ class DefaultCameraSessionRuntime(
         previous: CameraCatalogIdentity? = previousCatalogIdentity(),
     ): String {
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
+        val catalogAccess = session.acquireCatalogReplacementAccess("catalog:${command.queryFingerprint}") {
+            cancelMetadataExpansion()
+            _gallerySession.value?.suspendMediaPipelines()
+            galleryAccess?.release()
+            galleryAccess = null
+        }
         catalogAttemptPrevious = previous
         val nextCatalogGeneration =
             (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
         publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextCatalogGeneration))
-        val candidate = catalogRuntime.query(session.catalogGateway, command.queryFingerprint)
+        val candidate = try {
+            catalogRuntime.query(catalogAccess.gateway, command.queryFingerprint)
+        } finally {
+            catalogAccess.release()
+        }
         publish(CameraRuntimeEvent.CatalogValidated(session.identity, candidate.identity))
         val published = catalogRuntime.installGallerySnapshot(candidate)
+        val newGalleryAccess = session.acquireGalleryAccess("gallery:${published.identity.snapshotID}")
+        galleryAccess = newGalleryAccess
         _gallerySession.value = CameraGallerySession(
             snapshot = published,
-            gateway = session.galleryGateway,
+            gateway = newGalleryAccess.gateway,
             isCurrentCatalog = catalogRuntime::isCurrentPublished,
             requestDisconnect = { reason ->
                 scope.launch {
@@ -293,7 +420,9 @@ class DefaultCameraSessionRuntime(
                     )
                 }
             },
+            scope = scope,
         )
+        startMetadataExpansion(newGalleryAccess.gateway)
         publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
         return published.identity.snapshotID.toString()
     }
@@ -302,18 +431,32 @@ class DefaultCameraSessionRuntime(
         command: CameraRuntimeCommand.StartManualDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
+        discardFailedRecoverableDownloadIfPresent()
+        cancelMetadataExpansion()
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
         val gallery = requireNotNull(catalogRuntime.publishedGallery.value) { "Gallery is not published" }
         val mediaByKey = gallery.media.associateBy(CameraRuntimeMediaKey::forMedia)
         val selected = command.mediaKeys.map { key ->
             requireNotNull(mediaByKey[key]) { "download media key is not in the current Gallery: $key" }
         }
+        val access = acquireDownloadAccess(session, command.batchID)
+        val hydrated = try {
+            catalogRuntime.hydrateSelectedMedia(
+                gatewayIdentity = access.gateway.identity,
+                readObjectInfo = access.gateway::readObjectInfo,
+                snapshot = gallery,
+                orderedHandles = selected.map { it.locator.objectHandle },
+            )
+        } catch (error: Throwable) {
+            releaseDownloadAccess(session, access)
+            throw error
+        }
         val request = DownloadBatchRequest(
             batchID = command.batchID,
             origin = DownloadBatchOrigin.GALLERY_MANUAL,
             completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
             entitlementLeaseID = "manual:${command.batchID}",
-            items = selected.map { DownloadItemRequest(it, command.mode) },
+            items = hydrated.map { DownloadItemRequest(it, command.mode) },
         )
         return launchDownload(
             batchID = command.batchID,
@@ -321,15 +464,26 @@ class DefaultCameraSessionRuntime(
             recovery = false,
             reloadGalleryAfterCompletion = false,
             previousGallery = null,
+            onFinished = { releaseDownloadAccess(session, access) },
         ) { onAccepted ->
-            downloadRuntime.execute(session.downloadGateway, request, sink, onAccepted)
+            downloadRuntime.execute(access.gateway, request, sink, onAccepted)
         }.toString()
+    }
+
+    private suspend fun discardFailedRecoverableDownloadIfPresent() {
+        val recoverable = journal.findRecoverableBatch() ?: return
+        if (recoverable.state == com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE) {
+            check(downloadRuntime.discard(recoverable.batchID, sink)) {
+                "failed recoverable download could not be discarded"
+            }
+        }
     }
 
     private suspend fun startQuickDownload(
         command: CameraRuntimeCommand.StartQuickDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
+        cancelMetadataExpansion()
         val current = mutation.currentSession()
         if (current == null || current.identity.cameraID != command.cameraID) {
             current?.let {
@@ -346,18 +500,29 @@ class DefaultCameraSessionRuntime(
                 it?.let { identity -> catalogRuntime.revokePublishedGallery(identity) }
                 val nextGeneration =
                     (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
+                _gallerySession.value?.cancelMediaPipelines()
                 _gallerySession.value = null
                 publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextGeneration))
             }
         } else {
             null
         }
-        val selection = quickDownload.select(
-            catalogRuntime = catalogRuntime,
-            gateway = session.catalogGateway,
-            rule = command.rule,
-            queryFingerprint = "quick:${command.batchID}:${command.rule.hashCode()}",
-        )
+        val catalogAccess = session.acquireCatalogReplacementAccess("quick-catalog:${command.batchID}") {
+            cancelMetadataExpansion()
+            _gallerySession.value?.suspendMediaPipelines()
+            galleryAccess?.release()
+            galleryAccess = null
+        }
+        val selection = try {
+            quickDownload.select(
+                catalogRuntime = catalogRuntime,
+                gateway = catalogAccess.gateway,
+                rule = command.rule,
+                queryFingerprint = "quick:${command.batchID}:${command.rule.hashCode()}",
+            )
+        } finally {
+            catalogAccess.release()
+        }
         if (selection.media.isEmpty()) {
             routeQuickDownloadCompletion(
                 command.batchID,
@@ -367,12 +532,28 @@ class DefaultCameraSessionRuntime(
             )
             return "no-match:${command.batchID}"
         }
+        val access = acquireDownloadAccess(session, command.batchID)
+        val ephemeralSnapshot = com.camtransfer.catalog.CameraGallerySnapshot(
+            identity = selection.candidate.identity,
+            media = selection.candidate.media,
+        )
+        val hydrated = try {
+            catalogRuntime.hydrateSelectedMedia(
+                gatewayIdentity = access.gateway.identity,
+                readObjectInfo = access.gateway::readObjectInfo,
+                snapshot = ephemeralSnapshot,
+                orderedHandles = selection.media.map { it.locator.objectHandle },
+            )
+        } catch (error: Throwable) {
+            access.release()
+            throw error
+        }
         val request = DownloadBatchRequest(
             batchID = command.batchID,
             origin = DownloadBatchOrigin.QUICK_DOWNLOAD,
             completionPolicy = command.completionPolicy,
             entitlementLeaseID = "quick:${command.batchID}",
-            items = selection.media.map { DownloadItemRequest(it, command.mode) },
+            items = hydrated.map { DownloadItemRequest(it, command.mode) },
         )
         return launchDownload(
             batchID = command.batchID,
@@ -380,8 +561,9 @@ class DefaultCameraSessionRuntime(
             recovery = false,
             reloadGalleryAfterCompletion = true,
             previousGallery = previousGallery,
+            onFinished = { access.release() },
         ) { onAccepted ->
-            downloadRuntime.execute(session.downloadGateway, request, sink, onAccepted)
+            downloadRuntime.execute(access.gateway, request, sink, onAccepted)
         }.toString()
     }
 
@@ -393,6 +575,7 @@ class DefaultCameraSessionRuntime(
         publishDownloadRuntimeState(batchID)
         activeDownloadJob = null
         activeDownloadBatchID = null
+        resumeMetadataExpansionIfPossible()
         return batchID.toString()
     }
 
@@ -404,6 +587,7 @@ class DefaultCameraSessionRuntime(
         publishDownloadRuntimeState(batchID)
         activeDownloadJob = null
         activeDownloadBatchID = null
+        resumeMetadataExpansionIfPossible()
         return batchID.toString()
     }
 
@@ -420,25 +604,55 @@ class DefaultCameraSessionRuntime(
         connectionAttemptCameraID = null
         connectionAttemptIdentity = null
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID)))
-        val candidate = catalogRuntime.query(
-            session.catalogGateway,
-            "recovery:$batchID",
-            CatalogCandidateKind.EPHEMERAL,
-        )
+        val catalogAccess = session.acquireCatalogReplacementAccess("recovery-catalog:$batchID") { }
+        val candidate = try {
+            catalogRuntime.query(
+                catalogAccess.gateway,
+                "recovery:$batchID",
+                CatalogCandidateKind.EPHEMERAL,
+            )
+        } finally {
+            catalogAccess.release()
+        }
         val mediaByStableKey = candidate.media.mapNotNull { media ->
             DownloadRecoveryPolicy.stableMediaKey(media.identity)?.let { it to media }
         }.toMap()
         val completionPolicy = DownloadCompletionPolicy.valueOf(batch.completionPolicy)
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID)))
         publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID)))
+        val access = acquireDownloadAccess(session, batchID)
+        val recoveryItems = journal.downloadItems(batchID)
+        val matchedPairs = recoveryItems.mapNotNull { item ->
+            val stableKey = item.stableMediaKey ?: return@mapNotNull null
+            val media = mediaByStableKey[stableKey] ?: candidate.media.filter {
+                DownloadRecoveryPolicy.matchesPathCandidate(stableKey, it.identity)
+            }.singleOrNull() ?: return@mapNotNull null
+            item to media
+        }
+        val matched = matchedPairs.map { it.second }
+        val hydrated = try {
+            catalogRuntime.hydrateSelectedMedia(
+                gatewayIdentity = access.gateway.identity,
+                readObjectInfo = access.gateway::readObjectInfo,
+                snapshot = com.camtransfer.catalog.CameraGallerySnapshot(candidate.identity, candidate.media),
+                orderedHandles = matched.map { it.locator.objectHandle },
+            )
+        } catch (error: Throwable) {
+            access.release()
+            throw error
+        }
+        val hydratedByKey = matchedPairs.mapNotNull { it.first.stableMediaKey }
+            .zip(hydrated)
+            .toMap()
         launchDownload(
             batchID,
             completionPolicy,
             recovery = true,
             reloadGalleryAfterCompletion = false,
             previousGallery = null,
+            onFinished = { access.release() },
         ) { onAccepted ->
-            downloadRuntime.resume(session.downloadGateway, batch, mediaByStableKey, sink, onAccepted)
+            downloadRuntime.resume(access.gateway, batch, hydratedByKey, sink, onAccepted)
         }
         return batchID.toString()
     }
@@ -449,15 +663,20 @@ class DefaultCameraSessionRuntime(
         recovery: Boolean,
         reloadGalleryAfterCompletion: Boolean,
         previousGallery: CameraCatalogIdentity?,
+        onFinished: suspend () -> Unit = {},
         block: suspend (suspend (UUID) -> Unit) -> UUID,
     ): UUID {
         val accepted = CompletableDeferred<UUID>()
         activeDownloadBatchID = batchID
         activeDownloadJob = scope.launch {
             try {
-                val completedBatchID = block { acceptedBatchID ->
-                    accepted.complete(acceptedBatchID)
-                    mailbox.send(Message.DownloadStarted(acceptedBatchID))
+                val completedBatchID = try {
+                    block { acceptedBatchID ->
+                        accepted.complete(acceptedBatchID)
+                        mailbox.send(Message.DownloadStarted(acceptedBatchID))
+                    }
+                } finally {
+                    withContext(NonCancellable) { onFinished() }
                 }
                 mailbox.send(
                     Message.DownloadTerminal(
@@ -502,6 +721,32 @@ class DefaultCameraSessionRuntime(
         return acceptedBatchID
     }
 
+    private suspend fun acquireDownloadAccess(
+        session: com.camtransfer.media.ActiveCameraSession,
+        batchID: UUID,
+    ): CameraMediaAccess<DownloadMediaGateway> = session.acquireDownloadExclusiveAccess(
+        ownerID = "download:$batchID",
+    ) {
+        cancelMetadataExpansion()
+        _gallerySession.value?.suspendMediaPipelines()
+        galleryAccess?.release()
+        galleryAccess = null
+    }
+
+    private suspend fun releaseDownloadAccess(
+        session: com.camtransfer.media.ActiveCameraSession,
+        access: CameraMediaAccess<DownloadMediaGateway>,
+    ) {
+        access.release()
+        val gallery = _gallerySession.value ?: return
+        if (mutation.currentSession() !== session) return
+        val replacement = session.acquireGalleryAccess("gallery-resume:${gallery.snapshot.identity.snapshotID}")
+        galleryAccess = replacement
+        gallery.replaceGateway(replacement.gateway)
+        gallery.resumeMediaPipelines()
+        startMetadataExpansion(replacement.gateway)
+    }
+
     private suspend fun finishDownload(message: Message.DownloadTerminal) {
         if (activeDownloadBatchID != message.batchID && activeDownloadBatchID != null) return
         publishDownloadRuntimeState(message.batchID, message.state)
@@ -513,6 +758,8 @@ class DefaultCameraSessionRuntime(
                 DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY -> {
                     if (message.reloadGalleryAfterCompletion || catalogRuntime.publishedGallery.value == null) {
                         reloadGalleryRecoverably(message.batchID, message.previousGallery)
+                    } else {
+                        galleryAccess?.gateway?.let { startMetadataExpansion(it) }
                     }
                 }
                 DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION ->
@@ -524,6 +771,11 @@ class DefaultCameraSessionRuntime(
                     CameraRecoveryState.Failed(message.batchID, "recovery download failed"),
                 ),
             )
+        }
+        if (message.state !is DownloadRuntimeState.Completed &&
+            message.completionPolicy == DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY
+        ) {
+            resumeMetadataExpansionIfPossible()
         }
     }
 
@@ -578,22 +830,60 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun disconnect(command: CameraRuntimeCommand.Disconnect): String {
-        val current = requireNotNull(mutation.currentSession()?.identity) { "camera session is not connected" }
+        requestConnectionCancellation()
+        cancelMetadataExpansion()
+        val current = mutation.currentSession()?.identity
+        if (current == null) {
+            publish(CameraRuntimeEvent.PairingCleared)
+            return "pairing-cancelled"
+        }
         publish(CameraRuntimeEvent.Disconnecting(current))
-        _gallerySession.value = null
-        catalogRuntime.clearSession(current)
         mutation.disconnect(command.reason)
         publish(CameraRuntimeEvent.Disconnected(current))
         return "disconnected"
     }
 
+    private suspend fun resetPairing(): String {
+        requestConnectionCancellation()
+        cancelMetadataExpansion()
+        val current = mutation.currentSession()?.identity
+        if (current != null) {
+            publish(CameraRuntimeEvent.Disconnecting(current))
+            mutation.disconnect("reset-pairing")
+        }
+        resetPairingAction.invoke()
+        publish(CameraRuntimeEvent.PairingCleared)
+        return "pairing-reset"
+    }
+
     private suspend fun prepareForNewConnection(reason: String) {
         val current = mutation.currentSession()?.identity ?: return
+        cancelMetadataExpansion()
         publish(CameraRuntimeEvent.Disconnecting(current))
-        _gallerySession.value = null
-        catalogRuntime.clearSession(current)
         mutation.disconnect(reason)
         publish(CameraRuntimeEvent.Disconnected(current))
+    }
+
+    private suspend fun startMetadataExpansion(gateway: com.camtransfer.media.GalleryMediaGateway) {
+        cancelMetadataExpansion()
+        val gallery = _gallerySession.value ?: return
+        val snapshot = gallery.currentSnapshot.value
+        if (snapshot.media.none { !it.metadataResolved }) return
+        metadataExpansionJob = catalogRuntime.startMetadataExpansion(
+            gateway = gateway,
+            snapshot = snapshot,
+            scope = scope,
+            onSnapshot = gallery::publishSnapshot,
+        )
+    }
+
+    private suspend fun cancelMetadataExpansion() {
+        metadataExpansionJob?.cancelAndJoin()
+        metadataExpansionJob = null
+    }
+
+    private suspend fun resumeMetadataExpansionIfPossible() {
+        galleryAccess?.gateway?.let { startMetadataExpansion(it) }
     }
 
     private suspend fun discardRecovery(command: CameraRuntimeCommand.DiscardRecovery): String {

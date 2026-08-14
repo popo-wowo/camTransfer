@@ -16,6 +16,7 @@ class CameraVendorWifiJoinPolicyTest {
                 actualBssid = "00:11:22:33:44:55",
                 routeAddress = "192.168.0.138",
                 networkBound = true,
+                deliveredByExactRequest = false,
             ),
         )
         assertFalse(
@@ -26,6 +27,7 @@ class CameraVendorWifiJoinPolicyTest {
                 actualBssid = "00:11:22:33:44:55",
                 routeAddress = "192.168.0.138",
                 networkBound = true,
+                deliveredByExactRequest = false,
             ),
         )
         assertFalse(
@@ -36,6 +38,73 @@ class CameraVendorWifiJoinPolicyTest {
                 actualBssid = null,
                 routeAddress = null,
                 networkBound = true,
+                deliveredByExactRequest = false,
+            ),
+        )
+    }
+
+    @Test
+    fun exactSpecifierDeliverySurvivesTemporarilyStaleGlobalWifiIdentity() {
+        assertTrue(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = "00:11:22:33:44:55",
+                actualSsid = "OFFICE-WIFI",
+                actualBssid = "66:55:44:33:22:11",
+                routeAddress = "192.168.0.138",
+                networkBound = true,
+                deliveredByExactRequest = true,
+            ),
+        )
+    }
+
+    @Test
+    fun exactSpecifierDeliveryStillRequiresCameraRouteAndProcessBinding() {
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = null,
+                actualSsid = "OFFICE-WIFI",
+                actualBssid = null,
+                routeAddress = null,
+                networkBound = true,
+                deliveredByExactRequest = true,
+            ),
+        )
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(
+                expectedSsid = "CAMERA-SSID",
+                expectedBssid = null,
+                actualSsid = "OFFICE-WIFI",
+                actualBssid = null,
+                routeAddress = "192.168.0.138",
+                networkBound = false,
+                deliveredByExactRequest = true,
+            ),
+        )
+    }
+
+    @Test
+    fun requestDeliveryProvenanceRequiresAppliedExactSsidAndConfiguredBssid() {
+        assertTrue(
+            CameraVendorWifiJoinEvidencePolicy.hasExactRequestProvenance(
+                exactSsidApplied = true,
+                expectedBssid = "00:11:22:33:44:55",
+                exactBssidApplied = true,
+            ),
+        )
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.hasExactRequestProvenance(
+                exactSsidApplied = true,
+                expectedBssid = "not-a-mac",
+                exactBssidApplied = false,
+            ),
+        )
+        assertFalse(
+            CameraVendorWifiJoinEvidencePolicy.hasExactRequestProvenance(
+                exactSsidApplied = false,
+                expectedBssid = null,
+                exactBssidApplied = false,
             ),
         )
     }

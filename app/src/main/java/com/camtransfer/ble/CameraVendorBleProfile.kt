@@ -1,5 +1,6 @@
 package com.camtransfer.ble
 
+import com.camtransfer.runtime.connection.CameraCompatibilityFamily
 import java.util.UUID
 
 object CameraVendorBleProfile {
@@ -48,9 +49,17 @@ data class CameraVendorBleGattFacts(
     val services: Set<UUID>,
     val characteristics: Set<UUID>,
     val profile: CameraVendorBleProfileType,
+    val advertisedServices: Set<UUID> = emptySet(),
+    val modelName: String? = null,
+    val firmwareVersion: String? = null,
+    val compatibilityFamily: CameraCompatibilityFamily? = null,
 ) {
     companion object {
-        fun from(characteristicsByService: Map<UUID, Set<UUID>>): CameraVendorBleGattFacts {
+        fun from(
+            characteristicsByService: Map<UUID, Set<UUID>>,
+            advertisedServices: Set<UUID> = emptySet(),
+            metadata: CameraVendorBleGattMetadata = CameraVendorBleGattMetadata(),
+        ): CameraVendorBleGattFacts {
             val services = characteristicsByService.keys.toSet()
             val characteristics = characteristicsByService.values.flatten().toSet()
             val profile = when {
@@ -63,7 +72,27 @@ data class CameraVendorBleGattFacts(
                     CameraVendorBleProfileType.LEGACY_BASIC
                 else -> CameraVendorBleProfileType.UNKNOWN
             }
-            return CameraVendorBleGattFacts(services, characteristics, profile)
+            val compatibilityFamily = when (profile) {
+                CameraVendorBleProfileType.MODERN_TOKEN,
+                CameraVendorBleProfileType.MODERN_SECURE,
+                -> CameraCompatibilityFamily.RED
+                CameraVendorBleProfileType.LEGACY_BASIC -> CameraCompatibilityFamily.LEGACY
+                CameraVendorBleProfileType.UNKNOWN -> null
+            }
+            return CameraVendorBleGattFacts(
+                services = services,
+                characteristics = characteristics,
+                profile = profile,
+                advertisedServices = advertisedServices.toSet(),
+                modelName = metadata.modelName,
+                firmwareVersion = metadata.firmwareVersion,
+                compatibilityFamily = compatibilityFamily,
+            )
         }
     }
 }
+
+data class CameraVendorBleGattMetadata(
+    val modelName: String? = null,
+    val firmwareVersion: String? = null,
+)

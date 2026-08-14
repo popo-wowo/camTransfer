@@ -22,4 +22,16 @@ object DownloadRecoveryPolicy {
         CameraMediaIdentityStrength.SESSION_ONLY,
         -> null
     }
+
+    fun matchesPathCandidate(stableKey: String, identity: CameraMediaIdentity): Boolean {
+        if (!stableKey.startsWith("path:")) return false
+        val components = stableKey.removePrefix("path:").split(':')
+        if (components.size < 5) return false
+        val storage = components.first()
+        val captureDate = components.last()
+        val parent = components.subList(1, components.size - 3).joinToString(":")
+        return identity.storageIdentity == storage &&
+            identity.parentPathFingerprint == parent &&
+            identity.captureDate == captureDate
+    }
 }

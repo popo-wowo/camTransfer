@@ -37,6 +37,7 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
+import java.io.EOFException
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -44,6 +45,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -176,6 +180,233 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun rememberedConnectionRunsRegistrationConsistencyGateBeforeOpeningTransport() = runBlocking {
+        val issue = CameraConnectionIssue.pairingRegistrationOutOfSync("camera-a")
+        var factoryCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory {
+                factoryCalls += 1
+                error("must not open")
+            }),
+            sink = NoOpSink,
+            connectionPreflight = { cameraID ->
+                assertEquals("camera-a", cameraID)
+                throw CameraPairingIssueException(issue)
+            },
+        )
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "preflight", "camera-a"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(0, factoryCalls)
+        assertEquals(issue, runtime.snapshot.value.startupIssue)
+        runtime.close()
+    }
+
+    @Test
+    fun resetPairingRunsThroughRuntimeOwnerAndReturnsToIdle() = runBlocking {
+        var resetCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            resetPairingAction = { resetCalls += 1 },
+        )
+
+        val result = runtime.send(envelope(CameraRuntimeCommand.ResetPairing, "reset-pairing", "reset-pairing"))
+
+        assertTrue(result is CameraRuntimeCommandResult.Completed)
+        assertEquals(1, resetCalls)
+        assertEquals(CameraRuntimeSnapshot.initial(), runtime.snapshot.value)
+        runtime.close()
+    }
+
+    @Test
+    fun pairingPublishesConnectingStateBeforeTheBleScanCompletes() = runBlocking {
+        val scanStarted = CompletableDeferred<Unit>()
+        val finishScan = CompletableDeferred<Unit>()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                scanStarted.complete(Unit)
+                finishScan.await()
+                throw CameraPairingIssueException(CameraConnectionIssue.pairingAckPending())
+            },
+        )
+
+        val result = async {
+            runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-visible-scan", "pair"))
+        }
+        scanStarted.await()
+
+        assertEquals(ForegroundExecutionState.CONNECTING, runtime.snapshot.value.foregroundExecution)
+        assertEquals(CameraPairingState.SCANNING, runtime.snapshot.value.pairing)
+
+        finishScan.complete(Unit)
+        result.await()
+        runtime.close()
+    }
+
+    @Test
+    fun duplicateFreshPairingWhileAwaitingConfirmationDoesNotScanAgain() = runBlocking {
+        var scanCount = 0
+        val issue = CameraConnectionIssue.pairingAckPending()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                scanCount += 1
+                throw CameraPairingIssueException(issue)
+            },
+        )
+
+        val first = runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-first", "pair"))
+        val duplicate = runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-duplicate", "pair"))
+
+        assertTrue(first is CameraRuntimeCommandResult.Failed)
+        assertTrue(duplicate is CameraRuntimeCommandResult.Failed)
+        assertEquals(1, scanCount)
+        assertEquals(issue, runtime.snapshot.value.startupIssue)
+        runtime.close()
+    }
+
+    @Test
+    fun disconnectCancelsAnInFlightPairingScanAndReturnsRuntimeToIdle() = runBlocking {
+        val scanStarted = CompletableDeferred<Unit>()
+        var pairingCleanupCount = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                scanStarted.complete(Unit)
+                awaitCancellation()
+            },
+            cancelPairing = { pairingCleanupCount += 1 },
+        )
+
+        val pairing = async {
+            runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-cancel", "pair"))
+        }
+        scanStarted.await()
+        runtime.requestConnectionCancellation()
+        val disconnected = runtime.send(
+            envelope(CameraRuntimeCommand.Disconnect("user-cancel"), "disconnect-cancel", "user-cancel"),
+        )
+
+        assertTrue(pairing.await() is CameraRuntimeCommandResult.Failed)
+        assertTrue(disconnected is CameraRuntimeCommandResult.Completed)
+        assertEquals(CameraRuntimeSnapshot.initial(), runtime.snapshot.value)
+        assertTrue(pairingCleanupCount >= 1)
+        runtime.close()
+    }
+
+    @Test
+    fun cancellationAsSoonAsScanningIsVisibleFinishesWithoutWaitingForScanTimeout() = runBlocking {
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                awaitCancellation()
+            },
+        )
+        val cancelOnScanning = launch {
+            runtime.snapshot.filter { it.pairing == CameraPairingState.SCANNING }.first()
+            runtime.requestConnectionCancellation()
+        }
+        val result = withTimeout(1_000) {
+            runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-race", "pair"))
+        }
+        cancelOnScanning.join()
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        runtime.close()
+    }
+
+    @Test
+    fun anIsolatedCancellationDoesNotPoisonTheNextPairingAttempt() = runBlocking {
+        var attempts = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                attempts += 1
+                throw CameraPairingIssueException(CameraConnectionIssue.pairingAckPending())
+            },
+        )
+
+        runtime.requestConnectionCancellation()
+        runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-after-isolated-cancel", "pair"))
+
+        assertEquals(1, attempts)
+        runtime.close()
+    }
+
+    @Test
+    fun cancellationInterruptsTheWifiPtpConnectAttemptBeforeQueuedDisconnect() = runBlocking {
+        val connectStarted = CompletableDeferred<Unit>()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(
+                CameraSessionFactory {
+                    CameraConnectionOrchestratorContract {
+                        connectStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                },
+            ),
+            sink = NoOpSink,
+        )
+
+        val connecting = async {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "connect-cancel", "camera-a"))
+        }
+        connectStarted.await()
+        runtime.requestConnectionCancellation()
+        val connectResult = withTimeout(1_000) { connecting.await() }
+        val disconnected = withTimeout(1_000) {
+            runtime.send(
+                envelope(CameraRuntimeCommand.Disconnect("user-cancel"), "disconnect-connect-cancel", "user-cancel"),
+            )
+        }
+
+        assertTrue(connectResult is CameraRuntimeCommandResult.Failed)
+        assertTrue(disconnected is CameraRuntimeCommandResult.Completed)
+        assertEquals(CameraRuntimeSnapshot.initial(), runtime.snapshot.value)
+        runtime.close()
+    }
+
+    @Test
+    fun disconnectClearsTheSurvivingHandshakeWhileAwaitingConfirmation() = runBlocking {
+        var pairingCleanupCount = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
+            sink = NoOpSink,
+            pairNewCamera = {
+                throw CameraPairingIssueException(CameraConnectionIssue.pairingAckPending())
+            },
+            cancelPairing = { pairingCleanupCount += 1 },
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.PairAndConnect, "pair-awaiting", "pair"))
+        runtime.requestConnectionCancellation()
+        val disconnected = runtime.send(
+            envelope(CameraRuntimeCommand.Disconnect("user-cancel"), "disconnect-awaiting", "user-cancel"),
+        )
+
+        assertTrue(disconnected is CameraRuntimeCommandResult.Completed)
+        assertEquals(CameraRuntimeSnapshot.initial(), runtime.snapshot.value)
+        assertTrue(pairingCleanupCount >= 1)
+        runtime.close()
+    }
+
+    @Test
     fun laterPairingCommandAttemptReplacesEarlierTypedStartupIssue() = runBlocking {
         val staleBond = CameraConnectionIssue.staleSystemBond("X-T5")
         val systemBondPending = CameraConnectionIssue.systemBondPending()
@@ -201,7 +432,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun confirmPairingAndConnectUsesSurvivingHandshakeWithoutStartingAnotherScan() = runBlocking {
+    fun confirmPairingPersistsRegistrationAndStopsAtPairedWithoutOpeningGallerySession() = runBlocking {
         val events = mutableListOf<String>()
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
@@ -230,11 +461,9 @@ class DefaultCameraSessionRuntimeTest {
         )
 
         assertTrue(result is CameraRuntimeCommandResult.Completed)
-        assertEquals(listOf("confirm", "open:camera-confirmed"), events)
-        assertEquals(
-            "camera-confirmed",
-            (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity.cameraID,
-        )
+        assertEquals(listOf("confirm"), events)
+        assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
+        assertEquals(CameraPairingState.IDLE, runtime.snapshot.value.pairing)
         runtime.close()
     }
 
@@ -313,6 +542,106 @@ class DefaultCameraSessionRuntimeTest {
             runtime.snapshot.value.catalog,
         )
         assertTrue(previousGallery === runtime.gallerySession.value)
+        runtime.close()
+    }
+
+    @Test
+    fun runtimeOwnsMetadataExpansionAndDisconnectCancelsIt() = runBlocking {
+        val infoStarted = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            objectInfoGate = CompletableDeferred()
+            objectInfoStarted = infoStarted
+            catalogMedia = listOf(unresolvedMedia(1))
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "metadata-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "metadata-gallery", "all"))
+        infoStarted.await()
+
+        runtime.send(envelope(CameraRuntimeCommand.Disconnect("test"), "metadata-disconnect", "test"))
+
+        assertTrue(operations.objectInfoCancelled > 0)
+        assertNull(runtime.gallerySession.value)
+        runtime.close()
+    }
+
+    @Test
+    fun manualDownloadPausesMetadataExpansionAndKeepSessionCompletionResumesIt() = runBlocking {
+        val firstInfoStarted = CompletableDeferred<Unit>()
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            objectInfoGate = CompletableDeferred()
+            objectInfoStarted = firstInfoStarted
+            this.downloadGate = downloadGate
+            catalogMedia = listOf(unresolvedMedia(1))
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "metadata-download-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "metadata-download-gallery", "all"))
+        firstInfoStarted.await()
+        val key = CameraRuntimeMediaKey.forMedia(requireNotNull(runtime.gallerySession.value).snapshot.media.single())
+        val batchID = UUID.randomUUID()
+
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(batchID, listOf(key), DownloadTransferMode.ORIGINAL),
+                "metadata-download",
+                batchID.toString(),
+            ),
+        )
+        assertTrue(operations.objectInfoCancelled > 0)
+        operations.objectInfoGate = null
+        downloadGate.complete(Unit)
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+        withTimeout(2_000) {
+            while (
+                runtime.gallerySession.value?.snapshot?.media?.single()?.identity?.filename !=
+                "resolved-1.JPG"
+            ) delay(1)
+        }
+
+        assertEquals("resolved-1.JPG", runtime.gallerySession.value?.snapshot?.media?.single()?.identity?.filename)
+        runtime.close()
+    }
+
+    @Test
+    fun pausedManualDownloadResumesMetadataExpansion() = runBlocking {
+        val infoStarted = CompletableDeferred<Unit>()
+        val infoGate = CompletableDeferred<Unit>()
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            objectInfoGate = infoGate
+            objectInfoStarted = infoStarted
+            this.downloadGate = downloadGate
+            catalogMedia = listOf(unresolvedMedia(1))
+        }
+        val runtime = DefaultCameraSessionRuntime(journal, SessionMutationCoordinator(CameraSessionFactory { context ->
+            preparedOrchestrator(context, operations)
+        }), sink = NoOpSink)
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "pause-meta-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "pause-meta-gallery", "all"))
+        infoStarted.await()
+        val key = CameraRuntimeMediaKey.forMedia(requireNotNull(runtime.gallerySession.value).snapshot.media.single())
+        val batchID = UUID.randomUUID()
+        runtime.send(envelope(CameraRuntimeCommand.StartManualDownload(batchID, listOf(key), DownloadTransferMode.ORIGINAL), "pause-meta-download", batchID.toString()))
+        runtime.send(envelope(CameraRuntimeCommand.PauseDownload(batchID), "pause-meta", batchID.toString()))
+        infoGate.complete(Unit)
+
+        withTimeout(2_000) {
+            while (
+                runtime.gallerySession.value?.snapshot?.media?.single()?.identity?.filename !=
+                "resolved-1.JPG"
+            ) delay(1)
+        }
+        assertEquals("resolved-1.JPG", runtime.gallerySession.value?.snapshot?.media?.single()?.identity?.filename)
         runtime.close()
     }
 
@@ -783,6 +1112,152 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun newManualDownloadReplacesAnOlderFailedRecoverableBatch() = runBlocking {
+        val operations = FakeOperations()
+        val sink = FailFirstAcquireSink()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = sink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "replace-failed-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "replace-failed-gallery", "all"))
+        val mediaKey = CameraRuntimeMediaKey.forMedia(operations.media)
+        val firstBatchID = UUID.randomUUID()
+        val secondBatchID = UUID.randomUUID()
+
+        val first = runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    firstBatchID,
+                    listOf(mediaKey),
+                    DownloadTransferMode.ORIGINAL,
+                ),
+                "replace-failed-first",
+                firstBatchID.toString(),
+            ),
+        )
+        assertTrue(first is CameraRuntimeCommandResult.Completed)
+        awaitDownloadState(runtime) { it is CameraDownloadState.Failed }
+
+        val second = runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    secondBatchID,
+                    listOf(mediaKey),
+                    DownloadTransferMode.ORIGINAL,
+                ),
+                "replace-failed-second",
+                secondBatchID.toString(),
+            ),
+        )
+
+        assertTrue(second is CameraRuntimeCommandResult.Completed)
+        awaitDownloadState(runtime) { it == CameraDownloadState.Completed(secondBatchID) }
+        assertNull(journal.downloadBatch(firstBatchID))
+        assertEquals(CameraDownloadState.Completed(secondBatchID), runtime.snapshot.value.download)
+        runtime.close()
+    }
+
+    @Test
+    fun wifiTransportLossRevokesGalleryClosesSessionAndPublishesRetryableTypedFailure() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "wifi-loss-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "wifi-loss-gallery", "all"))
+        assertTrue(runtime.snapshot.value.galleryReady)
+
+        runtime.notifyTransportLost(networkHandle = 55740L)
+
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.session !is CameraSessionState.Failed) delay(1)
+        }
+        assertFalse(runtime.snapshot.value.galleryReady)
+        assertNull(runtime.gallerySession.value)
+        assertEquals(1, operations.closeCount)
+        assertEquals(
+            CameraConnectionFailureKind.TRANSPORT_LOST,
+            runtime.snapshot.value.connection?.firstFailure?.kind,
+        )
+
+        val retry = runtime.send(
+            envelope(CameraRuntimeCommand.Connect("camera-a"), "wifi-loss-retry", "camera-a"),
+        )
+        assertTrue(retry is CameraRuntimeCommandResult.Completed)
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.TransportReady)
+        runtime.close()
+    }
+
+    @Test
+    fun transportLossPublishesTypedFailureEvenWhenPhysicalCleanupFails() = runBlocking {
+        val operations = FakeOperations().apply {
+            closeFailure = IllegalStateException("PTP cleanup failed")
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "cleanup-loss-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "cleanup-loss-gallery", "all"))
+
+        runtime.notifyTransportLost(networkHandle = 55740L)
+
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST) {
+                delay(1)
+            }
+        }
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
+        assertFalse(runtime.snapshot.value.galleryReady)
+        assertNull(runtime.gallerySession.value)
+        assertEquals(1, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
+    fun fatalGalleryPtpIoFlowsThroughTheSessionOwnerIntoRuntimeTransportLoss() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "ptp-loss-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "ptp-loss-gallery", "all"))
+        val gallery = requireNotNull(runtime.gallerySession.value)
+        operations.thumbnailFailure = EOFException("PTP EOF")
+
+        val request = async {
+            runCatching { gallery.loadThumbnail(operations.media) }.exceptionOrNull()
+        }
+
+        request.join()
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST) {
+                delay(1)
+            }
+        }
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
+        assertFalse(runtime.snapshot.value.galleryReady)
+        assertEquals(1, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
     fun compressedManualDownloadRunsAsRuntimeOwnedChildWithoutBlockingPause() = runBlocking {
         val operations = FakeOperations().apply {
             downloadGate = CompletableDeferred()
@@ -866,6 +1341,7 @@ class DefaultCameraSessionRuntimeTest {
             envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "confirm-recovery", batchID.toString()),
         )
         awaitDownloadState(reconstructed) { it is CameraDownloadState.Completed }
+        awaitRecoveryState(reconstructed) { it == CameraRecoveryState.None }
 
         val newSessionID = (reconstructed.snapshot.value.session as CameraSessionState.TransportReady).identity.sessionID
         assertFalse(firstSessionID == newSessionID)
@@ -962,6 +1438,8 @@ class DefaultCameraSessionRuntimeTest {
         private var concurrentCalls = 0
         var maxConcurrentCalls = 0
         var closeCount = 0
+        var closeFailure: Throwable? = null
+        var thumbnailFailure: Throwable? = null
         var originalWrites = 0
         var compressedWrites = 0
         var queryCount = 0
@@ -970,6 +1448,11 @@ class DefaultCameraSessionRuntimeTest {
         val catalogFailuresAt = mutableSetOf<Int>()
         val catalogGates = mutableMapOf<Int, CompletableDeferred<Unit>>()
         var catalogMedia: List<CameraMediaReference>? = null
+        var objectInfoGate: CompletableDeferred<Unit>? = null
+        var objectInfoStarted: CompletableDeferred<Unit>? = null
+        var objectInfoReads = 0
+        var objectInfoResolved = 0
+        var objectInfoCancelled = 0
         lateinit var session: CameraSessionIdentity
         lateinit var media: CameraMediaReference
 
@@ -996,11 +1479,20 @@ class DefaultCameraSessionRuntimeTest {
                 ),
                 locator = CameraMediaLocator(session.sessionID, 1, 1),
             )
-            return call { CameraCatalogSnapshot(query.identity, catalogMedia ?: listOf(media)) }
+            val scriptedMedia = catalogMedia?.map { scripted ->
+                scripted.copy(
+                    identity = scripted.identity.copy(cameraID = session.cameraID),
+                    locator = scripted.locator.copy(sessionID = session.sessionID),
+                )
+            }
+            return call { CameraCatalogSnapshot(query.identity, scriptedMedia ?: listOf(media)) }
         }
 
         override suspend fun readThumbnail(context: CameraCommandContext, media: CameraMediaReference): ByteArray =
-            call { byteArrayOf(7) }
+            call {
+                thumbnailFailure?.let { throw it }
+                byteArrayOf(7)
+            }
 
         override suspend fun writeOriginal(
             context: CameraCommandContext,
@@ -1012,7 +1504,19 @@ class DefaultCameraSessionRuntimeTest {
             sink.withOutputStream { it.write(byteArrayOf(1, 2, 3)); 3L }
         }
 
-        override suspend fun readObjectInfo(context: CameraCommandContext, media: CameraMediaReference): CameraObjectDetails = error("unused")
+        override suspend fun readObjectInfo(context: CameraCommandContext, media: CameraMediaReference): CameraObjectDetails = call {
+            objectInfoReads += 1
+            objectInfoStarted?.complete(Unit)
+            try {
+                objectInfoGate?.await()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                objectInfoCancelled += 1
+                objectInfoGate = null
+                throw cancelled
+            }
+            objectInfoResolved += 1
+            CameraObjectDetails("resolved-${media.locator.objectHandle}.JPG", 10, format = 0x3801)
+        }
         override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = error("unused")
         override suspend fun writeCompressed(
             context: CameraCommandContext,
@@ -1026,6 +1530,7 @@ class DefaultCameraSessionRuntimeTest {
         override suspend fun drainCancelledCommand(context: CameraCommandContext): PhysicalCleanupOutcome = PhysicalCleanupOutcome.DRAINED
         override suspend fun close(reason: String): PhysicalCleanupOutcome {
             closeCount += 1
+            closeFailure?.let { throw it }
             return PhysicalCleanupOutcome.CLOSED
         }
 
@@ -1036,6 +1541,22 @@ class DefaultCameraSessionRuntimeTest {
         }
     }
 
+    private fun unresolvedMedia(handle: Long): CameraMediaReference = CameraMediaReference(
+        identity = CameraMediaIdentity(
+            cameraID = "camera-a",
+            storageIdentity = null,
+            persistentObjectUID = null,
+            parentPathFingerprint = null,
+            format = 0x3000,
+            size = 0,
+            captureDate = "20260813",
+            filename = "0x%08X".format(handle),
+            strength = CameraMediaIdentityStrength.SESSION_ONLY,
+        ),
+        locator = CameraMediaLocator(UUID(0, 0), 0, handle),
+        metadataResolved = false,
+    )
+
     private object NoOpSink : DownloadSink {
         override val sinkType = DownloadSinkType.MEDIA_STORE
         override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation = object : DownloadAllocation {
@@ -1043,6 +1564,33 @@ class DefaultCameraSessionRuntimeTest {
             override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T = block(OutputStream.nullOutputStream())
             override suspend fun commit(expectedBytes: Long) = DownloadCommitResult("content://final/${intent.itemID}", expectedBytes, null)
             override suspend fun abort() = Unit
+        }
+
+        override suspend fun reconcile(
+            intent: DownloadSinkIntent,
+            persistedPhase: DownloadCommitJournalPhase,
+            stagingDescriptor: String?,
+            finalUri: String?,
+        ) = DownloadReconciliation.Allocate
+    }
+
+    private class FailFirstAcquireSink : DownloadSink {
+        override val sinkType = DownloadSinkType.MEDIA_STORE
+        private var shouldFail = true
+
+        override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
+            if (shouldFail) {
+                shouldFail = false
+                error("first allocation failed")
+            }
+            return object : DownloadAllocation {
+                override val stagingDescriptor = "content://pending/${intent.itemID}"
+                override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T =
+                    block(OutputStream.nullOutputStream())
+                override suspend fun commit(expectedBytes: Long) =
+                    DownloadCommitResult("content://final/${intent.itemID}", expectedBytes, null)
+                override suspend fun abort() = Unit
+            }
         }
 
         override suspend fun reconcile(

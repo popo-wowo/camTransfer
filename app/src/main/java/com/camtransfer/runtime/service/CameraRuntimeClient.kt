@@ -110,9 +110,11 @@ class CameraRuntimeClient(
         idempotencyKey: String,
         payloadFingerprint: String,
     ): CameraRuntimeCommandResult {
-        if (command is CameraRuntimeCommand.Connect) controller.ensureStarted()
+        if (CameraRuntimeServiceStartPolicy.requiresStartedService(command)) controller.ensureStarted()
         bind()
-        return requireNotNull(binder).runtime.send(
+        val runtime = requireNotNull(binder).runtime
+        if (command is CameraRuntimeCommand.Disconnect) runtime.requestConnectionCancellation()
+        return runtime.send(
             CameraRuntimeCommandEnvelope(
                 commandID = UUID.randomUUID(),
                 idempotencyKey = idempotencyKey,

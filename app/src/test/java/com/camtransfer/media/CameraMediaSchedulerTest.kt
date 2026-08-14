@@ -5,9 +5,11 @@ import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import com.camtransfer.testing.FakeTransportScript
 import java.io.OutputStream
+import java.io.EOFException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -52,23 +54,69 @@ class CameraMediaSchedulerTest {
     }
 
     @Test
+    fun visibleThumbnailIsNotStarvedByAQueuedMetadataBacklog() = runBlocking {
+        val script = FakeTransportScript()
+            .enqueueSuspending("details:1")
+            .enqueue("thumbnail:9", byteArrayOf(9))
+            .enqueue("details:2", CameraObjectDetails(filename = "DSCF0002.JPG", size = 2))
+            .enqueue("details:3", CameraObjectDetails(filename = "DSCF0003.JPG", size = 3))
+        val fixture = schedulerFixture(script)
+
+        val firstDetail = async {
+            fixture.gallery.readObjectInfo(mediaReference(handle = 1, fixture.identity.sessionID))
+        }
+        script.awaitCallStarted("details:1")
+        val secondDetail = async {
+            fixture.gallery.readObjectInfo(mediaReference(handle = 2, fixture.identity.sessionID))
+        }
+        val thirdDetail = async {
+            fixture.gallery.readObjectInfo(mediaReference(handle = 3, fixture.identity.sessionID))
+        }
+        val thumbnail = async {
+            fixture.gallery.readThumbnail(mediaReference(handle = 9, fixture.identity.sessionID))
+        }
+
+        script.resume("details:1", CameraObjectDetails(filename = "DSCF0001.JPG", size = 1))
+        firstDetail.await()
+        assertEquals(9, thumbnail.await().single().toInt())
+        secondDetail.await()
+        thirdDetail.await()
+
+        assertEquals(listOf("details:1", "thumbnail:9", "details:2", "details:3"), script.calls)
+        script.assertExhausted()
+    }
+
+    @Test
     fun downloadExclusiveCancelsAndDrainsAdmittedGalleryWorkBeforeStarting() = runBlocking {
         val script = FakeTransportScript()
             .enqueueSuspending("thumbnail:7")
             .enqueue("drain:READ_THUMBNAIL", PhysicalCleanupOutcome.DRAINED)
             .enqueue("download:7", 700L)
-        val fixture = schedulerFixture(script)
+        val identity = sessionIdentity()
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = ScriptedTransportOperations(script, identity),
+        )
+        val galleryAccess = session.acquireGalleryAccess("thumbnail-pipeline")
 
         val thumbnail = async {
-            fixture.gallery.readThumbnail(mediaReference(handle = 7, fixture.identity.sessionID))
+            galleryAccess.gateway.readThumbnail(mediaReference(handle = 7, identity.sessionID))
         }
         script.awaitCallStarted("thumbnail:7")
 
         val download = async {
-            fixture.download.writeOriginal(
-                media = mediaReference(handle = 7, fixture.identity.sessionID),
-                sink = NoOpDownloadSink,
-            )
+            val access = session.acquireDownloadExclusiveAccess("download") {
+                thumbnail.cancelAndJoin()
+            }
+            try {
+                access.gateway.writeOriginal(
+                    media = mediaReference(handle = 7, identity.sessionID),
+                    sink = NoOpDownloadSink,
+                )
+            } finally {
+                access.release()
+            }
         }
 
         assertEquals(700L, download.await())
@@ -100,16 +148,17 @@ class CameraMediaSchedulerTest {
             capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
             operations = operations,
         )
-        gallery = session.galleryGateway
+        gallery = session.acquireGalleryAccess("reentrant-gallery").gateway
+        val catalog = session.acquireCatalogReplacementAccess("reentrant-catalog") { }
 
         val failure = runCatching {
-            session.catalogGateway.queryCatalog(
+            catalog.gateway.queryCatalog(
                 CameraCatalogQuery(catalogIdentity(identity, "all")),
             )
         }.exceptionOrNull()
 
-        assertTrue(failure is IllegalStateException)
-        assertTrue(failure?.message.orEmpty().contains("reentrant"))
+        assertTrue(failure is CameraMediaAdmissionDenied)
+        assertTrue(failure?.message.orEmpty().contains("lease"))
     }
 
     @Test
@@ -122,7 +171,9 @@ class CameraMediaSchedulerTest {
         )
 
         val failure = runCatching {
-            fixture.catalog.queryCatalog(CameraCatalogQuery(staleIdentity))
+            val access = fixture.session.acquireCatalogReplacementAccess("stale-catalog") { }
+            try { access.gateway.queryCatalog(CameraCatalogQuery(staleIdentity)) }
+            finally { access.release() }
         }.exceptionOrNull()
 
         assertTrue(failure is IllegalArgumentException)
@@ -142,10 +193,9 @@ class CameraMediaSchedulerTest {
             operations = ScriptedTransportOperations(script, identity),
         )
         val download = launch {
-            session.downloadGateway.writeOriginal(
-                mediaReference(7, identity.sessionID),
-                NoOpDownloadSink,
-            )
+            val access = session.acquireDownloadExclusiveAccess("close-download") { }
+            try { access.gateway.writeOriginal(mediaReference(7, identity.sessionID), NoOpDownloadSink) }
+            finally { access.release() }
         }
         script.awaitCallStarted("download:7")
 
@@ -172,7 +222,7 @@ class CameraMediaSchedulerTest {
 
         session.close("disconnect")
         val failure = runCatching {
-            session.galleryGateway.readThumbnail(mediaReference(1, identity.sessionID))
+            session.acquireGalleryAccess("closed-gallery").gateway.readThumbnail(mediaReference(1, identity.sessionID))
         }.exceptionOrNull()
 
         assertTrue(failure is IllegalStateException)
@@ -180,7 +230,53 @@ class CameraMediaSchedulerTest {
         assertFalse(script.calls.contains("thumbnail:1"))
     }
 
-    private fun schedulerFixture(script: FakeTransportScript): SchedulerFixture {
+    @Test
+    fun fatalPtpIoPublishesTypedTransportLossOnceAndClosesFurtherAdmission() = runBlocking {
+        val identity = sessionIdentity()
+        val losses = mutableListOf<CameraMediaTransportLoss>()
+        var previewCalls = 0
+        var thumbnailCalls = 0
+        val operations = object : StubTransportOperations() {
+            override suspend fun readPreview(
+                context: CameraCommandContext,
+                media: CameraMediaReference,
+            ): ByteArray {
+                previewCalls += 1
+                throw EOFException("PTP socket closed")
+            }
+
+            override suspend fun readThumbnail(
+                context: CameraCommandContext,
+                media: CameraMediaReference,
+            ): ByteArray {
+                thumbnailCalls += 1
+                return byteArrayOf(1)
+            }
+        }
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+            onTransportLost = losses::add,
+        )
+
+        val first = runCatching {
+            session.acquireGalleryAccess("fatal-preview").gateway.readPreview(mediaReference(1, identity.sessionID))
+        }.exceptionOrNull()
+        val second = runCatching {
+            session.acquireGalleryAccess("fatal-thumb").gateway.readThumbnail(mediaReference(2, identity.sessionID))
+        }.exceptionOrNull()
+
+        assertTrue(first is EOFException)
+        assertTrue(second is IllegalStateException)
+        assertEquals(1, previewCalls)
+        assertEquals(0, thumbnailCalls)
+        assertEquals(1, losses.size)
+        assertEquals(identity, losses.single().identity)
+        assertEquals(CameraMediaCommandOperation.READ_PREVIEW, losses.single().operation)
+    }
+
+    private suspend fun schedulerFixture(script: FakeTransportScript): SchedulerFixture {
         val identity = sessionIdentity()
         val operations = ScriptedTransportOperations(script, identity)
         val session = ActiveCameraSession.create(
@@ -190,17 +286,15 @@ class CameraMediaSchedulerTest {
         )
         return SchedulerFixture(
             identity = identity,
-            catalog = session.catalogGateway,
-            gallery = session.galleryGateway,
-            download = session.downloadGateway,
+            session = session,
+            gallery = session.acquireGalleryAccess("scheduler-test-gallery").gateway,
         )
     }
 
     private data class SchedulerFixture(
+        val session: ActiveCameraSession,
         val identity: CameraSessionIdentity,
-        val catalog: CatalogMediaGateway,
         val gallery: GalleryMediaGateway,
-        val download: DownloadMediaGateway,
     )
 
     private inner class ScriptedTransportOperations(

@@ -74,6 +74,41 @@ class CameraGallerySessionTest {
         assertEquals(0, fixture.gateway.closeCalls)
     }
 
+    @Test
+    fun immutableCatalogReplacementUpdatesMembershipWithoutChangingGenerationFence() = runBlocking {
+        val fixture = fixture()
+        val added = media(fixture.gateway.identity).copy(
+            locator = CameraMediaLocator(fixture.gateway.identity.sessionID, 1, 2),
+        )
+        val replacement = fixture.snapshot.copy(
+            identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
+            media = listOf(fixture.media, added),
+            snapshotRevision = 1,
+        )
+
+        fixture.gallery.publishSnapshot(replacement)
+        fixture.currentCatalog = replacement.identity
+
+        assertEquals(listOf(1L, 2L), fixture.gallery.currentSnapshot.value.media.map { it.locator.objectHandle })
+        assertTrue(fixture.gallery.loadThumbnail(added))
+        fixture.currentCatalog = fixture.snapshot.identity.copy(catalogGeneration = 2)
+        assertFalse(fixture.gallery.loadThumbnail(fixture.media))
+    }
+
+    @Test
+    fun newerSnapshotRevisionReplacesCurrentButOldRevisionCannotRollBack() {
+        val fixture = fixture()
+        val newer = fixture.snapshot.copy(
+            identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
+            resolvedMetadataCount = 1,
+            snapshotRevision = 1,
+        )
+
+        assertTrue(fixture.gallery.publishSnapshot(newer))
+        assertFalse(fixture.gallery.publishSnapshot(fixture.snapshot))
+        assertEquals(newer.identity.snapshotID, fixture.gallery.currentSnapshot.value.identity.snapshotID)
+    }
+
     private fun fixture(): Fixture {
         val session = CameraSessionIdentity(
             sessionID = UUID.randomUUID(),

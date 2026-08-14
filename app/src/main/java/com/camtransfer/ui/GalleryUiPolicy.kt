@@ -81,7 +81,7 @@ object GalleryUiPolicy {
         candidates = files.map { file ->
             CameraMediaFilterCandidate(
                 value = file,
-                formats = domainFormats(file),
+                formats = filterFormats(file, state.formats),
                 captureDate = file.info.captureDate,
                 stableMediaKey = null,
             )
@@ -117,7 +117,7 @@ object GalleryUiPolicy {
         }
 
     fun formatMatches(file: CameraFile, format: GalleryFormatFilter): Boolean =
-        domainFormat(format) in domainFormats(file)
+        domainFormat(format) in resolvedOrHintedFormats(file)
 
     private fun domainDate(date: GalleryDateFilter): CameraMediaDateFilter = when (date) {
         GalleryDateFilter.All -> CameraMediaDateFilter.All
@@ -133,7 +133,26 @@ object GalleryUiPolicy {
         GalleryFormatFilter.Video -> CameraMediaFormat.VIDEO
     }
 
-    private fun domainFormats(file: CameraFile): Set<CameraMediaFormat> {
+    private fun filterFormats(
+        file: CameraFile,
+        requestedFormats: Set<GalleryFormatFilter>,
+    ): Set<CameraMediaFormat> {
+        val known = resolvedOrHintedFormats(file)
+        if (known.isNotEmpty()) return known
+        // A placeholder is still part of the authoritative Catalog. Keep it in a
+        // JPG-filtered view until metadata expansion resolves its actual type. The
+        // other formats already have explicit camera hint semantics.
+        return if (
+            file.info.format == PtpObjectFormat.UNDEFINED &&
+            GalleryFormatFilter.Jpg in requestedFormats
+        ) {
+            setOf(CameraMediaFormat.JPG)
+        } else {
+            known
+        }
+    }
+
+    private fun resolvedOrHintedFormats(file: CameraFile): Set<CameraMediaFormat> {
         if (file.info.format != PtpObjectFormat.UNDEFINED) {
             return buildSet {
                 if (matchesResolvedFormat(file, GalleryFormatFilter.Jpg)) add(CameraMediaFormat.JPG)

@@ -10,6 +10,7 @@ enum class CameraRuntimeCommandType {
     CONFIRM_PAIRING_AND_CONNECT,
     CONNECT,
     DISCONNECT,
+    RESET_PAIRING,
     LOAD_GALLERY,
     START_MANUAL_DOWNLOAD,
     START_QUICK_DOWNLOAD,
@@ -36,6 +37,10 @@ sealed interface CameraRuntimeCommand {
 
     data class Disconnect(val reason: String) : CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.DISCONNECT
+    }
+
+    data object ResetPairing : CameraRuntimeCommand {
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.RESET_PAIRING
     }
 
     data class LoadGallery(val queryFingerprint: String) : CameraRuntimeCommand {

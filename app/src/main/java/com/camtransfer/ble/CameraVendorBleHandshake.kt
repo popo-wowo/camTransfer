@@ -32,6 +32,9 @@ class CameraVendorBleHandshake(private val context: Context) {
     private var secureIdentificationNumberAlreadyPaired = false
     private var cameraDeviceName: String? = null
     private var cameraSerialNumber: String? = null
+    private var cameraModelName: String? = null
+    private var cameraFirmwareVersion: String? = null
+    private var advertisedServices: Set<UUID> = emptySet()
     private var preferredWifiNetwork: CameraVendorWifiNetworkConfiguration? = null
 
     var wifiSSID: String? = null
@@ -47,6 +50,14 @@ class CameraVendorBleHandshake(private val context: Context) {
                     if (!connected.isCompleted) connected.complete(Unit)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (CameraVendorBleConnectionLifecyclePolicy.shouldClearLiveConnection(
+                            callbackBelongsToCurrentGatt = gatt === g,
+                            newState = newState,
+                        )
+                    ) {
+                        gatt = null
+                        connectedDevice = null
+                    }
                     if (!connected.isCompleted)
                         connected.completeExceptionally(Exception("GATT连接失败 status=$status"))
                     if (!servicesDiscovered.isCompleted)
@@ -124,6 +135,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         activateTransfer: Boolean = false,
         mode: CameraVendorBleHandshakeMode = CameraVendorBleHandshakeMode.Pairing,
     ): CameraVendorBleProfileType {
+        advertisedServices = scanResult.scanRecord?.serviceUuids.orEmpty().mapTo(linkedSetOf()) { it.uuid }
         val scannedDevice = scanResult.device
         val scannedAddr = scannedDevice.address
         val deviceName = scannedDevice.name ?: ""
@@ -149,6 +161,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         autoConnect: Boolean = false,
         mode: CameraVendorBleHandshakeMode = CameraVendorBleHandshakeMode.Pairing,
     ): CameraVendorBleProfileType {
+        advertisedServices = emptySet()
         return performHandshakeWithDevice(
             device = device,
             advertisedName = device.name ?: "",
@@ -171,6 +184,8 @@ class CameraVendorBleHandshake(private val context: Context) {
         hasWrittenPairingIdentifier = false
         hasPendingHandshakeSummary = false
         secureIdentificationNumberAlreadyPaired = false
+        cameraModelName = null
+        cameraFirmwareVersion = null
 
         connectGatt(device, autoConnect)
         val services = discoverServices()
@@ -326,9 +341,14 @@ class CameraVendorBleHandshake(private val context: Context) {
         )
 
     fun currentGattFacts(): CameraVendorBleGattFacts = CameraVendorBleGattFacts.from(
-        gatt?.services.orEmpty().associate { service ->
+        characteristicsByService = gatt?.services.orEmpty().associate { service ->
             service.uuid to service.characteristics.mapTo(linkedSetOf()) { it.uuid }
         },
+        advertisedServices = advertisedServices,
+        metadata = CameraVendorBleGattMetadata(
+            modelName = cameraModelName,
+            firmwareVersion = cameraFirmwareVersion,
+        ),
     )
 
     fun canCompletePhonePairingConfirmation(): Boolean {
@@ -543,14 +563,15 @@ class CameraVendorBleHandshake(private val context: Context) {
         if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return null
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val bonded = manager.adapter.bondedDevices ?: return null
-        for (dev in bonded) {
-            if (dev.address == scannedAddress) return scannedAddress
-            if (dev.name != null && dev.name == name) {
-                Log.d(TAG, "Resolved bonded address: ${dev.address} for name=$name")
-                return dev.address
-            }
+        val resolved = CameraVendorBondedDeviceSelectionPolicy.resolveAddress(
+            scannedAddress = scannedAddress,
+            scannedName = name,
+            bondedDevices = bonded.map { CameraVendorBondedDeviceIdentity(it.address, it.name) },
+        )
+        if (resolved != null && resolved != scannedAddress) {
+            Log.d(TAG, "Resolved bonded address: $resolved for name=$name")
         }
-        return null
+        return resolved
     }
 
     private suspend fun connectGatt(device: BluetoothDevice, autoConnect: Boolean = false) {
@@ -874,6 +895,10 @@ class CameraVendorBleHandshake(private val context: Context) {
                 } else if (characteristic.uuid == CameraVendorBleProfile.SERIAL_NUMBER_CHAR) {
                     val serial = value.trimmedUtf8()
                     if (serial.isNotBlank()) cameraSerialNumber = serial
+                } else if (characteristic.uuid == CameraVendorBleProfile.MODEL_NUMBER_CHAR) {
+                    cameraModelName = value.trimmedUtf8().takeIf { it.isNotBlank() }
+                } else if (characteristic.uuid == CameraVendorBleProfile.FIRMWARE_VERSION_CHAR) {
+                    cameraFirmwareVersion = value.trimmedUtf8().takeIf { it.isNotBlank() }
                 }
                 Log.d(TAG, "Metadata ${characteristic.uuid.short()}: ${value.trimmedUtf8()}")
             }.onFailure {
@@ -980,6 +1005,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         gatt?.disconnect()
         gatt?.close()
         gatt = null
+        connectedDevice = null
     }
 
     private fun isInsufficientEncryptionError(error: Exception): Boolean {
@@ -1006,5 +1032,30 @@ class CameraVendorBleHandshake(private val context: Context) {
     companion object {
         private val CLIENT_CHARACTERISTIC_CONFIG =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    }
+}
+
+internal object CameraVendorBleConnectionLifecyclePolicy {
+    fun shouldClearLiveConnection(
+        callbackBelongsToCurrentGatt: Boolean,
+        newState: Int,
+    ): Boolean = callbackBelongsToCurrentGatt && newState == BluetoothProfile.STATE_DISCONNECTED
+}
+
+internal data class CameraVendorBondedDeviceIdentity(
+    val address: String,
+    val name: String?,
+)
+
+internal object CameraVendorBondedDeviceSelectionPolicy {
+    fun resolveAddress(
+        scannedAddress: String,
+        scannedName: String,
+        bondedDevices: List<CameraVendorBondedDeviceIdentity>,
+    ): String? {
+        if (bondedDevices.any { it.address == scannedAddress }) return scannedAddress
+        val sameName = bondedDevices.filter { it.name == scannedName }
+        check(sameName.size <= 1) { "多个已配对相机使用相同名称，无法安全选择" }
+        return sameName.singleOrNull()?.address
     }
 }

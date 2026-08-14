@@ -19,14 +19,11 @@ import com.camtransfer.R
 import com.camtransfer.download.MediaStoreDownloadSink
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.RoomRuntimeJournal
-import com.camtransfer.runtime.CameraRuntimeCommand
-import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.DefaultCameraSessionRuntime
 import com.camtransfer.runtime.SessionMutationCoordinator
 import com.camtransfer.media.wifi.VendorWifiCameraSessionFactory
 import com.camtransfer.service.CameraService
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -62,7 +59,18 @@ class CameraRuntimeService : LifecycleService() {
             sink = MediaStoreDownloadSink(applicationContext),
             pairNewCamera = cameraService::pairNewCameraForRuntime,
             confirmPairing = cameraService::confirmPairingForRuntime,
+            cancelPairing = cameraService::cancelPairingForRuntime,
+            connectionPreflight = { cameraID ->
+                val issue = cameraService.registrationConsistencyIssue()
+                val selected = cameraService.rememberedPairing()
+                if (selected?.cameraId != cameraID) {
+                    throw IllegalStateException("selected paired camera record disappeared during connection")
+                }
+                if (issue != null) throw com.camtransfer.service.CameraPairingIssueException(issue)
+            },
+            resetPairingAction = cameraService::resetConnectionForFreshPairing,
         )
+        cameraService.setTransportLossListener(runtime::notifyTransportLost)
         lifecycleScope.launch {
             runtime.snapshot.collectLatest(::applySnapshot)
         }
@@ -90,13 +98,10 @@ class CameraRuntimeService : LifecycleService() {
         when (intent?.action) {
             ACTION_ENSURE_STARTED -> showForegroundNotification("正在准备相机会话")
             ACTION_DISCONNECT -> lifecycleScope.launch {
-                runtime.send(
-                    CameraRuntimeCommandEnvelope(
-                        commandID = UUID.randomUUID(),
-                        idempotencyKey = "notification-disconnect",
-                        payloadFingerprint = "notification-disconnect",
-                        command = CameraRuntimeCommand.Disconnect("notification-action"),
-                    ),
+                CameraRuntimeServiceDisconnect.execute(
+                    runtime = runtime,
+                    source = "notification",
+                    reason = "notification-action",
                 )
             }
             ACTION_STOP_IF_IDLE -> applySnapshot(runtime.snapshot.value)
@@ -110,14 +115,13 @@ class CameraRuntimeService : LifecycleService() {
         if (::runtime.isInitialized) {
             runBlocking(Dispatchers.IO) {
                 runCatching {
-                    if (runtime.snapshot.value.session !is com.camtransfer.runtime.CameraSessionState.Idle) {
-                        runtime.send(
-                            CameraRuntimeCommandEnvelope(
-                                commandID = UUID.randomUUID(),
-                                idempotencyKey = "service-destroy-disconnect",
-                                payloadFingerprint = "service-destroy",
-                                command = CameraRuntimeCommand.Disconnect("service-destroy"),
-                            ),
+                    if (runtime.snapshot.value.session !is com.camtransfer.runtime.CameraSessionState.Idle ||
+                        runtime.snapshot.value.pairing != com.camtransfer.runtime.CameraPairingState.IDLE
+                    ) {
+                        CameraRuntimeServiceDisconnect.execute(
+                            runtime = runtime,
+                            source = "service-destroy",
+                            reason = "service-destroy",
                         )
                     }
                 }
@@ -131,7 +135,7 @@ class CameraRuntimeService : LifecycleService() {
     private fun applySnapshot(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot) {
         val decision = CameraRuntimeServicePolicy.decide(snapshot, boundClients > 0)
         if (decision.foregroundRequired) {
-            showForegroundNotification(notificationText(snapshot))
+            showForegroundNotification(CameraRuntimeNotificationPolicy.text(snapshot))
         } else if (foreground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             foreground = false
@@ -161,13 +165,6 @@ class CameraRuntimeService : LifecycleService() {
             startForeground(NOTIFICATION_ID, notification)
         }
         foreground = true
-    }
-
-    private fun notificationText(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot): String = when {
-        snapshot.download.ownsExclusiveMediaLane -> "正在从相机下载文件"
-        snapshot.session is com.camtransfer.runtime.CameraSessionState.Connecting -> "正在连接相机"
-        snapshot.session is com.camtransfer.runtime.CameraSessionState.Disconnecting -> "正在安全断开相机"
-        else -> "相机已连接，后台保持媒体会话"
     }
 
     private fun acquireLocks() {

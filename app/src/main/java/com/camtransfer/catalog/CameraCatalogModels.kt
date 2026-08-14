@@ -17,4 +17,9 @@ data class CameraCatalogCandidate(
 data class CameraGallerySnapshot(
     val identity: CameraCatalogIdentity,
     val media: List<CameraMediaReference>,
+    val resolvedMetadataCount: Int = 0,
+    val totalHandles: Int = media.size,
+    val failedMetadataCount: Int = 0,
+    val metadataComplete: Boolean = resolvedMetadataCount + failedMetadataCount >= totalHandles,
+    val snapshotRevision: Int = 0,
 )

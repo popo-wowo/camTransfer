@@ -144,7 +144,11 @@ fun ConnectScreen(
                     },
                 )
             }
-            if (ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(activeStep)) {
+            if (ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(
+                    activeStep,
+                    hasRememberedPairing = selectedCamera != null,
+                )
+            ) {
                 BluetoothPairingStepCards()
             }
             if (showLiveGuidance && selectedCamera == null) {
@@ -290,6 +294,11 @@ internal object ConnectionPairedPrimaryActionPolicy {
         }
 }
 
+internal object ConnectionCancelActionPolicy {
+    fun label(state: ConnectionState): String =
+        if (state == ConnectionState.CATALOG_LOADING) "取消读取相册" else "取消连接"
+}
+
 internal object ConnectionUiLayoutPolicy {
     fun actionsBeforeGuidance(state: ConnectionState): Boolean =
         false
@@ -297,10 +306,14 @@ internal object ConnectionUiLayoutPolicy {
     fun shouldShowPairingPreparation(state: ConnectionState): Boolean =
         state == ConnectionState.IDLE
 
-    fun shouldShowBluetoothPairingSteps(step: CameraConnectionStep?): Boolean =
+    fun shouldShowBluetoothPairingSteps(
+        step: CameraConnectionStep?,
+        hasRememberedPairing: Boolean,
+    ): Boolean = !hasRememberedPairing && (
         step == CameraConnectionStep.BleScan ||
             step == CameraConnectionStep.BleHandshake ||
             step == CameraConnectionStep.PairingConfirmation
+        )
 
     fun shouldShowLiveGuidance(
         state: ConnectionState,
@@ -416,6 +429,8 @@ internal object ConnectionCameraIdentityPolicy {
                 state == ConnectionState.CONNECTING_BLE ||
                 state == ConnectionState.CONNECTING_WIFI ||
                 state == ConnectionState.CONNECTING_PTP ||
+                state == ConnectionState.TRANSPORT_READY ||
+                state == ConnectionState.CATALOG_LOADING ||
                 activeStep == CameraConnectionStep.BleScan ||
                 activeStep == CameraConnectionStep.BleHandshake ||
                 activeStep == CameraConnectionStep.ReconnectPairedBle ||
@@ -1109,6 +1124,8 @@ internal object ConnectionLiveGuidancePolicy {
             ConnectionState.PAIRED -> CameraConnectionStep.SavePairing
             ConnectionState.CONNECTING_WIFI -> CameraConnectionStep.JoinCameraWifi
             ConnectionState.CONNECTING_PTP -> CameraConnectionStep.ConnectPtp
+            ConnectionState.TRANSPORT_READY,
+            ConnectionState.CATALOG_LOADING,
             ConnectionState.CONNECTED -> CameraConnectionStep.ConfirmGalleryMode
             ConnectionState.ERROR -> CameraConnectionStep.EnvironmentCheck
         }
@@ -1521,7 +1538,7 @@ private fun ConnectionActions(
                     contentColor = CamTransferColors.Card,
                     onClick = {
                         when (ConnectionFailureActionPolicy.primaryAction(issue)) {
-                            CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
+                            CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()
                             CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
                             CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
                             CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
@@ -1573,7 +1590,7 @@ private fun ConnectionActions(
                                     CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
                                     CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
                                     CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
-                                    CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.confirmPairingModeAndConnect()
+                                    CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()
                                     CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
                                     CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
                                     CameraConnectionAction.OpenSystemBluetoothSettings -> {
@@ -1588,7 +1605,7 @@ private fun ConnectionActions(
             }
             else -> {
                 PrimaryAction(
-                    label = "取消连接",
+                    label = ConnectionCancelActionPolicy.label(state),
                     containerColor = CamTransferColors.Accent,
                     contentColor = CamTransferColors.Card,
                     onClick = { viewModel.disconnect() },

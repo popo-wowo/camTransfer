@@ -1,6 +1,7 @@
 package com.camtransfer.media
 
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.model.CameraFileFormatHint
 import java.util.UUID
 
 data class CameraMediaCapabilities(
@@ -59,6 +60,8 @@ data class CameraMediaLocator(
 data class CameraMediaReference(
     val identity: CameraMediaIdentity,
     val locator: CameraMediaLocator,
+    val formatHints: Set<CameraFileFormatHint> = emptySet(),
+    val metadataResolved: Boolean = true,
 )
 
 data class CameraCatalogQuery(
@@ -75,4 +78,7 @@ data class CameraCatalogSnapshot(
 data class CameraObjectDetails(
     val filename: String,
     val size: Long,
+    val format: Int? = null,
+    val captureDate: String? = null,
+    val formatHints: Set<CameraFileFormatHint> = emptySet(),
 )

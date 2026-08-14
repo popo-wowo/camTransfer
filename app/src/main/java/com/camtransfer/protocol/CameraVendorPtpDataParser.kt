@@ -5,6 +5,65 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object CameraVendorPtpDataParser {
+    fun parseSpecifiedObjectHandles(
+        data: ByteArray,
+        expectedCount: Int? = null,
+    ): List<Int> {
+        if (data.isEmpty()) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.EMPTY_PAYLOAD,
+                "D621 payload is empty",
+            )
+        }
+        if (data.size < 4) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.TRUNCATED_PAYLOAD,
+                "D621 payload is shorter than the uint32 declared count",
+            )
+        }
+        val declaredCount = uint32(data, 0)
+        if (declaredCount < 0) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.INVALID_DECLARED_COUNT,
+                "D621 declared count is negative: $declaredCount",
+            )
+        }
+        if (expectedCount != null && declaredCount != expectedCount) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.DECLARED_COUNT_MISMATCH,
+                "D621 declared count=$declaredCount differs from D620 count=$expectedCount",
+            )
+        }
+        val expectedBytes = 4L + declaredCount.toLong() * 4L
+        if (expectedBytes > Int.MAX_VALUE || data.size != expectedBytes.toInt()) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.TRUNCATED_PAYLOAD,
+                "D621 payload bytes=${data.size} expected=$expectedBytes",
+            )
+        }
+        val handles = buildList(declaredCount) {
+            repeat(declaredCount) { index -> add(uint32(data, 4 + index * 4)) }
+        }
+        if (handles.toSet().size != handles.size) {
+            throw CameraVendorSpecifiedObjectHandlesParseException(
+                CameraVendorSpecifiedObjectHandlesFailureKind.DUPLICATE_HANDLE,
+                "D621 payload contains duplicate object handles",
+            )
+        }
+        return handles
+    }
+
+    fun parseSpecifiedObjectCount(data: ByteArray): Int {
+        if (data.size != 4) {
+            throw CameraVendorSpecifiedObjectCountParseException(
+                "D620 payload must contain exactly one uint32, bytes=${data.size}",
+            )
+        }
+        return uint32(data, 0).also { count ->
+            require(count >= 0) { "D620 declared count is negative: $count" }
+        }
+    }
+
     fun emptySearchModeAllPayload(): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()
 
@@ -530,6 +589,21 @@ object CameraVendorPtpDataParser {
     private fun isPlausibleImageCount(count: Int): Boolean =
         count in 1..100_000
 }
+
+enum class CameraVendorSpecifiedObjectHandlesFailureKind {
+    EMPTY_PAYLOAD,
+    TRUNCATED_PAYLOAD,
+    INVALID_DECLARED_COUNT,
+    DECLARED_COUNT_MISMATCH,
+    DUPLICATE_HANDLE,
+}
+
+class CameraVendorSpecifiedObjectHandlesParseException(
+    val kind: CameraVendorSpecifiedObjectHandlesFailureKind,
+    message: String,
+) : IllegalArgumentException(message)
+
+class CameraVendorSpecifiedObjectCountParseException(message: String) : IllegalArgumentException(message)
 
 data class CameraVendorObjectCountByDate(
     val dateValue: String,

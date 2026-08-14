@@ -8,9 +8,11 @@ import android.os.SystemClock
 import android.util.Log
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
+import com.camtransfer.ble.CameraVendorBleSessionReusePolicy
 import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.ble.CameraVendorConnectedDeviceNameStore
 import com.camtransfer.media.wifi.VendorWifiProductionConnectionPrimitives
+import com.camtransfer.media.wifi.VendorWifiRuntimeHandshakeLease
 import com.camtransfer.protocol.CameraVendorPtpIdentityPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
@@ -27,6 +29,7 @@ class CameraService(private val context: Context) {
 
     private val scanner = CameraVendorBleScanner(context)
     private var handshake: CameraVendorBleHandshake? = null
+    private var handshakeUpdatedAtMs: Long = 0L
     private val wifiConnector = WifiConnector(context)
     private val pairingStore = CameraVendorPairedCameraStore(context)
     private val transferPrefs = context.getSharedPreferences("camtransfer.transfer", Context.MODE_PRIVATE)
@@ -154,18 +157,28 @@ class CameraService(private val context: Context) {
 
     internal suspend fun confirmPairingForRuntime(): String {
         confirmPairing()
-        val cameraID = requireNotNull(rememberedPairing()?.cameraId) {
+        return requireNotNull(rememberedPairing()?.cameraId) {
             "paired camera identity was not persisted"
         }
+    }
+
+    internal fun cancelPairingForRuntime() {
         handshake?.disconnect()
         clearHandshake()
-        return cameraID
+    }
+
+    internal fun setTransportLossListener(listener: (Long) -> Unit) {
+        wifiConnector.setTransportEventListener { event ->
+            when (event) {
+                is com.camtransfer.wifi.WifiTransportEvent.Lost -> listener(event.networkHandle)
+            }
+        }
     }
 
     internal fun productionConnectionPrimitives(): VendorWifiProductionConnectionPrimitives =
         VendorWifiProductionConnectionPrimitives(
             scanner = scanner,
-            handshake = CameraVendorBleHandshake(context),
+            handshakeLease = ::runtimeHandshake,
             wifiConnector = wifiConnector,
             connection = connection,
             gallerySource = gallerySource,
@@ -203,10 +216,56 @@ class CameraService(private val context: Context) {
 
     private fun publishHandshake(hs: CameraVendorBleHandshake) {
         handshake = hs
+        handshakeUpdatedAtMs = SystemClock.elapsedRealtime()
     }
 
     private fun clearHandshake() {
         handshake = null
+        handshakeUpdatedAtMs = 0L
+    }
+
+    internal fun runtimeHandshakeAgeMs(): Long =
+        if (handshakeUpdatedAtMs == 0L) Long.MAX_VALUE
+        else (SystemClock.elapsedRealtime() - handshakeUpdatedAtMs).coerceAtLeast(0L)
+
+    private fun runtimeHandshake(cameraID: String): VendorWifiRuntimeHandshakeLease {
+        val existing = handshake
+        val canReuse = existing != null && canReuseRuntimeHandshake(cameraID, existing)
+        if (canReuse) {
+            DiagnosticLog.append(context, TAG, "Runtime reusing validated pairing BLE handshake cameraId=$cameraID")
+            handshake = null
+            handshakeUpdatedAtMs = 0L
+            return VendorWifiRuntimeHandshakeLease(existing, reusable = true)
+        }
+        if (existing != null) {
+            DiagnosticLog.append(context, TAG, "Runtime rejected cached BLE handshake; reconnect required cameraId=$cameraID")
+            existing.disconnect()
+            clearHandshake()
+        }
+        return VendorWifiRuntimeHandshakeLease(CameraVendorBleHandshake(context), reusable = false)
+    }
+
+    private fun canReuseRuntimeHandshake(cameraID: String, candidate: CameraVendorBleHandshake): Boolean {
+        val remembered = pairingStore.load(cameraID) ?: return false
+        val identityMatches = CameraVendorCameraIdentityPolicy.matches(
+            remembered = remembered,
+            candidateCameraId = CameraVendorCameraIdentityPolicy.cameraId(
+                serialNumber = candidate.cameraSerial(),
+                deviceName = candidate.cameraName(),
+                bluetoothAddress = candidate.bluetoothAddress(),
+                wifiSsid = candidate.referenceAppWifiConfigurations().firstOrNull()?.ssid,
+            ),
+            candidateSerialNumber = candidate.cameraSerial(),
+            candidateDeviceName = candidate.cameraName(),
+            candidateBluetoothAddress = candidate.bluetoothAddress(),
+        )
+        return CameraVendorBleSessionReusePolicy.canReuseForTransferActivation(
+            hasLiveGatt = candidate.hasLiveGattConnection(),
+            hasRequiredTransferCharacteristics = candidate.hasRequiredTransferActivationCharacteristics(),
+            rememberedCameraMatches = identityMatches,
+            hasCompletedCameraAck = candidate.hasCompletedCameraPairingAck(),
+            ageMs = runtimeHandshakeAgeMs(),
+        )
     }
 
     private fun rememberedRecordFor(hs: CameraVendorBleHandshake): CameraVendorPairedCameraRecord {

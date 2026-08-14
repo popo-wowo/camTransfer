@@ -5,6 +5,8 @@ import android.os.SystemClock
 import android.util.Log
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.TransferDownloadMode
+import com.camtransfer.media.CameraPreviewPayloadValidator
+import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.service.DiagnosticLog
 import kotlinx.coroutines.flow.flow
 import java.io.OutputStream
@@ -259,8 +261,8 @@ class PtpCommands(
                 )
             val raw = readPreviewImageByPartialObjects(handle, previewSize)
             val image = CameraVendorPtpDataParser.imageData(raw)
-            if (!CameraVendorPtpDataParser.isLikelyImageData(image)) {
-                throw IllegalStateException("Preview image is not image data handle=$handle bytes=${raw.size} head=${image.headHex()}")
+            if (CameraPreviewPayloadValidator.kindOf(image) == null) {
+                throw IllegalStateException("Preview image payload is incomplete or unsupported handle=$handle bytes=${raw.size} head=${image.headHex()}")
             }
             if (CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(image)) {
                 val validationFailure = CameraVendorPreviewImageReadPolicy.validationFailure(image)
@@ -287,6 +289,7 @@ class PtpCommands(
             }.onFailure {
                 Log.d(TAG, "Preview mode reset failed: ${it.message}")
                 diagnostic("Preview mode reset failed handle=$handle error=${it.message}")
+                if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
             }
         }
     }
@@ -375,6 +378,8 @@ class PtpCommands(
                     diagnostic(message)
                 }.onFailure {
                     Log.d(TAG, "Reset download mode failed: ${it.message}")
+                    diagnostic("Download mode reset failed handle=$handle mode=${downloadMode.name.lowercase()} error=${it.message}")
+                    if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
                 }
             }
         }
@@ -428,6 +433,8 @@ class PtpCommands(
                     diagnostic(message)
                 }.onFailure {
                     Log.d(TAG, "Reset download mode failed: ${it.message}")
+                    diagnostic("Download stream mode reset failed handle=$handle mode=${downloadMode.name.lowercase()} error=${it.message}")
+                    if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
                 }
             }
         }

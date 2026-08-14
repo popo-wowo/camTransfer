@@ -10,7 +10,10 @@ value class CameraConnectionPlanID(val value: String) {
 @JvmInline
 value class PairingStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "pairing strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = PairingStrategyID("unsupported") }
+    companion object {
+        val VERIFIED_IMAGE_TRANSFER = PairingStrategyID("verified-image-transfer")
+        val UNSUPPORTED = PairingStrategyID("unsupported")
+    }
 }
 
 enum class BleEndpointStrategyID {
@@ -21,13 +24,22 @@ enum class BleEndpointStrategyID {
 @JvmInline
 value class ActivationStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "activation strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = ActivationStrategyID("unsupported") }
+    companion object {
+        val LEGACY_IMAGE_TRANSFER = ActivationStrategyID("legacy-image-transfer")
+        val MODERN_IMAGE_TRANSFER = ActivationStrategyID("modern-image-transfer")
+        val UNSUPPORTED = ActivationStrategyID("unsupported")
+    }
 }
 
 @JvmInline
 value class PtpInitStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "PTP INIT strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = PtpInitStrategyID("unsupported") }
+    companion object {
+        val VERIFIED_LEGACY_SEQUENCE = PtpInitStrategyID("current-baseline-sequence")
+        val VERIFIED_LEGACY_CLIENT_IP = PtpInitStrategyID("current-baseline-client-ip")
+        val VERIFIED_LEGACY_ZERO_IP = PtpInitStrategyID("current-baseline-zero-ip")
+        val UNSUPPORTED = PtpInitStrategyID("unsupported")
+    }
 }
 
 @JvmInline
@@ -53,7 +65,14 @@ value class GalleryBootstrapStrategyID(val value: String) {
 @JvmInline
 value class InitialCatalogStrategyID(val value: String) {
     init { require(value.isNotBlank()) { "initial catalog strategy ID must not be blank" } }
-    companion object { val UNSUPPORTED = InitialCatalogStrategyID("unsupported") }
+    companion object {
+        val VENDOR_SPECIFIED_HANDLES = InitialCatalogStrategyID("vendor-specified-handles")
+        val VENDOR_SPECIFIED_HANDLES_CLIENT_IP_INIT =
+            InitialCatalogStrategyID("vendor-specified-handles-client-ip-init")
+        val VENDOR_SPECIFIED_HANDLES_ZERO_IP_INIT =
+            InitialCatalogStrategyID("vendor-specified-handles-zero-ip-init")
+        val UNSUPPORTED = InitialCatalogStrategyID("unsupported")
+    }
 }
 
 data class CameraConnectionRetryPolicy(
@@ -139,12 +158,12 @@ data class CameraConnectionStrategies(
 
     companion object {
         fun baseline() = CameraConnectionStrategies(
-            pairing = PairingStrategyID("current-baseline"),
-            activation = ActivationStrategyID("current-baseline"),
-            ptpInit = PtpInitStrategyID("current-baseline-sequence"),
+            pairing = PairingStrategyID.VERIFIED_IMAGE_TRANSFER,
+            activation = ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
+            ptpInit = PtpInitStrategyID.VERIFIED_LEGACY_SEQUENCE,
             negotiation = SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
             galleryBootstrap = GalleryBootstrapStrategyID.CURRENT_BASELINE,
-            initialCatalog = InitialCatalogStrategyID("current-baseline"),
+            initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
             retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
         )
 

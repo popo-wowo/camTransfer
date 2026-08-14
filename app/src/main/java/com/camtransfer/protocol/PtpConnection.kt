@@ -375,7 +375,7 @@ class PtpConnection {
         val specifiedObjectCountData = traceGalleryStartupStep("D620-specified-object-count") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
         }
-        specifiedObjectCount = specifiedObjectCountData.uint32OrNull()
+        specifiedObjectCount = CameraVendorPtpDataParser.parseSpecifiedObjectCount(specifiedObjectCountData)
         Log.d(
             TAG,
             "SpecifiedObjectCount expected=${specifiedObjectCount ?: "unknown"} " +
@@ -384,21 +384,28 @@ class PtpConnection {
         val specifiedObjectHandlesData = traceGalleryStartupStep("D621-specified-object-handles") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
         }
-        specifiedObjectHandles = CameraVendorPtpDataParser.uint32Array(
-            specifiedObjectHandlesData
+        val validatedHandles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(
+            data = specifiedObjectHandlesData,
+            expectedCount = specifiedObjectCount,
         )
         Log.d(
             TAG,
             "SpecifiedObjectHandles " +
                 CameraVendorGalleryDiagnosticPolicy.handleSummary(
-                    handles = specifiedObjectHandles,
+                    handles = validatedHandles,
                     expectedCount = specifiedObjectCount,
                 ) + " bytes=${specifiedObjectHandlesData.size} head=${specifiedObjectHandlesData.headHex()}",
         )
+        specifiedObjectHandles = validatedHandles
+        CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
+            handles = validatedHandles,
+            expectedHandleCount = specifiedObjectCount,
+            countsByDate = specifiedObjectCountsByDate,
+        )
         specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask +
             (CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask() to specifiedObjectHandles)
-        traceGalleryStartupStep("D604-expanded-still-HEIF-RAW") {
-            readExpandedStillSpecifiedHandlesForOfficialStartup()
+        traceGalleryStartupStep("D604-format-hints-JPG-HEIF-RAW") {
+            readFormatHintSpecifiedHandlesForOfficialStartup()
         }
         Log.d(
             TAG,
@@ -495,9 +502,10 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readExpandedStillSpecifiedHandlesForOfficialStartup() {
-        for (mask in CameraVendorOfficialGalleryStartupPolicy.expandedStillFormatMasks()) {
+    private suspend fun readFormatHintSpecifiedHandlesForOfficialStartup() {
+        for (mask in CameraVendorOfficialGalleryStartupPolicy.formatHintMasks()) {
             val label = when (mask) {
+                CameraVendorSearchMode.FORMAT_JPEG -> "JPG"
                 CameraVendorSearchMode.FORMAT_HEIF -> "HEIF"
                 CameraVendorSearchMode.FORMAT_RAW -> "RAW"
                 else -> "0x${mask.toString(16)}"
@@ -568,9 +576,9 @@ class PtpConnection {
         )
         val groups = CameraVendorPtpDataParser.objectCountsByDate(groupsData)
         val countData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
-        val count = countData.uint32OrNull()
+        val count = CameraVendorPtpDataParser.parseSpecifiedObjectCount(countData)
         val handlesData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
-        val handles = CameraVendorPtpDataParser.uint32Array(handlesData)
+        val handles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(handlesData, count)
         specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask + (mask to handles)
         Log.d(
             TAG,

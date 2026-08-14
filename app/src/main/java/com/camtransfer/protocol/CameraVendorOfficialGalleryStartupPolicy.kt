@@ -25,6 +25,13 @@ object CameraVendorOfficialGalleryStartupPolicy {
             CameraVendorSearchMode.FORMAT_RAW,
         )
 
+    fun formatHintMasks(): List<Int> =
+        listOf(
+            CameraVendorSearchMode.FORMAT_JPEG,
+            CameraVendorSearchMode.FORMAT_HEIF,
+            CameraVendorSearchMode.FORMAT_RAW,
+        )
+
     fun shouldReadCurrentObjectHandleSnapshotDuringBlockingStartup(): Boolean = false
 
     fun connectionStageOperations(): List<CameraVendorOfficialGalleryStartupOperation> =
