@@ -16,6 +16,8 @@ import com.camtransfer.media.wifi.VendorWifiRuntimeHandshakeLease
 import com.camtransfer.protocol.CameraVendorPtpIdentityPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraWifiTransportBinding
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.service.pairing.CameraPairingService
 import com.camtransfer.service.CameraConnectionIssue
@@ -36,6 +38,7 @@ class CameraService(private val context: Context) {
     private val connection = PtpConnection()
     private val commands by lazy { PtpCommands(connection, context) }
     private val gallerySource by lazy { PtpCameraGallerySource(context, connection, commands) }
+    private var onTransportBinding: (CameraWifiTransportBinding) -> Unit = {}
     private val pairingService by lazy {
         CameraPairingService(
             context = context,
@@ -172,12 +175,20 @@ class CameraService(private val context: Context) {
         clearHandshake()
     }
 
-    internal fun setTransportLossListener(listener: (Long) -> Unit) {
+    internal fun setTransportLossListener(listener: (CameraWifiTransportBinding) -> Unit) {
         wifiConnector.setTransportEventListener { event ->
             when (event) {
-                is com.camtransfer.wifi.WifiTransportEvent.Lost -> listener(event.networkHandle)
+                is com.camtransfer.wifi.WifiTransportEvent.Lost -> listener(event.binding)
             }
         }
+    }
+
+    internal fun setTransportBindingListener(listener: (CameraWifiTransportBinding) -> Unit) {
+        onTransportBinding = listener
+    }
+
+    internal fun bindTransportSession(identity: CameraSessionIdentity) {
+        wifiConnector.bindTransportSession(identity)?.let(onTransportBinding)
     }
 
     internal fun productionConnectionPrimitives(): VendorWifiProductionConnectionPrimitives =
@@ -194,6 +205,7 @@ class CameraService(private val context: Context) {
                     .adapter.getRemoteDevice(address)
             },
             preferCompressedDownloads = ::preferCompressedDownloads,
+            bindTransportSession = ::bindTransportSession,
         )
 
     private fun cameraVendorPtpClientName(): String {

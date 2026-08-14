@@ -254,6 +254,7 @@ class DefaultCameraSessionRuntime(
         ) : Message
         data class TransportLost(
             val identity: CameraSessionIdentity?,
+            val wifiBinding: CameraWifiTransportBinding? = null,
             val detail: String,
             val transport: CameraTransportFailureContext?,
             val originalCause: Throwable?,
@@ -354,6 +355,7 @@ class DefaultCameraSessionRuntime(
     private var downloadGalleryRejectedCount = 0
     @Volatile
     private var activeConnectionTask: Deferred<String>? = null
+    private val wifiTransportBinding = AtomicReference<CameraWifiTransportBinding?>(null)
 
     init {
         mutation.installChildrenOwner(this)
@@ -383,22 +385,26 @@ class DefaultCameraSessionRuntime(
         cancelPairing()
     }
 
-    override fun notifyTransportLost(networkHandle: Long) {
-        val identity = mutation.currentSession()?.identity
+    override fun bindWifiTransport(binding: CameraWifiTransportBinding) {
+        if (mutation.currentSession()?.identity == binding.identity) {
+            wifiTransportBinding.set(binding)
+        }
+    }
+
+    override fun notifyTransportLost(binding: CameraWifiTransportBinding) {
         mailbox.trySend(
             Message.TransportLost(
-                identity = identity,
+                identity = binding.identity,
+                wifiBinding = binding,
                 detail = "Camera Wi-Fi transport was lost",
-                transport = identity?.let {
-                    CameraTransportFailureContext(
-                        sessionID = it.sessionID,
-                        generation = it.generation,
-                        commandID = null,
-                        operation = "WIFI_NETWORK",
-                        causeKind = "WIFI_NETWORK_LOST",
-                        causeClass = "WifiNetworkLost",
-                    )
-                },
+                transport = CameraTransportFailureContext(
+                    sessionID = binding.identity.sessionID,
+                    generation = binding.identity.generation,
+                    commandID = null,
+                    operation = "WIFI_NETWORK",
+                    causeKind = "WIFI_NETWORK_LOST",
+                    causeClass = "WifiNetworkLost",
+                ),
                 originalCause = null,
             ),
         )
@@ -701,10 +707,15 @@ class DefaultCameraSessionRuntime(
 
     private suspend fun handleTransportLost(message: Message.TransportLost) {
         val identity = message.identity
+        if (message.wifiBinding != null && wifiTransportBinding.get() != message.wifiBinding) {
+            message.failurePublished?.complete(Unit)
+            return
+        }
         if (identity == null || mutation.currentSession()?.identity != identity) {
             message.failurePublished?.complete(Unit)
             return
         }
+        if (message.wifiBinding != null) wifiTransportBinding.compareAndSet(message.wifiBinding, null)
         try {
             mutation.terminateTransportLoss(identity, "transport-lost") {
                 requestConnectionCancellation()
@@ -1083,7 +1094,7 @@ class DefaultCameraSessionRuntime(
             completionPolicy = submission.completionPolicy,
             recovery = false,
             reloadGalleryAfterCompletion = false,
-            previousGallery = null,
+            previousGallery = gallery.identity,
             onFinished = { releaseDownloadAccess(session, access) },
         ) { onAccepted ->
             downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
@@ -1579,6 +1590,7 @@ class DefaultCameraSessionRuntime(
 
     private suspend fun disconnect(command: CameraRuntimeCommand.Disconnect): String {
         requestConnectionCancellation()
+        wifiTransportBinding.set(null)
         cancelMetadataExpansion()
         val current = mutation.currentSession()?.identity
         if (current == null) {
@@ -1599,6 +1611,7 @@ class DefaultCameraSessionRuntime(
 
     private suspend fun resetPairing(): String {
         requestConnectionCancellation()
+        wifiTransportBinding.set(null)
         cancelMetadataExpansion()
         val current = mutation.currentSession()?.identity
         if (current != null) {
@@ -1611,6 +1624,7 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun prepareForNewConnection(reason: String) {
+        wifiTransportBinding.set(null)
         val current = mutation.currentSession()?.identity ?: return
         cancelMetadataExpansion()
         publish(CameraRuntimeEvent.Disconnecting(current))

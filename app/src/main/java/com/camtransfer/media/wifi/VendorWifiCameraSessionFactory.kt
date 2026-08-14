@@ -8,6 +8,7 @@ import com.camtransfer.media.CameraMediaCapabilities
 import com.camtransfer.protocol.PtpConnection
 import com.camtransfer.runtime.CameraConnectionOrchestratorContract
 import com.camtransfer.runtime.CameraSessionFactory
+import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionOpenContext
 import com.camtransfer.runtime.connection.CameraCompatibilityEvidenceTier
 import com.camtransfer.runtime.connection.CameraCompatibilityFacts
@@ -63,6 +64,7 @@ internal data class VendorWifiProductionConnectionPrimitives(
     val ptpClientName: () -> String,
     val directBluetoothDevice: (String) -> android.bluetooth.BluetoothDevice,
     val preferCompressedDownloads: () -> Boolean,
+    val bindTransportSession: (CameraSessionIdentity) -> Unit,
 )
 
 internal class VendorWifiCameraSessionFactory(
@@ -99,6 +101,7 @@ internal class VendorWifiCameraSessionFactory(
                         )
                     },
                     mediaSession = { identity, connection, initialCatalogStrategy, acquired ->
+                        primitives.bindTransportSession(identity)
                         val port = PtpVendorWifiMediaPort(
                             connection = connection,
                             gallerySource = primitives.gallerySource,

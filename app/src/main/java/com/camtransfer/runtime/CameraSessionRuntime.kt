@@ -33,6 +33,11 @@ sealed interface CameraRuntimeCommandResult {
     ) : CameraRuntimeCommandResult
 }
 
+data class CameraWifiTransportBinding(
+    val identity: CameraSessionIdentity,
+    val networkHandle: Long,
+)
+
 interface CameraSessionRuntime : Closeable {
     val snapshot: StateFlow<CameraRuntimeSnapshot>
     val galleryPresentation: StateFlow<CameraGalleryPresentation>
@@ -42,7 +47,8 @@ interface CameraSessionRuntime : Closeable {
     val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?>
         get() = EmptyNavigationEffectFlow
     fun requestConnectionCancellation()
-    fun notifyTransportLost(networkHandle: Long)
+    fun bindWifiTransport(binding: CameraWifiTransportBinding)
+    fun notifyTransportLost(binding: CameraWifiTransportBinding)
     suspend fun setAppForeground(isForeground: Boolean) = Unit
     suspend fun prepareForServiceDestruction(stopCause: String) = Unit
     suspend fun acknowledgeNavigationEffect(effectID: Long) = Unit

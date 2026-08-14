@@ -13,6 +13,8 @@ import android.os.SystemClock
 import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.WifiManager
 import android.util.Log
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraWifiTransportBinding
 import com.camtransfer.service.DiagnosticLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -35,6 +37,7 @@ class WifiConnector(
 
     private var network: Network? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var callbackState: WifiNetworkCallbackState? = null
     private var exactRequestProvenance = false
 
     val connectedNetwork: Network? get() = network
@@ -136,6 +139,7 @@ class WifiConnector(
         val deferred = CompletableDeferred<Network>()
         val linkPropertiesReady = CompletableDeferred<Unit>()
         val callbackState = WifiNetworkCallbackState()
+        this.callbackState = callbackState
         val requestStartMs = SystemClock.elapsedRealtime()
 
         fun elapsedMs(): Long = SystemClock.elapsedRealtime() - requestStartMs
@@ -317,7 +321,13 @@ class WifiConnector(
         }
         cm.bindProcessToNetwork(null)
         network = null
+        callbackState = null
         exactRequestProvenance = false
+    }
+
+    fun bindTransportSession(identity: CameraSessionIdentity): CameraWifiTransportBinding? {
+        val handle = network?.networkHandle ?: return null
+        return callbackState?.bindTransport(identity, handle)
     }
 
     internal fun recordConnectionDiagnostic(message: String, error: Throwable? = null) {
@@ -335,11 +345,12 @@ class WifiConnector(
 }
 
 sealed interface WifiTransportEvent {
-    data class Lost(val networkHandle: Long) : WifiTransportEvent
+    data class Lost(val binding: CameraWifiTransportBinding) : WifiTransportEvent
 }
 
 internal class WifiNetworkCallbackState {
     private var currentNetworkHandle: Long? = null
+    private var transportBinding: CameraWifiTransportBinding? = null
     private val networkHandlesWithCameraRoute = mutableSetOf<Long>()
 
     fun onAvailable(networkHandle: Long): Boolean {
@@ -357,7 +368,17 @@ internal class WifiNetworkCallbackState {
         networkHandlesWithCameraRoute -= networkHandle
         if (currentNetworkHandle != networkHandle) return null
         currentNetworkHandle = null
-        return WifiTransportEvent.Lost(networkHandle)
+        val binding = transportBinding?.takeIf { it.networkHandle == networkHandle } ?: return null
+        transportBinding = null
+        return WifiTransportEvent.Lost(binding)
+    }
+
+    fun bindTransport(
+        identity: CameraSessionIdentity,
+        networkHandle: Long,
+    ): CameraWifiTransportBinding? {
+        if (currentNetworkHandle != networkHandle) return null
+        return CameraWifiTransportBinding(identity, networkHandle).also { transportBinding = it }
     }
 
     fun hasCurrentNetwork(): Boolean = currentNetworkHandle != null

@@ -76,6 +76,7 @@ class CameraRuntimeService : LifecycleService() {
             },
             resetPairingAction = cameraService::resetConnectionForFreshPairing,
         )
+        cameraService.setTransportBindingListener(runtime::bindWifiTransport)
         cameraService.setTransportLossListener(runtime::notifyTransportLost)
         telemetry.emitSafely(
             CameraRuntimeLogEvent.service(
