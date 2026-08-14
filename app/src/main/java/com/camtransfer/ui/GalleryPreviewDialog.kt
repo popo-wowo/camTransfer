@@ -1,10 +1,6 @@
 package com.camtransfer.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -94,9 +90,6 @@ import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
 import com.camtransfer.viewmodel.BrowseViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.hypot
@@ -109,7 +102,7 @@ internal fun PhotoPreviewDialog(
     initialIndex: Int,
     downloadStates: Map<Int, TransferState>,
     selectedHandles: Set<Int>,
-    previewImages: Map<Int, ByteArray>,
+    previewImages: Map<Int, Bitmap>,
     preferCompressedDownloads: Boolean,
     canChangeTransferMode: Boolean = true,
     onDismiss: () -> Unit,
@@ -536,7 +529,7 @@ private fun PreviewFileInfoDialog(
 @Composable
 internal fun ZoomablePreviewImage(
     file: CameraFile,
-    previewImage: ByteArray?,
+    previewImage: Bitmap?,
     manualRotationDegrees: Int,
 ) {
     var scale by remember(file.info.handle) { mutableStateOf(1f) }
@@ -570,42 +563,8 @@ internal fun ZoomablePreviewImage(
         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
         label = "previewImageAlpha",
     )
-    val thumb = file.thumbnail
-    val displayBytes = remember(previewImage, thumb) {
-        GalleryPreviewImagePolicy.displayBytes(previewImage = previewImage, thumbnail = thumb)
-    }
-    val maxDecodedSide = remember(previewImage) {
-        if (previewImage != null) {
-            GalleryPreviewImagePolicy.FULL_IMAGE_MAX_DECODED_SIDE
-        } else {
-            GalleryThumbnailDecodePolicy.PREVIEW_MAX_DECODED_SIDE
-        }
-    }
-    val bitmap = remember(displayBytes, maxDecodedSide) {
-        displayBytes?.let {
-            decodeThumbnailBitmap(
-                data = it,
-                maxDecodedSide = maxDecodedSide,
-            )
-        }
-    }
-    val autoRotationDegrees = remember(file.info, displayBytes, bitmap) {
-        if (bitmap == null) {
-            0
-        } else {
-            GalleryPreviewRotationPolicy.autoRotationDegrees(
-                file = file,
-                decodedWidth = bitmap.width,
-                decodedHeight = bitmap.height,
-                imageData = displayBytes,
-            )
-        }
-    }
-    val displayRotationDegrees = remember(autoRotationDegrees, manualRotationDegrees) {
-        (autoRotationDegrees + manualRotationDegrees) % 360
-    }
-    val displayBitmap = remember(bitmap, displayRotationDegrees) {
-        bitmap?.let { rotateGalleryBitmapForDisplay(it, displayRotationDegrees) }
+    val displayBitmap = remember(previewImage, manualRotationDegrees) {
+        previewImage?.let { rotateGalleryBitmapForDisplay(it, manualRotationDegrees) }
     }
     if (displayBitmap != null) {
         Image(

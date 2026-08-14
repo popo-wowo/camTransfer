@@ -53,6 +53,33 @@ class CameraMediaArchitectureTest {
         }
     }
 
+    @Test
+    fun galleryDisplayUiDoesNotDecodeCameraBytesOrOwnDecodedLru() {
+        val displayFiles = listOf(
+            sourceFile("ui/BrowseScreen.kt"),
+            sourceFile("ui/GalleryGrid.kt"),
+            sourceFile("ui/GalleryGridItem.kt"),
+            sourceFile("ui/HighDefinitionPreviewScreen.kt"),
+            sourceFile("ui/GalleryPreviewDialog.kt"),
+        )
+
+        displayFiles.forEach { file ->
+            val source = file.readText()
+            assertFalse("${file.name} decodes encoded camera bytes", source.contains("decodeThumbnailBitmap"))
+            assertFalse("${file.name} owns a decoded LRU", source.contains("GalleryDecodedThumbnailCache"))
+        }
+    }
+
+    @Test
+    fun gallerySessionDoesNotExposeDirectMediaReadBypasses() {
+        val source = sourceFile("gallery/CameraGallerySession.kt").readText()
+
+        assertFalse(source.contains("fun loadThumbnail("))
+        assertFalse(source.contains("fun loadHighDefinitionPreview("))
+        assertFalse(source.contains("fun loadExplicitPreview("))
+        assertFalse(source.contains("highDefinitionPreviews"))
+    }
+
     private fun assertEqualsOne(expected: String, actual: List<String>) {
         assertTrue("Expected only $expected but found $actual", actual == listOf(expected))
     }

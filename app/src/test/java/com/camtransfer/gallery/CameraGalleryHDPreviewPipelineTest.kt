@@ -1,6 +1,7 @@
 package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaIdentity
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
@@ -67,7 +68,9 @@ class CameraGalleryHDPreviewPipelineTest {
         awaitLoaded(pipeline, 3)
 
         assertEquals(listOf(1L, 2L, 3L), calls)
-        assertArrayEquals(jpeg(1), (pipeline.state.value.entries[1L] as CameraGalleryHDPreviewLoadState.Loaded).bytes)
+        val loaded = pipeline.state.value.entries[1L] as CameraGalleryHDPreviewLoadState.Loaded
+        assertArrayEquals(jpeg(1), loaded.bytes)
+        assertArrayEquals(jpeg(1), loaded.decoded.value as ByteArray)
         assertEquals(CameraGalleryHDPreviewMode.FULLSCREEN, pipeline.state.value.focus?.mode)
         pipeline.cancelAndJoin()
     }
@@ -113,6 +116,43 @@ class CameraGalleryHDPreviewPipelineTest {
         assertEquals(30, pipeline.loadedCacheSize)
         assertNull(pipeline.cachedBytes(2L))
         assertTrue(pipeline.cachedBytes(1L) != null)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
+    fun metadataChangeRetransformsCachedBytesWithoutReadingCameraAgain() = runBlocking {
+        val identity = catalogIdentity()
+        val calls = AtomicInteger()
+        var transforms = 0
+        val pipeline = CameraGalleryHDPreviewPipeline(
+            catalogIdentity = identity,
+            loader = { media ->
+                calls.incrementAndGet()
+                jpeg(media.locator.objectHandle)
+            },
+            isCurrentCatalog = { true },
+            classifyFailure = { CameraGalleryHDPreviewFailureDisposition.ITEM },
+            onTerminalFailure = {},
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+                displayTransformer = { decoded, _, _, _ ->
+                    transforms += 1
+                    decoded
+                },
+            ),
+        )
+
+        pipeline.activate(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 1, 1)))
+        awaitLoaded(pipeline, 1)
+        pipeline.activate(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, media(identity, 1, 2)))
+        awaitState(pipeline, 1) {
+            it is CameraGalleryHDPreviewLoadState.Loaded && it.displayMetadata.orientation == 2
+        }
+
+        assertEquals(2, transforms)
+        assertEquals(1, calls.get())
         pipeline.cancelAndJoin()
     }
 
@@ -256,7 +296,11 @@ class CameraGalleryHDPreviewPipelineTest {
         snapshotID = UUID.randomUUID(),
     )
 
-    private fun media(identity: CameraCatalogIdentity, handle: Long) = CameraMediaReference(
+    private fun media(
+        identity: CameraCatalogIdentity,
+        handle: Long,
+        orientation: Int? = null,
+    ) = CameraMediaReference(
         identity = CameraMediaIdentity(
             cameraID = identity.cameraID,
             storageIdentity = "storage",
@@ -269,6 +313,7 @@ class CameraGalleryHDPreviewPipelineTest {
             strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
         ),
         locator = CameraMediaLocator(identity.sessionID, 1, handle),
+        displayMetadata = CameraMediaDisplayMetadata(orientation = orientation),
     )
 
     private companion object {

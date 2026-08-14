@@ -7,6 +7,8 @@ import com.camtransfer.media.CameraDecodeFailureKind
 import com.camtransfer.media.CameraEncodedValidation
 import com.camtransfer.media.CameraPreviewPayloadValidator
 import com.camtransfer.media.CameraPreviewVariant
+import com.camtransfer.media.CameraMediaDisplayMetadata
+import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.runtime.CameraCatalogIdentity
 import java.util.LinkedHashMap
 import kotlinx.coroutines.CancellationException
@@ -30,6 +32,7 @@ private data class CameraGalleryDecodedCacheKey(
     val catalogGeneration: Long,
     val objectHandle: Long,
     val variant: CameraPreviewVariant,
+    val displayMetadata: CameraMediaDisplayMetadata,
 )
 
 class CameraGalleryDecodeRuntime(
@@ -38,6 +41,12 @@ class CameraGalleryDecodeRuntime(
     scope: CoroutineScope? = null,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
+    private val displayTransformer: (
+        CameraDecodedImage,
+        CameraMediaDisplayMetadata,
+        CameraPreviewVariant,
+        ByteArray,
+    ) -> CameraDecodedImage = { decoded, _, _, _ -> decoded },
 ) {
     init {
         require(maxCacheEntries > 0) { "maxCacheEntries must be positive" }
@@ -59,7 +68,30 @@ class CameraGalleryDecodeRuntime(
         variant: CameraPreviewVariant,
         encoded: ByteArray,
     ): CameraDecodedState<CameraDecodedImage> {
-        val key = key(catalog, objectHandle, variant)
+        return decode(catalog, objectHandle, CameraMediaDisplayMetadata(), variant, encoded)
+    }
+
+    suspend fun decode(
+        catalog: CameraCatalogIdentity,
+        media: CameraMediaReference,
+        variant: CameraPreviewVariant,
+        encoded: ByteArray,
+    ): CameraDecodedState<CameraDecodedImage> = decode(
+        catalog = catalog,
+        objectHandle = media.locator.objectHandle,
+        displayMetadata = media.displayMetadata,
+        variant = variant,
+        encoded = encoded,
+    )
+
+    private suspend fun decode(
+        catalog: CameraCatalogIdentity,
+        objectHandle: Long,
+        displayMetadata: CameraMediaDisplayMetadata,
+        variant: CameraPreviewVariant,
+        encoded: ByteArray,
+    ): CameraDecodedState<CameraDecodedImage> {
+        val key = key(catalog, objectHandle, variant, displayMetadata)
         if (!isCurrentCatalog(catalog)) return staleFailure()
         val (task, created) = mutex.withLock {
             cache[key]?.let { return CameraDecodedState.DecodedReady(it) }
@@ -138,13 +170,28 @@ class CameraGalleryDecodeRuntime(
             CameraDecodeFailureKind.DECODER_RETURNED_NULL,
             "image decoder returned null",
         )
+        val transformed = try {
+            displayTransformer(decoded, key.displayMetadata, key.variant, encoded)
+        } catch (error: OutOfMemoryError) {
+            return CameraDecodedState.Failed(
+                CameraDecodeFailureKind.OUT_OF_MEMORY,
+                error.message ?: "image display transform ran out of memory",
+                error,
+            )
+        } catch (error: Throwable) {
+            return CameraDecodedState.Failed(
+                CameraDecodeFailureKind.DECODE_EXCEPTION,
+                error.message ?: error::class.java.simpleName,
+                error,
+            )
+        }
         if (!isCurrentCatalog(catalog)) return staleFailure()
         mutex.withLock {
             if (!isCurrentCatalog(catalog)) return staleFailure()
-            cache[key] = decoded
+            cache[key] = transformed
             while (cache.size > maxCacheEntries) cache.remove(cache.keys.first())
         }
-        return CameraDecodedState.DecodedReady(decoded)
+        return CameraDecodedState.DecodedReady(transformed)
     }
 
     private fun staleFailure() = CameraDecodedState.Failed(
@@ -156,12 +203,14 @@ class CameraGalleryDecodeRuntime(
         catalog: CameraCatalogIdentity,
         objectHandle: Long,
         variant: CameraPreviewVariant,
+        displayMetadata: CameraMediaDisplayMetadata = CameraMediaDisplayMetadata(),
     ) = CameraGalleryDecodedCacheKey(
         cameraID = catalog.cameraID,
         sessionID = catalog.sessionID,
         catalogGeneration = catalog.catalogGeneration,
         objectHandle = objectHandle,
         variant = variant,
+        displayMetadata = displayMetadata,
     )
 
     companion object {
@@ -191,6 +240,13 @@ class CameraGalleryDecodeRuntime(
             },
             isCurrentCatalog = isCurrentCatalog,
             scope = scope,
+            displayTransformer = { decoded, metadata, variant, encoded ->
+                decoded.bitmapOrNull()?.let { bitmap ->
+                    CameraDecodedImage(
+                        CameraGalleryBitmapDisplayTransformer.transform(bitmap, metadata, variant, encoded),
+                    )
+                } ?: decoded
+            },
         )
 
         private const val THUMBNAIL_MAX_DECODED_SIDE = 512

@@ -46,6 +46,16 @@ class VendorWifiTransportOperationsTest {
         assertEquals(0xFFFFFFFFL, media.identity.size)
         assertEquals(CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE, media.identity.strength)
         assertEquals(identity.sessionID, media.locator.sessionID)
+        assertEquals(1, media.displayMetadata.orientation)
+        assertEquals(6240, media.displayMetadata.imagePixelWidth)
+        assertEquals(4160, media.displayMetadata.imagePixelHeight)
+        assertEquals(160, media.displayMetadata.thumbnailPixelWidth)
+        assertEquals(120, media.displayMetadata.thumbnailPixelHeight)
+
+        val detailsAccess = session.acquireGalleryAccess("details")
+        val details = try { detailsAccess.gateway.readObjectInfo(media) }
+        finally { detailsAccess.release() }
+        assertEquals(media.displayMetadata, details.displayMetadata)
     }
 
     @Test

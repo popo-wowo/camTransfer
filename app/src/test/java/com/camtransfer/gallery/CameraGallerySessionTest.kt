@@ -27,14 +27,19 @@ class CameraGallerySessionTest {
     fun thumbnailAndHighDefinitionCachesAreIndependentAndModeGated() = runBlocking {
         val fixture = fixture()
 
-        assertTrue(fixture.gallery.loadThumbnail(fixture.media))
-        assertFalse(fixture.gallery.loadHighDefinitionPreview(fixture.media))
-        fixture.gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
-        assertFalse(fixture.gallery.loadThumbnail(fixture.media))
-        assertTrue(fixture.gallery.loadHighDefinitionPreview(fixture.media))
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
+        eventually { fixture.gallery.thumbnailPipelineState.value.loadedHandles == setOf(1L) }
+        fixture.gallery.suspendAndJoinAll()
+        fixture.gallery.activateOnlyHighDefinition(
+            CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, fixture.media),
+        )
+        eventually {
+            fixture.gallery.hdPreviewPipelineState.value.entries[1L] is CameraGalleryHDPreviewLoadState.Loaded
+        }
 
-        assertArrayEquals(jpeg(1), fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
-        assertArrayEquals(jpeg(2), fixture.gallery.highDefinitionPreviews.value[fixture.media.locator.objectHandle])
+        assertArrayEquals(jpeg(1), fixture.gallery.thumbnailPipelineState.value.cache[1L])
+        val loaded = fixture.gallery.hdPreviewPipelineState.value.entries[1L] as CameraGalleryHDPreviewLoadState.Loaded
+        assertArrayEquals(jpeg(2), loaded.bytes)
         assertEquals(listOf("thumbnail:1", "preview:1"), fixture.gateway.calls)
     }
 
@@ -48,13 +53,14 @@ class CameraGallerySessionTest {
             release.await()
             jpeg(9)
         }
-        val load = async { fixture.gallery.loadThumbnail(fixture.media) }
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
         started.await()
         fixture.currentCatalog = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID())
         release.complete(Unit)
+        eventually { fixture.gallery.thumbnailPipelineState.value.inFlightHandle == null }
 
-        assertFalse(load.await())
-        assertNull(fixture.gallery.thumbnails.value[fixture.media.locator.objectHandle])
+        assertFalse(1L in fixture.gallery.thumbnailPipelineState.value.loadedHandles)
+        assertNull(fixture.gallery.thumbnailPipelineState.value.cache[1L])
     }
 
     @Test
@@ -90,9 +96,12 @@ class CameraGallerySessionTest {
         fixture.currentCatalog = replacement.identity
 
         assertEquals(listOf(1L, 2L), fixture.gallery.currentSnapshot.value.media.map { it.locator.objectHandle })
-        assertTrue(fixture.gallery.loadThumbnail(added))
+        fixture.gallery.submitThumbnailViewport(listOf(added))
+        eventually { 2L in fixture.gallery.thumbnailPipelineState.value.loadedHandles }
         fixture.currentCatalog = fixture.snapshot.identity.copy(catalogGeneration = 2)
-        assertFalse(fixture.gallery.loadThumbnail(fixture.media))
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
+        eventually { fixture.gallery.thumbnailPipelineState.value.inFlightHandle == null }
+        assertFalse(1L in fixture.gallery.thumbnailPipelineState.value.loadedHandles)
     }
 
     @Test

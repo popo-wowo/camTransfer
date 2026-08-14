@@ -1,6 +1,7 @@
 package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaReference
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.media.CameraDecodedState
 import com.camtransfer.media.CameraMediaFailureDisposition
 import com.camtransfer.media.CameraPreviewVariant
@@ -51,6 +52,7 @@ data class CameraGalleryThumbnailPipelineState(
     val retryableHandles: Set<Long> = emptySet(),
     val cache: Map<Long, ByteArray> = emptyMap(),
     val decodedCache: Map<Long, CameraDecodedImage> = emptyMap(),
+    val decodedMetadata: Map<Long, CameraMediaDisplayMetadata> = emptyMap(),
     val isSuspended: Boolean = false,
     val isCancelled: Boolean = false,
     val terminalFailure: CameraGalleryThumbnailTerminalFailure? = null,
@@ -112,7 +114,16 @@ class CameraGalleryThumbnailPipeline(
             }
             request.media.forEach { item ->
                 val handle = item.locator.objectHandle
-                if (handle in _state.value.loadedHandles) cacheOrder[handle] = Unit
+                if (handle in _state.value.loadedHandles) {
+                    cacheOrder[handle] = Unit
+                    if (_state.value.decodedMetadata[handle] != item.displayMetadata) {
+                        _state.value = _state.value.copy(
+                            loadedHandles = _state.value.loadedHandles - handle,
+                            decodedCache = _state.value.decodedCache - handle,
+                            decodedMetadata = _state.value.decodedMetadata - handle,
+                        )
+                    }
+                }
             }
             pending = request
             ensureWorkerLocked()
@@ -190,15 +201,19 @@ class CameraGalleryThumbnailPipeline(
 
                     val handle = media.locator.objectHandle
                     val alreadyDone = mutex.withLock {
-                        if (handle in _state.value.loadedHandles) cacheOrder[handle] = Unit
-                        handle in _state.value.loadedHandles || handle in _state.value.failedHandles
+                        val loadedWithCurrentMetadata =
+                            handle in _state.value.loadedHandles &&
+                                _state.value.decodedMetadata[handle] == media.displayMetadata
+                        if (loadedWithCurrentMetadata) cacheOrder[handle] = Unit
+                        loadedWithCurrentMetadata || handle in _state.value.failedHandles
                     }
                     if (alreadyDone) continue
                     mutex.withLock {
                         _state.value = _state.value.copy(inFlightHandle = handle)
                     }
 
-                    val bytes = try {
+                    val cachedBytes = mutex.withLock { _state.value.cache[handle]?.copyOf() }
+                    val bytes = cachedBytes ?: try {
                         gateway.readThumbnail(media)
                     } catch (cancelled: CancellationException) {
                         mutex.withLock {
@@ -249,7 +264,7 @@ class CameraGalleryThumbnailPipeline(
 
                     val decoded = decodeRuntime.decode(
                         request.fence.catalog,
-                        handle,
+                        media,
                         CameraPreviewVariant.THUMBNAIL,
                         bytes,
                     )
@@ -292,12 +307,18 @@ class CameraGalleryThumbnailPipeline(
                             val decodedCache = (_state.value.decodedCache + (handle to decoded.value)).let { cache ->
                                 if (evicted != null) cache - evicted else cache
                             }
+                            val decodedMetadata = (
+                                _state.value.decodedMetadata + (handle to media.displayMetadata)
+                            ).let { metadata ->
+                                if (evicted != null) metadata - evicted else metadata
+                            }
                             _state.value.copy(
                                 inFlightHandle = null,
                                 loadedHandles = loadedHandles,
                                 retryableHandles = _state.value.retryableHandles - handle,
                                 cache = encodedCache,
                                 decodedCache = decodedCache,
+                                decodedMetadata = decodedMetadata,
                             )
                         } else {
                             _state.value.copy(inFlightHandle = null)

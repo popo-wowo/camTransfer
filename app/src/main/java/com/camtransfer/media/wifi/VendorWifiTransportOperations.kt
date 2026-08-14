@@ -6,6 +6,7 @@ import com.camtransfer.media.CameraCommandContext
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.media.CameraMediaIdentity
 import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
@@ -53,6 +54,7 @@ internal class VendorWifiTransportOperations(
             format = file.info.format,
             captureDate = file.info.captureDate,
             formatHints = file.formatHints,
+            displayMetadata = file.info.displayMetadata(),
         )
     }
 
@@ -124,8 +126,17 @@ internal class VendorWifiTransportOperations(
             ),
             formatHints = file.formatHints,
             metadataResolved = !info.isPlaceholder(),
+            displayMetadata = info.displayMetadata(),
         )
     }
+
+    private fun com.camtransfer.model.ObjectInfo.displayMetadata() = CameraMediaDisplayMetadata(
+        orientation = orientation,
+        imagePixelWidth = imagePixWidth,
+        imagePixelHeight = imagePixHeight,
+        thumbnailPixelWidth = thumbPixWidth,
+        thumbnailPixelHeight = thumbPixHeight,
+    )
 
     private fun com.camtransfer.model.ObjectInfo.isPlaceholder(): Boolean =
         format == com.camtransfer.protocol.PtpObjectFormat.UNDEFINED ||

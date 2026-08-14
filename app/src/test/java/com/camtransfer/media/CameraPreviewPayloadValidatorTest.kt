@@ -3,7 +3,6 @@ package com.camtransfer.media
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraPreviewPayloadValidatorTest {
@@ -46,7 +45,13 @@ class CameraPreviewPayloadValidatorTest {
     fun missingEoiIsIncompleteAndCannotBecomeNormalLoaded() {
         val payload = byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + ByteArray(64 * 1024)
 
-        assertTrue(CameraPreviewPayloadValidator.validate(payload) is CameraEncodedValidation.Incomplete)
+        assertEquals(
+            CameraEncodedValidation.Incomplete(
+                CameraPreviewPayloadKind.JPEG,
+                "JPEG payload is missing EOI",
+            ),
+            CameraPreviewPayloadValidator.validate(payload),
+        )
         assertFalse(CameraPreviewPublicationPolicy.canPublishLoaded(CameraDecodedState.DegradedDecoded(payload.size)))
     }
 

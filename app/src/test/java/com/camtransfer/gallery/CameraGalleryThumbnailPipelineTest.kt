@@ -5,6 +5,7 @@ import com.camtransfer.media.CameraMediaIdentityStrength
 import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraMediaFailureDisposition
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
@@ -163,6 +164,36 @@ class CameraGalleryThumbnailPipelineTest {
         await { 3L in pipeline.state.value.loadedHandles }
 
         assertEquals(setOf(1L, 3L), pipeline.state.value.cache.keys)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
+    fun metadataChangeRetransformsCachedBytesWithoutReadingCameraAgain() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val gateway = RecordingGateway(session) { jpeg(it) }
+        var transforms = 0
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+                displayTransformer = { decoded, _, _, _ ->
+                    transforms += 1
+                    decoded
+                },
+            ),
+        )
+
+        pipeline.submitViewport(fence, listOf(media(session, 1, orientation = 1)))
+        await { transforms == 1 }
+        pipeline.submitViewport(fence, listOf(media(session, 1, orientation = 2)))
+        await { pipeline.state.value.decodedMetadata[1L]?.orientation == 2 }
+
+        assertEquals(2, transforms)
+        assertEquals(listOf(1L), gateway.reads)
         pipeline.cancelAndJoin()
     }
 
@@ -351,7 +382,11 @@ class CameraGalleryThumbnailPipelineTest {
         ),
     )
 
-    private fun media(session: CameraSessionIdentity, handle: Long) = CameraMediaReference(
+    private fun media(
+        session: CameraSessionIdentity,
+        handle: Long,
+        orientation: Int? = null,
+    ) = CameraMediaReference(
         identity = CameraMediaIdentity(
             cameraID = session.cameraID,
             storageIdentity = "1",
@@ -364,6 +399,7 @@ class CameraGalleryThumbnailPipelineTest {
             strength = CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE,
         ),
         locator = CameraMediaLocator(session.sessionID, 1, handle),
+        displayMetadata = CameraMediaDisplayMetadata(orientation = orientation),
     )
 
     private companion object {

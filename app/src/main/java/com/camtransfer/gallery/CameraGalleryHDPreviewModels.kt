@@ -2,6 +2,7 @@ package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraDecodeFailureKind
+import com.camtransfer.media.CameraMediaDisplayMetadata
 import com.camtransfer.runtime.CameraCatalogIdentity
 
 enum class CameraGalleryHDPreviewMode {
@@ -46,7 +47,11 @@ object CameraGalleryHDPreviewFocusPolicy {
 
 sealed interface CameraGalleryHDPreviewLoadState {
     data object Loading : CameraGalleryHDPreviewLoadState
-    data class Loaded(val bytes: ByteArray) : CameraGalleryHDPreviewLoadState
+    data class Loaded(
+        val bytes: ByteArray,
+        val decoded: CameraDecodedImage,
+        val displayMetadata: CameraMediaDisplayMetadata,
+    ) : CameraGalleryHDPreviewLoadState
     data class Failed(
         val message: String,
         val terminal: Boolean = false,

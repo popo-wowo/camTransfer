@@ -263,6 +263,7 @@ class CameraCatalogRuntime(
                 ),
                 formatHints = media.formatHints + details.formatHints,
                 metadataResolved = true,
+                displayMetadata = details.displayMetadata,
             )
         }
     }
@@ -321,6 +322,7 @@ class CameraCatalogRuntime(
                             ),
                             formatHints = media.formatHints + details.formatHints,
                             metadataResolved = true,
+                            displayMetadata = details.displayMetadata,
                         )
                         resolvedCount += 1
                     }

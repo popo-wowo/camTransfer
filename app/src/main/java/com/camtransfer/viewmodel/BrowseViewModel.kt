@@ -49,6 +49,8 @@ class BrowseViewModel : ViewModel() {
     val highDefinitionPreviewItems = _highDefinitionPreviewItems.asStateFlow()
     private val _runtimeDecodedThumbnails = MutableStateFlow<Map<Int, Bitmap>>(emptyMap())
     val runtimeDecodedThumbnails = _runtimeDecodedThumbnails.asStateFlow()
+    private val _runtimeDecodedPreviews = MutableStateFlow<Map<Int, Bitmap>>(emptyMap())
+    val runtimeDecodedPreviews = _runtimeDecodedPreviews.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
@@ -77,6 +79,12 @@ class BrowseViewModel : ViewModel() {
         }.toMap()
         presentation.thumbnails.terminalFailure?.cause?.message?.let { _error.value = it }
         presentation.hd?.let { state ->
+            _runtimeDecodedPreviews.value = state.entries.mapNotNull { (handle, loadState) ->
+                (loadState as? CameraGalleryHDPreviewLoadState.Loaded)
+                    ?.decoded
+                    ?.bitmapOrNull()
+                    ?.let { handle.toInt() to it }
+            }.toMap()
             state.entries.forEach { (handle, loadState) ->
                 when (loadState) {
                     CameraGalleryHDPreviewLoadState.Loading -> previewStore.markLoading(handle.toInt())
@@ -199,6 +207,7 @@ class BrowseViewModel : ViewModel() {
         thumbnailStore.clear()
         previewStore.clear()
         _runtimeDecodedThumbnails.value = emptyMap()
+        _runtimeDecodedPreviews.value = emptyMap()
         selection.clear()
         _error.value = null
     }
@@ -222,11 +231,12 @@ class BrowseViewModel : ViewModel() {
         thumbCompressedSize = 0,
         thumbPixWidth = 0,
         thumbPixHeight = 0,
-        imagePixWidth = 0,
-        imagePixHeight = 0,
+        imagePixWidth = displayMetadata.imagePixelWidth,
+        imagePixHeight = displayMetadata.imagePixelHeight,
         parentObject = 0,
         filename = identity.filename,
         captureDate = identity.captureDate,
+        orientation = displayMetadata.orientation,
     )
 
     private fun com.camtransfer.runtime.CameraCatalogIdentity?.sameCatalogGeneration(

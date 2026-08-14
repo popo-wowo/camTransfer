@@ -57,11 +57,20 @@ data class CameraMediaLocator(
     val objectHandle: Long,
 )
 
+data class CameraMediaDisplayMetadata(
+    val orientation: Int? = null,
+    val imagePixelWidth: Int = 0,
+    val imagePixelHeight: Int = 0,
+    val thumbnailPixelWidth: Int = 0,
+    val thumbnailPixelHeight: Int = 0,
+)
+
 data class CameraMediaReference(
     val identity: CameraMediaIdentity,
     val locator: CameraMediaLocator,
     val formatHints: Set<CameraFileFormatHint> = emptySet(),
     val metadataResolved: Boolean = true,
+    val displayMetadata: CameraMediaDisplayMetadata = CameraMediaDisplayMetadata(),
 )
 
 data class CameraCatalogQuery(
@@ -81,4 +90,5 @@ data class CameraObjectDetails(
     val format: Int? = null,
     val captureDate: String? = null,
     val formatHints: Set<CameraFileFormatHint> = emptySet(),
+    val displayMetadata: CameraMediaDisplayMetadata = CameraMediaDisplayMetadata(),
 )

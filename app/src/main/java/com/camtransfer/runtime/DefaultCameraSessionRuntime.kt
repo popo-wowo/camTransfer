@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -384,6 +385,7 @@ class DefaultCameraSessionRuntime(
                 is GalleryIntentOperation.ActivateHd -> activateHd(message.state, operation)
                 GalleryIntentOperation.ExitHd -> exitHd(message.state)
             }
+            if (accepted) awaitGalleryIntentPublication(message.state, message.operation)
             message.result.complete(accepted)
         } catch (error: Throwable) {
             message.result.completeExceptionally(error)
@@ -448,6 +450,26 @@ class DefaultCameraSessionRuntime(
             true
         } finally {
             state.modeTransitionInProgress = false
+        }
+    }
+
+    private suspend fun awaitGalleryIntentPublication(
+        state: GalleryIntentState,
+        operation: GalleryIntentOperation,
+    ) {
+        val targetMode = when (operation) {
+            is GalleryIntentOperation.ActivateHd -> CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+            GalleryIntentOperation.ExitHd -> CameraGalleryMode.THUMBNAILS
+            is GalleryIntentOperation.SubmitViewport -> return
+        }
+        galleryPresentation.first { presentation ->
+            presentation.catalog?.identity == state.catalog &&
+                presentation.mode == targetMode &&
+                when (targetMode) {
+                    CameraGalleryMode.HIGH_DEFINITION_PREVIEW ->
+                        presentation.thumbnails.isSuspended && presentation.hd?.focus != null
+                    CameraGalleryMode.THUMBNAILS -> !presentation.thumbnails.isSuspended
+                }
         }
     }
 

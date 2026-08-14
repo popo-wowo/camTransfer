@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.TransferDownloadMode
+import com.camtransfer.media.CameraEncodedValidation
 import com.camtransfer.media.CameraPreviewPayloadValidator
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.service.DiagnosticLog
@@ -12,6 +13,18 @@ import kotlinx.coroutines.flow.flow
 import java.io.OutputStream
 
 private const val TAG = "PtpCommands"
+
+internal class CameraPreviewPayloadValidationException(
+    val handle: Int,
+    val payloadBytes: Int,
+    val validation: CameraEncodedValidation,
+) : IllegalStateException(
+    when (validation) {
+        is CameraEncodedValidation.Complete -> "Preview image payload was already complete"
+        is CameraEncodedValidation.Incomplete -> validation.reason
+        is CameraEncodedValidation.Unsupported -> validation.reason
+    } + " handle=$handle bytes=$payloadBytes",
+)
 
 class PtpCommands(
     private val connection: PtpConnection,
@@ -261,16 +274,21 @@ class PtpCommands(
                 )
             val raw = readPreviewImageByPartialObjects(handle, previewSize)
             val image = CameraVendorPtpDataParser.imageData(raw)
-            if (CameraPreviewPayloadValidator.kindOf(image) == null) {
-                throw IllegalStateException("Preview image payload is incomplete or unsupported handle=$handle bytes=${raw.size} head=${image.headHex()}")
-            }
-            if (CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(image)) {
-                val validationFailure = CameraVendorPreviewImageReadPolicy.validationFailure(image)
-                val message = "Preview image missing JPEG EOI handle=$handle bytes=${image.size} " +
-                    "readSize=$previewSize max=${CameraVendorPreviewImageReadPolicy.MAX_SCREEN_PREVIEW_BYTES}"
-                diagnostic(message)
-                if (validationFailure != null) {
-                    throw IllegalStateException("$validationFailure handle=$handle bytes=${image.size}")
+            when (val validation = CameraPreviewPayloadValidator.validate(image)) {
+                is CameraEncodedValidation.Complete -> Unit
+                is CameraEncodedValidation.Incomplete -> {
+                    diagnostic(
+                        "Preview image payload incomplete handle=$handle bytes=${image.size} " +
+                            "readSize=$previewSize reason=${validation.reason}",
+                    )
+                    throw CameraPreviewPayloadValidationException(handle, image.size, validation)
+                }
+                is CameraEncodedValidation.Unsupported -> {
+                    diagnostic(
+                        "Preview image payload unsupported handle=$handle bytes=${image.size} " +
+                            "head=${image.headHex()} reason=${validation.reason}",
+                    )
+                    throw CameraPreviewPayloadValidationException(handle, image.size, validation)
                 }
             }
             val message = "Preview image compressed handle=$handle rawBytes=${raw.size} imageBytes=${image.size} " +
@@ -819,15 +837,6 @@ internal object CameraVendorThumbnailReadPolicy {
         return false
     }
 
-    fun shouldRejectIncompletePartialPreview(data: ByteArray): Boolean =
-        isJpeg(data) && !hasJpegEndMarker(data)
-
-    private fun isJpeg(data: ByteArray): Boolean =
-        data.size >= 2 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte()
-
-    private fun hasJpegEndMarker(data: ByteArray): Boolean =
-        data.size >= 2 && data[data.lastIndex - 1] == 0xFF.toByte() && data[data.lastIndex] == 0xD9.toByte()
-
 }
 
 internal object CameraVendorPreviewImageReadPolicy {
@@ -841,13 +850,6 @@ internal object CameraVendorPreviewImageReadPolicy {
 
     fun readSize(objectInfo: ObjectInfo): Int? =
         if (shouldReadCompressedPreview(objectInfo)) objectInfo.compressedSize else null
-
-    fun validationFailure(data: ByteArray): String? =
-        if (CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(data)) {
-            "Preview image missing JPEG EOI"
-        } else {
-            null
-        }
 
     fun prepareProperty(): CameraVendorDevicePropertyValue =
         CameraVendorDevicePropertyValue(

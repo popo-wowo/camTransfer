@@ -118,10 +118,16 @@ class CameraGalleryHDPreviewPipeline(
         val handle = media.locator.objectHandle
         val shouldLoad = stateMutex.withLock {
             if (!isAdmittedLocked(expectedFocus)) return@withLock false
-            cache.get(handle)?.let { bytes ->
-                entries[handle] = CameraGalleryHDPreviewLoadState.Loaded(bytes)
+            cache.get(handle)?.let {
+                val loaded = entries[handle] as? CameraGalleryHDPreviewLoadState.Loaded
+                if (loaded?.displayMetadata == media.displayMetadata) {
+                    entries[handle] = loaded
+                    publishLocked()
+                    return@withLock false
+                }
+                entries[handle] = CameraGalleryHDPreviewLoadState.Loading
                 publishLocked()
-                return@withLock false
+                return@withLock true
             }
             when (entries[handle]) {
                 CameraGalleryHDPreviewLoadState.Loading,
@@ -137,10 +143,10 @@ class CameraGalleryHDPreviewPipeline(
         if (!shouldLoad) return false
 
         return try {
-            val bytes = loader(media)
+            val bytes = cache.get(handle) ?: loader(media)
             val decoded = decodeRuntime.decode(
                 catalogIdentity,
-                handle,
+                media,
                 CameraPreviewVariant.HIGH_DEFINITION,
                 bytes,
             )
@@ -171,6 +177,7 @@ class CameraGalleryHDPreviewPipeline(
                 }
                 return false
             }
+            val ready = decoded as CameraDecodedState.DecodedReady
             stateMutex.withLock {
                 if (!isAdmittedLocked(expectedFocus)) {
                     clearLoadingLocked(handle)
@@ -179,7 +186,11 @@ class CameraGalleryHDPreviewPipeline(
                 cache.put(handle, bytes)?.let { evicted ->
                     if (entries[evicted] is CameraGalleryHDPreviewLoadState.Loaded) entries.remove(evicted)
                 }
-                entries[handle] = CameraGalleryHDPreviewLoadState.Loaded(bytes.copyOf())
+                entries[handle] = CameraGalleryHDPreviewLoadState.Loaded(
+                    bytes = bytes.copyOf(),
+                    decoded = ready.value,
+                    displayMetadata = media.displayMetadata,
+                )
                 publishLocked()
             }
             false
@@ -236,8 +247,9 @@ class CameraGalleryHDPreviewPipeline(
         stateMutex.withLock {
             nextFocus.priority().asReversed().forEach { media ->
                 val handle = media.locator.objectHandle
-                cache.get(handle)?.let { bytes ->
-                    entries[handle] = CameraGalleryHDPreviewLoadState.Loaded(bytes)
+                cache.get(handle)?.let {
+                    val loaded = entries[handle] as? CameraGalleryHDPreviewLoadState.Loaded
+                    if (loaded != null) entries[handle] = loaded
                 }
             }
         }

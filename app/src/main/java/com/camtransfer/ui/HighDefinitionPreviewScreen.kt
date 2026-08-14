@@ -59,7 +59,7 @@ fun HighDefinitionPreviewScreen(
     isLoading: Boolean,
     error: String?,
     activeDate: LocalDate,
-    previewImages: Map<Int, ByteArray>,
+    previewImages: Map<Int, Bitmap>,
     loadedPreviewHandles: Set<Int>,
     loadingPreviewHandles: Set<Int>,
     failedPreviewHandles: Set<Int>,
@@ -218,7 +218,7 @@ fun HighDefinitionPreviewScreen(
 @Composable
 private fun HighDefinitionPreviewCard(
     item: HighDefinitionPreviewItem,
-    previewImage: ByteArray?,
+    previewImage: Bitmap?,
     isLoading: Boolean,
     isFailed: Boolean,
     wasLoaded: Boolean,
@@ -468,39 +468,14 @@ private fun HdDownloadCountDot(checked: Boolean) {
 @Composable
 private fun HighDefinitionPreviewImage(
     file: CameraFile,
-    previewImage: ByteArray,
+    previewImage: Bitmap,
 ) {
-    var displayBitmap by remember(file.info, previewImage) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(file.info, previewImage) {
-        displayBitmap = withContext(Dispatchers.Default) {
-            val decoded = decodeThumbnailBitmap(
-                data = previewImage,
-                maxDecodedSide = GalleryPreviewImagePolicy.FULL_IMAGE_MAX_DECODED_SIDE,
-            ) ?: return@withContext null
-            val rotationDegrees = GalleryPreviewRotationPolicy.autoRotationDegrees(
-                file = file,
-                decodedWidth = decoded.width,
-                decodedHeight = decoded.height,
-                imageData = previewImage,
-            )
-            rotateGalleryBitmapForDisplay(decoded, rotationDegrees)
-        }
-    }
-    val currentBitmap = displayBitmap
-    if (currentBitmap != null) {
-        Image(
-            bitmap = currentBitmap.asImageBitmap(),
-            contentDescription = file.info.filename,
-            modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Fit,
-        )
-    } else {
-        Text(
-            file.info.formatLabel,
-            color = Color.White.copy(alpha = 0.55f),
-            fontWeight = FontWeight.Bold,
-        )
-    }
+    Image(
+        bitmap = previewImage.asImageBitmap(),
+        contentDescription = file.info.filename,
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Fit,
+    )
 }
 
 private fun highDefinitionPreviewAspectRatio(

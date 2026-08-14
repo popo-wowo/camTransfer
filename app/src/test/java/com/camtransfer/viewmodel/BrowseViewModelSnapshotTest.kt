@@ -1,7 +1,11 @@
 package com.camtransfer.viewmodel
 
+import android.graphics.Bitmap
 import com.camtransfer.catalog.CameraGallerySnapshot
+import com.camtransfer.gallery.CameraDecodedImage
+import com.camtransfer.gallery.CameraGalleryHDPreviewLoadState
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
+import com.camtransfer.gallery.CameraGalleryHDPreviewSnapshot
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryMode
 import com.camtransfer.gallery.CameraGalleryPresentation
@@ -27,8 +31,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.Assert.assertSame
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
 class BrowseViewModelSnapshotTest {
     private val dispatcher = StandardTestDispatcher()
 
@@ -131,6 +139,37 @@ class BrowseViewModelSnapshotTest {
         )
 
         assertEquals(listOf(9.toByte()), viewModel.thumbnailState(1).value?.toList())
+    }
+
+    @Test
+    fun runtimeDecodedArtifactsArePublishedByReferenceForUiDisplay() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val identity = requireNotNull(presentation.catalog).identity
+        val thumbnail = Bitmap.createBitmap(2, 3, Bitmap.Config.ARGB_8888)
+        val preview = Bitmap.createBitmap(4, 5, Bitmap.Config.ARGB_8888)
+        val viewModel = BrowseViewModel()
+
+        viewModel.attach(
+            presentation.copy(
+                thumbnails = CameraGalleryThumbnailPipelineState(
+                    decodedCache = mapOf(1L to CameraDecodedImage(thumbnail)),
+                ),
+                hd = CameraGalleryHDPreviewSnapshot(
+                    catalogIdentity = identity,
+                    entries = mapOf(
+                        1L to CameraGalleryHDPreviewLoadState.Loaded(
+                            bytes = byteArrayOf(9),
+                            decoded = CameraDecodedImage(preview),
+                            displayMetadata = com.camtransfer.media.CameraMediaDisplayMetadata(),
+                        ),
+                    ),
+                ),
+            ),
+            RecordingGalleryIntents(),
+        )
+
+        assertSame(thumbnail, viewModel.runtimeDecodedThumbnails.value[1])
+        assertSame(preview, viewModel.runtimeDecodedPreviews.value[1])
     }
 
     private class RecordingGalleryIntents(

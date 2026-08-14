@@ -1,10 +1,5 @@
 package com.camtransfer.ui
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.os.Build
 import android.util.Log
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -120,7 +115,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.hypot
@@ -158,12 +152,12 @@ fun BrowseScreen(
     val isLoadingHiddenFormats by viewModel.isLoadingHiddenFormats.collectAsState()
     val browseModeState by viewModel.browseModeState.collectAsState()
     val selectedHandles by viewModel.selectedHandles.collectAsState()
-    val previewImages by viewModel.previewImages.collectAsState()
     val loadedPreviewHandles by viewModel.loadedPreviewHandles.collectAsState()
     val loadingPreviewHandles by viewModel.loadingPreviewHandles.collectAsState()
     val failedPreviewHandles by viewModel.failedPreviewHandles.collectAsState()
     val highDefinitionPreviewItems by viewModel.highDefinitionPreviewItems.collectAsState()
     val runtimeDecodedThumbnails by viewModel.runtimeDecodedThumbnails.collectAsState()
+    val runtimeDecodedPreviews by viewModel.runtimeDecodedPreviews.collectAsState()
     val error by viewModel.error.collectAsState()
     val files by remember(catalogFiles, objectInfoByHandle) {
         derivedStateOf {
@@ -224,7 +218,6 @@ fun BrowseScreen(
         }
     }
     val gridState = rememberLazyGridState()
-    val decodedThumbnailCache = remember { GalleryDecodedThumbnailCache<Bitmap>() }
     val today = remember { LocalDate.now() }
     val downloadStates = remember(downloadedItems, transferItems) {
         (downloadedItems + transferItems).associate { it.file.info.handle to it.state }
@@ -346,21 +339,6 @@ fun BrowseScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadFilesIfNeeded()
-    }
-
-    LaunchedEffect(runtimeDecodedThumbnails, files) {
-        runtimeDecodedThumbnails.forEach { (handle, bitmap) ->
-            val file = files.firstOrNull { it.info.handle == handle } ?: return@forEach
-            val bytes = viewModel.thumbnailState(handle).value ?: return@forEach
-            decodedThumbnailCache.put(
-                GalleryDecodedThumbnailCache.key(
-                    file = file,
-                    thumbnail = bytes,
-                    maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-                ),
-                bitmap,
-            )
-        }
     }
 
     LaunchedEffect(files) {
@@ -513,7 +491,7 @@ fun BrowseScreen(
             initialIndex = GalleryPreviewNavigationPolicy.initialPage(sortedFiles, file.info.handle),
             downloadStates = downloadStates,
             selectedHandles = selectedHandles,
-            previewImages = previewImages,
+            previewImages = runtimeDecodedPreviews,
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = canChangeTransferMode,
             onDismiss = { previewFile = null },
@@ -611,7 +589,7 @@ fun BrowseScreen(
                         isLoading = isLoading,
                         error = error,
                         activeDate = browseModeState.highDefinitionDate,
-                        previewImages = previewImages,
+                        previewImages = runtimeDecodedPreviews,
                         loadedPreviewHandles = loadedPreviewHandles,
                         loadingPreviewHandles = loadingPreviewHandles,
                         failedPreviewHandles = failedPreviewHandles,
@@ -703,8 +681,7 @@ fun BrowseScreen(
                                 gridState = gridState,
                                 selectedHandles = selectedHandles,
                                 downloadStates = downloadStates,
-                                thumbnailState = viewModel::thumbnailState,
-                                decodedThumbnailCache = decodedThumbnailCache,
+                                decodedThumbnails = runtimeDecodedThumbnails,
                                 onColumnCountChange = { newCount ->
                                     columnCount = newCount
                                     prefs.edit().putInt("columnCount", newCount).apply()

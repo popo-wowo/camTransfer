@@ -1,6 +1,8 @@
 package com.camtransfer.runtime
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.camtransfer.download.DownloadAllocation
@@ -38,9 +40,12 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
+import java.util.ArrayDeque
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
@@ -50,9 +55,11 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -596,8 +603,8 @@ class DefaultCameraSessionRuntimeTest {
         )
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(previousGallery === runtime.gallerySession.value)
-        assertTrue(previousGallery.loadThumbnail(operations.media))
-        assertArrayEquals(byteArrayOf(7), previousGallery.thumbnails.value[1])
+        assertTrue(requestThumbnail(runtime))
+        assertTrue(requireNotNull(runtime.galleryPresentation.value.thumbnails.cache[1]).isNotEmpty())
         runtime.close()
     }
 
@@ -629,7 +636,7 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(previousIdentity, catalogRuntime.publishedGallery.value?.identity)
         assertTrue(previousGallery === runtime.gallerySession.value)
         assertTrue(runtime.snapshot.value.galleryReady)
-        assertTrue(previousGallery.loadThumbnail(operations.media))
+        assertTrue(requestThumbnail(runtime))
         runtime.close()
     }
 
@@ -661,7 +668,7 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(previousIdentity, catalogRuntime.publishedGallery.value?.identity)
         assertTrue(previousGallery === runtime.gallerySession.value)
         assertTrue(runtime.snapshot.value.galleryReady)
-        assertTrue(previousGallery.loadThumbnail(operations.media))
+        assertTrue(requestThumbnail(runtime))
         runtime.close()
     }
 
@@ -1166,7 +1173,7 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(CameraCatalogState.PublishedGallerySnapshot(previous), runtime.snapshot.value.catalog)
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(previousGallery === runtime.gallerySession.value)
-        assertTrue(previousGallery.loadThumbnail(operations.media))
+        assertTrue(requestThumbnail(runtime))
         operations.catalogFailure = null
         val next = withTimeout(2_000) {
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("after-failure"), "after-failure", "after"))
@@ -1213,14 +1220,14 @@ class DefaultCameraSessionRuntimeTest {
         awaitDownloadState(runtime) { it is CameraDownloadState.Active }
         assertFalse(runtime.snapshot.value.galleryReady)
         assertTrue(heldOldGallery === runtime.gallerySession.value)
-        assertTrue(runCatching { heldOldGallery.loadThumbnail(operations.media) }.isFailure)
+        assertFalse(requestThumbnail(runtime, awaitLoaded = false))
         downloadGate.complete(Unit)
         awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
         assertTrue(runtime.snapshot.value.download is CameraDownloadState.Completed)
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(heldOldGallery === runtime.gallerySession.value)
         assertEquals(oldSnapshotID, runtime.gallerySession.value?.snapshot?.identity?.snapshotID)
-        assertTrue(heldOldGallery.loadThumbnail(operations.media))
+        assertTrue(requestThumbnail(runtime, revision = 2L))
 
         val reload = async {
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("explicit-after-quick"), "explicit-after-quick", "reload"))
@@ -1271,7 +1278,7 @@ class DefaultCameraSessionRuntimeTest {
         )
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(heldOldGallery === runtime.gallerySession.value)
-        assertTrue(heldOldGallery.loadThumbnail(operations.media))
+        assertTrue(requestThumbnail(runtime))
         operations.catalogFailuresAt.clear()
         val recovered = withTimeout(2_000) {
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("recovered"), "ephemeral-recovered", "recovered"))
@@ -1295,9 +1302,8 @@ class DefaultCameraSessionRuntimeTest {
 
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "gallery", "all"))
         assertTrue(runtime.snapshot.value.galleryReady)
-        val gallery = runtime.gallerySession.value ?: error("gallery not installed")
-        assertTrue(gallery.loadThumbnail(operations.media))
-        assertArrayEquals(byteArrayOf(7), gallery.thumbnails.value[1])
+        assertTrue(requestThumbnail(runtime))
+        assertTrue(requireNotNull(runtime.galleryPresentation.value.thumbnails.cache[1]).isNotEmpty())
 
         val batchID = UUID.randomUUID()
         runtime.send(
@@ -1439,11 +1445,76 @@ class DefaultCameraSessionRuntimeTest {
                 assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, runtime.galleryPresentation.value.mode)
 
                 operations.objectInfoGate = null
-                assertTrue(intents.exitHd())
+                val presentationAtCompletion = withContext(Dispatchers.Unconfined) {
+                    assertTrue(intents.exitHd())
+                    runtime.galleryPresentation.value
+                }
+                assertEquals(CameraGalleryMode.THUMBNAILS, presentationAtCompletion.mode)
+                assertFalse(presentationAtCompletion.thumbnails.isSuspended)
                 requireNotNull(operations.thumbnailStarted).await()
                 assertEquals(CameraGalleryMode.THUMBNAILS, runtime.galleryPresentation.value.mode)
                 assertEquals(listOf(2L), operations.thumbnailReadHandles)
             }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun exitHdCompletesOnlyAfterThumbnailPresentationIsPublished() = runBlocking {
+        val dispatcher = ManualDispatcher()
+        val operations = FakeOperations().apply {
+            catalogMedia = listOf(unresolvedMedia(1).copy(metadataResolved = true))
+        }
+        val synchronousJournal = object : com.camtransfer.persistence.RuntimeJournal by journal {
+            override suspend fun acceptCommand(
+                envelope: CameraRuntimeCommandEnvelope,
+                acceptedAtEpochMillis: Long,
+            ) = com.camtransfer.persistence.RuntimeCommandAdmission.Accepted(envelope.commandID)
+
+            override suspend fun completeCommand(
+                commandID: UUID,
+                resultReference: String?,
+                completedAtEpochMillis: Long,
+            ) = Unit
+
+            override suspend fun findRecoverableBatch() = null
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            synchronousJournal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+        )
+        dispatcher.runUntilIdle()
+        suspend fun <T> dispatch(block: suspend () -> T): T {
+            val result = async(Dispatchers.Unconfined) { block() }
+            dispatcher.runUntil { result.isCompleted }
+            return result.await()
+        }
+
+        try {
+            dispatch { runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "publish-connect", "camera-a")) }
+            dispatch { runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "publish-gallery", "all")) }
+            val intents = requireNotNull(runtime.galleryIntents.value)
+            assertTrue(dispatch { intents.submitViewport(listOf(1L), revision = 1L) })
+            assertTrue(
+                dispatch {
+                    intents.activateHd(1L, com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN)
+                },
+            )
+            dispatcher.runUntilIdle()
+            assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, runtime.galleryPresentation.value.mode)
+
+            val presentationAtCompletion = dispatch {
+                assertTrue(intents.exitHd())
+                runtime.galleryPresentation.value
+            }
+
+            assertEquals(CameraGalleryMode.THUMBNAILS, presentationAtCompletion.mode)
+            assertFalse(presentationAtCompletion.thumbnails.isSuspended)
         } finally {
             runtime.close()
         }
@@ -1637,7 +1708,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun fatalGalleryPtpIoFlowsThroughTheSessionOwnerIntoRuntimeTransportLoss() = runBlocking {
+    fun fatalGalleryPtpIoPublishesTypedPipelineFailureAndClosesTheSession() = runBlocking {
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
             journal = journal,
@@ -1651,17 +1722,16 @@ class DefaultCameraSessionRuntimeTest {
         val gallery = requireNotNull(runtime.gallerySession.value)
         operations.thumbnailFailure = EOFException("PTP EOF")
 
-        val request = async {
-            runCatching { gallery.loadThumbnail(operations.media) }.exceptionOrNull()
-        }
-
-        request.join()
+        assertTrue(requireNotNull(runtime.galleryIntents.value).submitViewport(listOf(1L), revision = 1L))
         withTimeout(2_000) {
-            while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST) {
-                delay(1)
-            }
+            while (gallery.thumbnailPipelineState.value.terminalFailure == null) delay(1)
         }
-        assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
+        val terminal = requireNotNull(gallery.thumbnailPipelineState.value.terminalFailure)
+        assertEquals(1L, terminal.objectHandle)
+        assertTrue(terminal.cause is EOFException)
+        withTimeout(2_000) {
+            while (runtime.snapshot.value.session != CameraSessionState.Idle) delay(1)
+        }
         assertFalse(runtime.snapshot.value.galleryReady)
         assertEquals(1, operations.closeCount)
         runtime.close()
@@ -1844,6 +1914,20 @@ class DefaultCameraSessionRuntimeTest {
         while (!predicate(runtime.snapshot.value.recovery)) delay(1)
     }
 
+    private suspend fun requestThumbnail(
+        runtime: DefaultCameraSessionRuntime,
+        revision: Long = 1L,
+        awaitLoaded: Boolean = true,
+    ): Boolean {
+        val accepted = requireNotNull(runtime.galleryIntents.value).submitViewport(listOf(1L), revision)
+        if (accepted && awaitLoaded) {
+            withTimeout(2_000) {
+                while (1L !in runtime.galleryPresentation.value.thumbnails.loadedHandles) delay(1)
+            }
+        }
+        return accepted
+    }
+
     private class FakeOperations : CameraTransportOperations {
         private var concurrentCalls = 0
         var maxConcurrentCalls = 0
@@ -1913,7 +1997,7 @@ class DefaultCameraSessionRuntimeTest {
                     thumbnailGate = null
                     throw cancelled
                 }
-                byteArrayOf(7)
+                jpeg(7)
             }
 
         override suspend fun writeOriginal(
@@ -1941,7 +2025,7 @@ class DefaultCameraSessionRuntimeTest {
         }
         override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = call {
             previewStarted?.complete(Unit)
-            byteArrayOf(7)
+            jpeg(7)
         }
         override suspend fun writeCompressed(
             context: CameraCommandContext,
@@ -1963,6 +2047,32 @@ class DefaultCameraSessionRuntimeTest {
             concurrentCalls += 1
             maxConcurrentCalls = maxOf(maxConcurrentCalls, concurrentCalls)
             return try { block() } finally { concurrentCalls -= 1 }
+        }
+    }
+
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
+
+        fun runUntil(condition: () -> Boolean) {
+            repeat(10_000) {
+                if (condition()) return
+                check(runNext()) { "manual dispatcher became idle before condition was satisfied" }
+            }
+            error("manual dispatcher exceeded task limit")
+        }
+
+        fun runUntilIdle() {
+            while (runNext()) Unit
+        }
+
+        private fun runNext(): Boolean {
+            val task = tasks.pollFirst() ?: return false
+            task.run()
+            return true
         }
     }
 
@@ -2024,5 +2134,17 @@ class DefaultCameraSessionRuntimeTest {
             stagingDescriptor: String?,
             finalUri: String?,
         ) = DownloadReconciliation.Allocate
+    }
+
+    private companion object {
+        fun jpeg(value: Int): ByteArray {
+            val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.rgb(value, 0, 0))
+            }
+            return ByteArrayOutputStream().use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
+                output.toByteArray()
+            }
+        }
     }
 }

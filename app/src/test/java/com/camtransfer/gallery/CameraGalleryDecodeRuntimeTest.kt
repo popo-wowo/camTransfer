@@ -2,6 +2,11 @@ package com.camtransfer.gallery
 
 import com.camtransfer.media.CameraDecodedState
 import com.camtransfer.media.CameraDecodeFailureKind
+import com.camtransfer.media.CameraMediaDisplayMetadata
+import com.camtransfer.media.CameraMediaIdentity
+import com.camtransfer.media.CameraMediaIdentityStrength
+import com.camtransfer.media.CameraMediaLocator
+import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraPreviewVariant
 import com.camtransfer.runtime.CameraCatalogIdentity
 import java.util.UUID
@@ -89,11 +94,52 @@ class CameraGalleryDecodeRuntimeTest {
         runtime.cancelAndJoin()
     }
 
+    @Test
+    fun displayMetadataChangeRebuildsDecodedArtifactWithoutChangingCatalogIdentity() = runBlocking {
+        val identity = catalogIdentity()
+        var transforms = 0
+        val runtime = CameraGalleryDecodeRuntime(
+            decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+            isCurrentCatalog = { true },
+            displayTransformer = { decoded, _, _, _ ->
+                transforms += 1
+                decoded
+            },
+        )
+        val landscape = media(identity, CameraMediaDisplayMetadata(orientation = 1))
+        val portrait = media(identity, CameraMediaDisplayMetadata(orientation = 2))
+
+        assertTrue(runtime.decode(identity, landscape, CameraPreviewVariant.THUMBNAIL, jpeg(1)) is CameraDecodedState.DecodedReady)
+        assertTrue(runtime.decode(identity, portrait, CameraPreviewVariant.THUMBNAIL, jpeg(1)) is CameraDecodedState.DecodedReady)
+
+        assertEquals(2, transforms)
+        runtime.cancelAndJoin()
+    }
+
     private fun catalogIdentity() = CameraCatalogIdentity(
         cameraID = "camera-a",
         sessionID = UUID.randomUUID(),
         catalogGeneration = 1,
         snapshotID = UUID.randomUUID(),
+    )
+
+    private fun media(
+        catalog: CameraCatalogIdentity,
+        displayMetadata: CameraMediaDisplayMetadata,
+    ) = CameraMediaReference(
+        identity = CameraMediaIdentity(
+            cameraID = catalog.cameraID,
+            storageIdentity = "1",
+            persistentObjectUID = null,
+            parentPathFingerprint = null,
+            format = 0x3801,
+            size = 10,
+            captureDate = "20260814T120000",
+            filename = "DSCF0001.JPG",
+            strength = CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE,
+        ),
+        locator = CameraMediaLocator(catalog.sessionID, 1, 1),
+        displayMetadata = displayMetadata,
     )
 
     private fun jpeg(value: Int) = byteArrayOf(
