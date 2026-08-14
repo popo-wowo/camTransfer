@@ -1,6 +1,5 @@
 package com.camtransfer.runtime
 
-import com.camtransfer.gallery.CameraGallerySession
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryPresentation
 import java.io.Closeable
@@ -36,8 +35,6 @@ interface CameraSessionRuntime : Closeable {
         get() = MutableStateFlow(CameraGalleryPresentation.empty())
     val galleryIntents: StateFlow<CameraGalleryIntentGateway?>
         get() = MutableStateFlow(null)
-    @Deprecated("Runtime-internal compatibility only; UI must use galleryPresentation")
-    val gallerySession: StateFlow<CameraGallerySession?>
     fun requestConnectionCancellation()
     fun notifyTransportLost(networkHandle: Long)
     suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult

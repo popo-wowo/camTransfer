@@ -26,18 +26,35 @@ class GalleryModularArchitectureTest {
     }
 
     @Test
-    fun browseViewModelIsPresentationOnlyAndBindsRuntimeGallerySession() {
-        val source = sourceFile("viewmodel/BrowseViewModel.kt").readText()
+    fun uiAndClientUseOnlyRuntimeGalleryPresentationAndIntents() {
+        val runtime = sourceFile("runtime/CameraSessionRuntime.kt").readText()
+        val callers = listOf(
+            "runtime/service/CameraRuntimeClient.kt",
+            "viewmodel/CameraRuntimeViewModel.kt",
+            "MainActivity.kt",
+            "viewmodel/BrowseViewModel.kt",
+        ).associateWith { sourceFile(it).readText() }
 
-        assertTrue(source.contains("CameraGallerySession"))
-        assertTrue(source.contains("fun attach(session: CameraGallerySession?)"))
-        assertTrue(source.contains("GalleryBrowseModeController"))
-        assertTrue(source.contains("GallerySelectionController"))
-        assertTrue(source.contains("HighDefinitionPreviewSessionPolicy"))
-        assertFalse(source.contains("CameraFileSource"))
-        assertFalse(source.contains("PtpConnection"))
-        assertFalse(source.contains("CameraService"))
-        assertFalse(source.contains("class ThumbnailLoadQueue"))
+        assertFalse(runtime.contains("val gallerySession"))
+        assertTrue(runtime.contains("val galleryPresentation"))
+        assertTrue(runtime.contains("val galleryIntents"))
+        callers.forEach { (path, source) ->
+            assertFalse("$path references callable CameraGallerySession", source.contains("CameraGallerySession"))
+            assertFalse("$path references gallerySession", source.contains("gallerySession"))
+        }
+        assertTrue(callers.getValue("runtime/service/CameraRuntimeClient.kt").contains("galleryPresentation"))
+        assertTrue(callers.getValue("runtime/service/CameraRuntimeClient.kt").contains("galleryIntents"))
+        assertTrue(callers.getValue("viewmodel/BrowseViewModel.kt").contains("CameraGalleryPresentation"))
+        assertTrue(callers.getValue("viewmodel/BrowseViewModel.kt").contains("CameraGalleryIntentGateway"))
+
+        val browse = callers.getValue("viewmodel/BrowseViewModel.kt")
+        assertTrue(browse.contains("GalleryBrowseModeController"))
+        assertTrue(browse.contains("GallerySelectionController"))
+        assertTrue(browse.contains("HighDefinitionPreviewSessionPolicy"))
+        assertFalse(browse.contains("CameraFileSource"))
+        assertFalse(browse.contains("PtpConnection"))
+        assertFalse(browse.contains("CameraService"))
+        assertFalse(browse.contains("class ThumbnailLoadQueue"))
     }
 
     @Test

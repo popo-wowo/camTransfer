@@ -12,7 +12,6 @@ import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraSessionRuntime
-import com.camtransfer.gallery.CameraGallerySession
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -122,7 +121,6 @@ class CameraRuntimeServicePolicyTest {
 
     private class RecordingRuntime : CameraSessionRuntime {
         override val snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
-        override val gallerySession = MutableStateFlow<CameraGallerySession?>(null)
         var cancellationCount = 0
         val envelopes = mutableListOf<CameraRuntimeCommandEnvelope>()
 
