@@ -35,12 +35,13 @@ class CameraCatalogRuntimeTest {
             CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
         }
 
-        val candidate = runtime.query(gateway, "all", CatalogCandidateKind.AUTHORITATIVE)
+        val resolution = runtime.query(gateway, "all", CatalogCandidateKind.AUTHORITATIVE)
 
         assertNull(runtime.publishedGallery.value)
-        val published = runtime.installGallerySnapshot(candidate)
+        val published = runtime.installGallerySnapshot(resolution)
         assertSame(published, runtime.publishedGallery.value)
-        assertEquals(candidate.identity, published.identity)
+        assertEquals(resolution.query.cameraID, published.identity.cameraID)
+        assertEquals(resolution.query.sessionID, published.identity.sessionID)
     }
 
     @Test
@@ -57,6 +58,22 @@ class CameraCatalogRuntimeTest {
 
         assertTrue(failure is IllegalStateException)
         assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun ephemeralQueryDoesNotAdvanceInstalledGalleryIdentity() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val first = runtime.installGallerySnapshot(runtime.query(gateway, "gallery:first"))
+
+        runtime.query(gateway, "quick:ephemeral", CatalogCandidateKind.EPHEMERAL)
+        val second = runtime.installGallerySnapshot(runtime.query(gateway, "gallery:second"))
+
+        assertEquals(first.identity.catalogGeneration + 1, second.identity.catalogGeneration)
     }
 
     @Test
@@ -79,8 +96,35 @@ class CameraCatalogRuntimeTest {
         releaseQuery.complete(Unit)
 
         assertTrue(stale.await().isFailure)
-        assertFalse(runtime.validatedCandidate.value?.identity?.sessionID == first.sessionID)
+        assertFalse(runtime.validatedResolution.value?.query?.sessionID == first.sessionID)
         assertNull(runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun staleSameSessionQueryCannotAffectInstalledGallery() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val initialGateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+        }
+        val installed = runtime.installGallerySnapshot(runtime.query(initialGateway, "gallery"))
+        val staleStarted = CompletableDeferred<Unit>()
+        val releaseStale = CompletableDeferred<Unit>()
+        val staleGateway = FakeCatalogGateway(session) { query ->
+            staleStarted.complete(Unit)
+            releaseStale.await()
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 2)))
+        }
+
+        val stale = async { runCatching { runtime.query(staleGateway, "quick:stale", CatalogCandidateKind.EPHEMERAL) } }
+        staleStarted.await()
+        runtime.query(initialGateway, "quick:newer", CatalogCandidateKind.EPHEMERAL)
+        releaseStale.complete(Unit)
+
+        assertTrue(stale.await().isFailure)
+        assertEquals(installed.identity, runtime.publishedGallery.value?.identity)
+        assertEquals(listOf(1L), runtime.publishedGallery.value?.media?.map { it.locator.objectHandle })
     }
 
     @Test
@@ -90,8 +134,8 @@ class CameraCatalogRuntimeTest {
         runtime.beginSession(session)
         val gateway = FakeCatalogGateway(session) { query -> CameraCatalogSnapshot(query.identity, emptyList()) }
 
-        val first = runtime.query(gateway, "all")
-        val second = runtime.query(gateway, "favorites")
+        val first = runtime.installGallerySnapshot(runtime.query(gateway, "all"))
+        val second = runtime.installGallerySnapshot(runtime.query(gateway, "favorites"))
 
         assertEquals(first.identity.catalogGeneration + 1, second.identity.catalogGeneration)
     }
@@ -244,7 +288,7 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
-    fun everyMetadataReplacementHasNewSnapshotIdAndOldRevisionCannotOverwriteNewer() = runBlocking {
+    fun everyMetadataReplacementKeepsSnapshotIdAndAdvancesMetadataRevision() = runBlocking {
         val session = sessionIdentity()
         val runtime = CameraCatalogRuntime(snapshotIDFactory = UUID::randomUUID)
         runtime.beginSession(session)
@@ -261,9 +305,33 @@ class CameraCatalogRuntimeTest {
         ).join()
 
         assertEquals(2, replacements.size)
-        assertEquals(listOf(initial.identity.catalogGeneration, initial.identity.catalogGeneration), replacements.map { it.identity.catalogGeneration })
-        assertNotEquals(initial.identity.snapshotID, replacements[0].identity.snapshotID)
-        assertNotEquals(replacements[0].identity.snapshotID, replacements[1].identity.snapshotID)
+        assertEquals(listOf(initial.identity, initial.identity), replacements.map { it.identity })
+        assertEquals(listOf(1L, 2L), replacements.map { it.metadataRevision })
+    }
+
+    @Test
+    fun metadataExpansionKeepsInstalledIdentityAndIncrementsMetadataRevision() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val initial = runtime.installGallerySnapshot(
+            runtime.query(
+                FakeCatalogGateway(session) { query ->
+                    CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
+                },
+                "all",
+            ),
+        )
+
+        runtime.startMetadataExpansion(
+            gateway = resolvingGateway(session),
+            snapshot = initial,
+            batchSize = 1,
+        ).join()
+
+        val replacement = requireNotNull(runtime.publishedGallery.value)
+        assertEquals(initial.identity, replacement.identity)
+        assertEquals(initial.metadataRevision + 1, replacement.metadataRevision)
     }
 
     @Test

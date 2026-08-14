@@ -7,6 +7,7 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraRuntimeMediaKey
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
@@ -62,6 +63,35 @@ class CameraCatalogHydrationTest {
         }
     }
 
+    @Test
+    fun metadataHydrationDoesNotChangeStableRuntimeMediaKey() = runBlocking {
+        val session = sessionIdentity()
+        val unresolved = placeholder(session, 7).copy(
+            identity = placeholder(session, 7).identity.copy(
+                storageIdentity = "1",
+                parentPathFingerprint = "dcim/100_fuji",
+                filename = "UNRESOLVED.JPG",
+                size = 1,
+                strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
+            ),
+        )
+        val snapshot = CameraGallerySnapshot(catalogIdentity(session), listOf(unresolved))
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+
+        val hydrated = runtime.hydrateSelectedMedia(
+            gateway = RecordingGateway(session),
+            snapshot = snapshot,
+            orderedHandles = listOf(7),
+        ).single()
+
+        assertEquals(CameraRuntimeMediaKey.forMedia(unresolved), CameraRuntimeMediaKey.forMedia(hydrated))
+        assertEquals(
+            "media:${session.cameraID}:${session.sessionID}:7:original",
+            CameraRuntimeMediaKey.forMedia(hydrated),
+        )
+    }
+
     private class RecordingGateway(
         override val identity: CameraSessionIdentity,
     ) : GalleryMediaGateway {
@@ -94,7 +124,6 @@ class CameraCatalogHydrationTest {
         sessionID = session.sessionID,
         catalogGeneration = 1,
         snapshotID = UUID.randomUUID(),
-        queryFingerprint = "all",
     )
 
     private fun placeholder(session: CameraSessionIdentity, handle: Long) = CameraMediaReference(

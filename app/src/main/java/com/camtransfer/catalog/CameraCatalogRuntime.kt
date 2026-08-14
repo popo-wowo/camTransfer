@@ -4,6 +4,7 @@ import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CatalogMediaGateway
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,13 +20,15 @@ import com.camtransfer.protocol.PtpObjectFormat
 
 class CameraCatalogRuntime(
     private val snapshotIDFactory: () -> UUID = UUID::randomUUID,
+    private val queryIDFactory: () -> UUID = UUID::randomUUID,
 ) {
     private val mutex = Mutex()
     private var session: CameraSessionIdentity? = null
     private var catalogGeneration = 0L
+    private var currentQueryID: UUID? = null
 
-    private val _validatedCandidate = MutableStateFlow<CameraCatalogCandidate?>(null)
-    val validatedCandidate: StateFlow<CameraCatalogCandidate?> = _validatedCandidate.asStateFlow()
+    private val _validatedResolution = MutableStateFlow<CameraCatalogResolution?>(null)
+    val validatedResolution: StateFlow<CameraCatalogResolution?> = _validatedResolution.asStateFlow()
 
     private val _publishedGallery = MutableStateFlow<CameraGallerySnapshot?>(null)
     val publishedGallery: StateFlow<CameraGallerySnapshot?> = _publishedGallery.asStateFlow()
@@ -33,7 +36,8 @@ class CameraCatalogRuntime(
     suspend fun beginSession(identity: CameraSessionIdentity) = mutex.withLock {
         session = identity
         catalogGeneration = 0
-        _validatedCandidate.value = null
+        currentQueryID = null
+        _validatedResolution.value = null
         _publishedGallery.value = null
     }
 
@@ -41,7 +45,8 @@ class CameraCatalogRuntime(
         if (session != identity) return@withLock
         session = null
         catalogGeneration = 0
-        _validatedCandidate.value = null
+        currentQueryID = null
+        _validatedResolution.value = null
         _publishedGallery.value = null
     }
 
@@ -49,18 +54,18 @@ class CameraCatalogRuntime(
         gateway: CatalogMediaGateway,
         queryFingerprint: String,
         kind: CatalogCandidateKind = CatalogCandidateKind.AUTHORITATIVE,
-    ): CameraCatalogCandidate {
+    ): CameraCatalogResolution {
         require(queryFingerprint.isNotBlank()) { "catalog query fingerprint must not be blank" }
         val query = mutex.withLock {
             val current = requireNotNull(session) { "catalog session is not active" }
             require(gateway.identity == current) { "catalog gateway belongs to a stale camera session" }
-            catalogGeneration += 1
+            val queryID = queryIDFactory()
+            currentQueryID = queryID
             CameraCatalogQuery(
-                CameraCatalogIdentity(
+                CameraCatalogQueryIdentity(
                     cameraID = current.cameraID,
                     sessionID = current.sessionID,
-                    catalogGeneration = catalogGeneration,
-                    snapshotID = snapshotIDFactory(),
+                    queryID = queryID,
                     queryFingerprint = queryFingerprint,
                 ),
             )
@@ -70,34 +75,41 @@ class CameraCatalogRuntime(
         check(transportSnapshot.identity == query.identity) {
             "transport changed CatalogRuntime-owned query identity"
         }
-        val candidate = CameraCatalogCandidate(
-            identity = query.identity,
+        val resolution = CameraCatalogResolution(
+            query = query.identity,
             media = transportSnapshot.media.toList(),
             kind = kind,
         )
         return mutex.withLock {
             val current = requireNotNull(session) { "catalog session ended while query was running" }
-            check(candidate.identity.belongsTo(current)) { "catalog query belongs to a stale camera session" }
-            check(candidate.identity.catalogGeneration == catalogGeneration) {
-                "catalog query result belongs to a stale generation"
+            check(resolution.query.belongsTo(current)) { "catalog query belongs to a stale camera session" }
+            check(resolution.query.queryID == currentQueryID) {
+                "catalog query result belongs to a stale query"
             }
-            validateCandidateMedia(candidate, current)
-            _validatedCandidate.value = candidate
-            candidate
+            validateResolutionMedia(resolution, current)
+            _validatedResolution.value = resolution
+            resolution
         }
     }
 
-    suspend fun installGallerySnapshot(candidate: CameraCatalogCandidate): CameraGallerySnapshot =
+    suspend fun installGallerySnapshot(resolution: CameraCatalogResolution): CameraGallerySnapshot =
         mutex.withLock {
-            check(candidate.kind == CatalogCandidateKind.AUTHORITATIVE) {
-                "ephemeral catalog candidates cannot be installed as Gallery snapshots"
+            check(resolution.kind == CatalogCandidateKind.AUTHORITATIVE) {
+                "ephemeral catalog resolutions cannot be installed as Gallery snapshots"
             }
             val current = requireNotNull(session) { "catalog session is not active" }
-            check(candidate.identity.belongsTo(current)) { "catalog candidate belongs to a stale session" }
-            check(_validatedCandidate.value?.identity == candidate.identity) {
-                "only the current validated catalog candidate can be published"
+            check(resolution.query.belongsTo(current)) { "catalog resolution belongs to a stale session" }
+            check(_validatedResolution.value?.query == resolution.query && currentQueryID == resolution.query.queryID) {
+                "only the current validated catalog resolution can be published"
             }
-            CameraGallerySnapshot(candidate.identity, candidate.media.toList()).also {
+            catalogGeneration += 1
+            val identity = CameraCatalogIdentity(
+                cameraID = current.cameraID,
+                sessionID = current.sessionID,
+                catalogGeneration = catalogGeneration,
+                snapshotID = snapshotIDFactory(),
+            )
+            CameraGallerySnapshot(identity, resolution.media.toList()).also {
                 _publishedGallery.value = it
             }
         }
@@ -119,16 +131,37 @@ class CameraCatalogRuntime(
         snapshot: CameraGallerySnapshot,
         orderedHandles: List<Long>,
     ): List<com.camtransfer.media.CameraMediaReference> {
+        val current = mutex.withLock { requireNotNull(session) { "catalog session is not active" } }
+        require(snapshot.identity.belongsTo(current)) { "snapshot belongs to a stale camera session" }
+        return hydrateSelectedMedia(gatewayIdentity, readObjectInfo, snapshot.media, orderedHandles)
+    }
+
+    suspend fun hydrateSelectedMedia(
+        gatewayIdentity: CameraSessionIdentity,
+        readObjectInfo: suspend (com.camtransfer.media.CameraMediaReference) -> com.camtransfer.media.CameraObjectDetails,
+        resolution: CameraCatalogResolution,
+        orderedHandles: List<Long>,
+    ): List<com.camtransfer.media.CameraMediaReference> {
         val current = mutex.withLock {
             requireNotNull(session) { "catalog session is not active" }
         }
-        require(snapshot.identity.belongsTo(current)) {
-            "snapshot belongs to a stale camera session"
+        require(resolution.query.belongsTo(current)) {
+            "catalog resolution belongs to a stale camera session"
         }
+        return hydrateSelectedMedia(gatewayIdentity, readObjectInfo, resolution.media, orderedHandles)
+    }
+
+    private suspend fun hydrateSelectedMedia(
+        gatewayIdentity: CameraSessionIdentity,
+        readObjectInfo: suspend (com.camtransfer.media.CameraMediaReference) -> com.camtransfer.media.CameraObjectDetails,
+        media: List<com.camtransfer.media.CameraMediaReference>,
+        orderedHandles: List<Long>,
+    ): List<com.camtransfer.media.CameraMediaReference> {
+        val current = mutex.withLock { requireNotNull(session) { "catalog session is not active" } }
         require(gatewayIdentity == current) {
             "metadata gateway belongs to a stale camera session"
         }
-        val byHandle = snapshot.media.associateBy { it.locator.objectHandle }
+        val byHandle = media.associateBy { it.locator.objectHandle }
         val uniqueHandles = orderedHandles.distinct()
         require(uniqueHandles.all { it in byHandle }) {
             "selected media is not part of the published Catalog"
@@ -190,7 +223,7 @@ class CameraCatalogRuntime(
             val replacements = snapshot.media.toMutableList()
             var resolvedCount = snapshot.resolvedMetadataCount
             var failedCount = snapshot.failedMetadataCount
-            var snapshotRevision = snapshot.snapshotRevision
+            var metadataRevision = snapshot.metadataRevision
             snapshot.media.filterNot { it.metadataResolved }.chunked(batchSize).forEach { batch ->
                 batch.forEach { media ->
                     val details = try {
@@ -226,21 +259,18 @@ class CameraCatalogRuntime(
                     totalHandles = snapshot.totalHandles,
                     failedMetadataCount = failedCount,
                     metadataComplete = resolvedCount + failedCount >= snapshot.totalHandles,
-                    snapshotRevision = ++snapshotRevision,
+                    metadataRevision = ++metadataRevision,
                 )
-                val revisionedReplacement = replacement.copy(identity = replacement.identity.copy(snapshotID = snapshotIDFactory()))
                 val accepted = mutex.withLock {
                     val current = _publishedGallery.value ?: return@withLock false
-                    if (current.identity.cameraID != snapshot.identity.cameraID ||
-                        current.identity.sessionID != snapshot.identity.sessionID ||
-                        current.identity.catalogGeneration != snapshot.identity.catalogGeneration ||
-                        current.snapshotRevision + 1 != revisionedReplacement.snapshotRevision
+                    if (current.identity != snapshot.identity ||
+                        current.metadataRevision + 1 != replacement.metadataRevision
                     ) return@withLock false
-                    _publishedGallery.value = revisionedReplacement
+                    _publishedGallery.value = replacement
                     // Keep the authoritative Catalog and its Gallery projection on the same
                     // revision. A cancellation between these two publications would otherwise
                     // leave Gallery permanently behind the revision fence on the next resume.
-                    onSnapshot(revisionedReplacement)
+                    onSnapshot(replacement)
                     true
                 }
                 if (!accepted) return@launch
@@ -248,14 +278,14 @@ class CameraCatalogRuntime(
         }
     }
 
-    private fun validateCandidateMedia(
-        candidate: CameraCatalogCandidate,
+    private fun validateResolutionMedia(
+        resolution: CameraCatalogResolution,
         current: CameraSessionIdentity,
     ) {
-        require(candidate.media.all { media ->
+        require(resolution.media.all { media ->
             media.identity.cameraID == current.cameraID &&
                 media.locator.sessionID == current.sessionID
-        }) { "catalog candidate contains media from another camera session" }
+        }) { "catalog resolution contains media from another camera session" }
     }
 
     private companion object {

@@ -49,11 +49,33 @@ data class CameraCatalogIdentity(
     val sessionID: UUID,
     val catalogGeneration: Long,
     val snapshotID: UUID,
-    val queryFingerprint: String,
 ) {
     init {
         require(cameraID.isNotBlank()) { "cameraID must not be blank" }
         require(catalogGeneration > 0) { "catalogGeneration must be positive" }
+    }
+
+    @Deprecated("Installed Gallery identity no longer contains query identity")
+    constructor(
+        cameraID: String,
+        sessionID: UUID,
+        catalogGeneration: Long,
+        snapshotID: UUID,
+        @Suppress("UNUSED_PARAMETER") queryFingerprint: String,
+    ) : this(cameraID, sessionID, catalogGeneration, snapshotID)
+
+    fun belongsTo(session: CameraSessionIdentity): Boolean =
+        cameraID == session.cameraID && sessionID == session.sessionID
+}
+
+data class CameraCatalogQueryIdentity(
+    val cameraID: String,
+    val sessionID: UUID,
+    val queryID: UUID,
+    val queryFingerprint: String,
+) {
+    init {
+        require(cameraID.isNotBlank()) { "cameraID must not be blank" }
         require(queryFingerprint.isNotBlank()) { "queryFingerprint must not be blank" }
     }
 

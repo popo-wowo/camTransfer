@@ -1,6 +1,6 @@
 package com.camtransfer.media
 
-import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import com.camtransfer.testing.FakeTransportScript
@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -140,7 +141,7 @@ class CameraMediaSchedulerTest {
                 query: CameraCatalogQuery,
             ): CameraCatalogSnapshot {
                 gallery.readThumbnail(mediaReference(handle = 9, identity.sessionID))
-                return catalogSnapshot(identity, query.fingerprint)
+                return CameraCatalogSnapshot(query.identity, emptyList())
             }
         }
         val session = ActiveCameraSession.create(
@@ -178,6 +179,37 @@ class CameraMediaSchedulerTest {
 
         assertTrue(failure is IllegalArgumentException)
         assertEquals(emptyList<String>(), script.calls)
+    }
+
+    @Test
+    fun catalogSchedulerPreservesRuntimeOwnedQueryFenceThroughTransport() = runBlocking {
+        val identity = sessionIdentity()
+        val queryIdentity = catalogIdentity(identity, "all")
+        var transported: CameraCatalogQueryIdentity? = null
+        val operations = object : StubTransportOperations() {
+            override suspend fun queryCatalog(
+                context: CameraCommandContext,
+                query: CameraCatalogQuery,
+            ): CameraCatalogSnapshot {
+                transported = query.identity
+                return CameraCatalogSnapshot(query.identity, emptyList())
+            }
+        }
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+        )
+        val access = session.acquireCatalogReplacementAccess("catalog-query-fence") { }
+
+        val snapshot = try {
+            access.gateway.queryCatalog(CameraCatalogQuery(queryIdentity))
+        } finally {
+            access.release()
+        }
+
+        assertSame(queryIdentity, transported)
+        assertSame(queryIdentity, snapshot.identity)
     }
 
     @Test
@@ -411,22 +443,13 @@ class CameraMediaSchedulerTest {
         ),
     )
 
-    private fun catalogSnapshot(
-        identity: CameraSessionIdentity,
-        fingerprint: String,
-    ): CameraCatalogSnapshot = CameraCatalogSnapshot(
-        identity = catalogIdentity(identity, fingerprint),
-        media = emptyList(),
-    )
-
     private fun catalogIdentity(
         identity: CameraSessionIdentity,
         fingerprint: String,
-    ): CameraCatalogIdentity = CameraCatalogIdentity(
+    ): CameraCatalogQueryIdentity = CameraCatalogQueryIdentity(
             cameraID = identity.cameraID,
             sessionID = identity.sessionID,
-            catalogGeneration = 1,
-            snapshotID = UUID.randomUUID(),
+            queryID = UUID.randomUUID(),
             queryFingerprint = fingerprint,
     )
 

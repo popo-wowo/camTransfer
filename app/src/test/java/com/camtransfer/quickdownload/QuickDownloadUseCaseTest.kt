@@ -67,7 +67,7 @@ class QuickDownloadUseCaseTest {
             queryFingerprint = "quick:test",
         )
 
-        assertEquals(CatalogCandidateKind.EPHEMERAL, selection.candidate.kind)
+        assertEquals(CatalogCandidateKind.EPHEMERAL, selection.resolution.kind)
         assertEquals(listOf(jpg), selection.media)
         assertNull(catalogRuntime.publishedGallery.value)
     }

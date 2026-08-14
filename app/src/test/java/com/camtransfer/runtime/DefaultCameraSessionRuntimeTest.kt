@@ -526,7 +526,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun catalogRefreshFailureRetainsPreviousPublishedIdentityAndGallerySession() = runBlocking {
+    fun catalogRefreshFailureRestoresPreviousGalleryExecutionAdmissionAndPresentation() = runBlocking {
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
             journal,
@@ -542,12 +542,14 @@ class DefaultCameraSessionRuntimeTest {
         val result = runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "refresh-second", "second"))
 
         assertTrue(result is CameraRuntimeCommandResult.Failed)
-        val ready = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
         assertEquals(
-            CameraCatalogState.FailedRecoverable(ready, previousIdentity),
+            CameraCatalogState.PublishedGallerySnapshot(previousIdentity),
             runtime.snapshot.value.catalog,
         )
+        assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(previousGallery === runtime.gallerySession.value)
+        assertTrue(previousGallery.loadThumbnail(operations.media))
+        assertArrayEquals(byteArrayOf(7), previousGallery.thumbnails.value[1])
         runtime.close()
     }
 
@@ -885,7 +887,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun quickDownloadKeepSessionExplicitlyReloadsAndInstallsNewGallerySnapshot() = runBlocking {
+    fun quickDownloadKeepSessionPreservesGalleryUntilExplicitAuthoritativeReload() = runBlocking {
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
             journal,
@@ -913,21 +915,23 @@ class DefaultCameraSessionRuntimeTest {
             ),
         )
         awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
-        withTimeout(2_000) {
-            while (runtime.gallerySession.value?.snapshot?.identity?.snapshotID == previousSnapshotID) delay(1)
-        }
 
         assertTrue(runtime.snapshot.value.session is CameraSessionState.TransportReady)
         assertTrue(runtime.snapshot.value.galleryReady)
-        assertEquals(3, operations.queryCount)
+        assertEquals(2, operations.queryCount)
         assertEquals(1, operations.originalWrites)
+        assertEquals(previousSnapshotID, runtime.gallerySession.value?.snapshot?.identity?.snapshotID)
+
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("explicit-reload"), "explicit-reload", "reload"))
+
+        assertEquals(3, operations.queryCount)
         assertFalse(previousSnapshotID == runtime.gallerySession.value?.snapshot?.identity?.snapshotID)
         runtime.close()
     }
 
     @Test
-    fun quickDownloadReloadFailurePublishesRecoverableCatalogAndMailboxAcceptsNextCommand() = runBlocking {
-        val operations = FakeOperations().apply { catalogFailuresAt += 3 }
+    fun cancelledQuickQueryRestoresPreviousGalleryAndMailboxAcceptsNextCommand() = runBlocking {
+        val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
             journal,
             SessionMutationCoordinator(CameraSessionFactory { context ->
@@ -937,10 +941,12 @@ class DefaultCameraSessionRuntimeTest {
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "reload-fail-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("before-failure"), "before-failure", "before"))
-        val previous = requireNotNull(runtime.gallerySession.value).snapshot.identity
+        val previousGallery = requireNotNull(runtime.gallerySession.value)
+        val previous = previousGallery.snapshot.identity
+        operations.catalogFailure = kotlinx.coroutines.CancellationException("quick query cancelled")
         val batchID = UUID.randomUUID()
 
-        runtime.send(
+        val result = runtime.send(
             envelope(
                 CameraRuntimeCommand.StartQuickDownload(
                     batchID = batchID,
@@ -953,15 +959,12 @@ class DefaultCameraSessionRuntimeTest {
                 batchID.toString(),
             ),
         )
-        withTimeout(2_000) {
-            while (runtime.snapshot.value.catalog !is CameraCatalogState.FailedRecoverable) delay(1)
-        }
-
-        val failed = runtime.snapshot.value.catalog as CameraCatalogState.FailedRecoverable
-        assertEquals(previous, failed.previous)
-        assertFalse(runtime.snapshot.value.galleryReady)
-        assertNull(runtime.gallerySession.value)
-        operations.catalogFailuresAt.clear()
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(CameraCatalogState.PublishedGallerySnapshot(previous), runtime.snapshot.value.catalog)
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(previousGallery === runtime.gallerySession.value)
+        assertTrue(previousGallery.loadThumbnail(operations.media))
+        operations.catalogFailure = null
         val next = withTimeout(2_000) {
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("after-failure"), "after-failure", "after"))
         }
@@ -971,7 +974,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun quickDownloadKeepSessionNeverReexposesOldGalleryBetweenEphemeralQueryAndFreshSnapshot() = runBlocking {
+    fun quickDownloadKeepsOldPresentationUntilExplicitReloadSuccessfullyInstalls() = runBlocking {
         val reloadGate = CompletableDeferred<Unit>()
         val downloadGate = CompletableDeferred<Unit>()
         val operations = FakeOperations().apply {
@@ -989,10 +992,6 @@ class DefaultCameraSessionRuntimeTest {
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("old-gallery"), "old-gallery", "old"))
         val heldOldGallery = requireNotNull(runtime.gallerySession.value)
         val oldSnapshotID = heldOldGallery.snapshot.identity.snapshotID
-        val observed = mutableListOf<CameraRuntimeSnapshot>()
-        val collector = launch { runtime.snapshot.collect { observed += it } }
-        withTimeout(2_000) { while (observed.isEmpty()) delay(1) }
-        val startIndex = observed.size
         val batchID = UUID.randomUUID()
 
         runtime.send(
@@ -1010,26 +1009,32 @@ class DefaultCameraSessionRuntimeTest {
         )
         awaitDownloadState(runtime) { it is CameraDownloadState.Active }
         assertFalse(runtime.snapshot.value.galleryReady)
-        assertNull(runtime.gallerySession.value)
-        assertFalse(heldOldGallery.loadThumbnail(operations.media))
+        assertTrue(heldOldGallery === runtime.gallerySession.value)
+        assertTrue(runCatching { heldOldGallery.loadThumbnail(operations.media) }.isFailure)
         downloadGate.complete(Unit)
-        withTimeout(2_000) { while (operations.queryCount < 3) delay(1) }
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
         assertTrue(runtime.snapshot.value.download is CameraDownloadState.Completed)
-        assertFalse(runtime.snapshot.value.galleryReady)
-        assertTrue(observed.drop(startIndex).none { it.galleryReady })
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(heldOldGallery === runtime.gallerySession.value)
+        assertEquals(oldSnapshotID, runtime.gallerySession.value?.snapshot?.identity?.snapshotID)
+        assertTrue(heldOldGallery.loadThumbnail(operations.media))
+
+        val reload = async {
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("explicit-after-quick"), "explicit-after-quick", "reload"))
+        }
+        withTimeout(2_000) { while (operations.queryCount < 3) delay(1) }
+        assertTrue(heldOldGallery === runtime.gallerySession.value)
+        assertEquals(oldSnapshotID, runtime.gallerySession.value?.snapshot?.identity?.snapshotID)
 
         reloadGate.complete(Unit)
-        withTimeout(2_000) {
-            while (!runtime.snapshot.value.galleryReady) delay(1)
-        }
+        assertTrue(reload.await() is CameraRuntimeCommandResult.Completed)
         val freshSnapshotID = requireNotNull(runtime.gallerySession.value).snapshot.identity.snapshotID
         assertFalse(oldSnapshotID == freshSnapshotID)
-        collector.cancelAndJoin()
         runtime.close()
     }
 
     @Test
-    fun quickDownloadEphemeralFailureRevokesOldGalleryPublishesRecoverableAndKeepsMailboxAlive() = runBlocking {
+    fun quickDownloadEphemeralFailureRestoresOldGalleryAdmissionAndKeepsMailboxAlive() = runBlocking {
         val operations = FakeOperations().apply { catalogFailuresAt += 2 }
         val runtime = DefaultCameraSessionRuntime(
             journal,
@@ -1058,15 +1063,12 @@ class DefaultCameraSessionRuntimeTest {
 
         assertTrue(result is CameraRuntimeCommandResult.Failed)
         assertEquals(
-            CameraCatalogState.FailedRecoverable(
-                (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity,
-                previous,
-            ),
+            CameraCatalogState.PublishedGallerySnapshot(previous),
             runtime.snapshot.value.catalog,
         )
-        assertFalse(runtime.snapshot.value.galleryReady)
-        assertNull(runtime.gallerySession.value)
-        assertFalse(heldOldGallery.loadThumbnail(operations.media))
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(heldOldGallery === runtime.gallerySession.value)
+        assertTrue(heldOldGallery.loadThumbnail(operations.media))
         operations.catalogFailuresAt.clear()
         val recovered = withTimeout(2_000) {
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("recovered"), "ephemeral-recovered", "recovered"))

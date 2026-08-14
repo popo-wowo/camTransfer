@@ -10,7 +10,7 @@ import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.TransferDownloadMode
-import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.io.ByteArrayOutputStream
@@ -31,13 +31,15 @@ class VendorWifiTransportOperationsTest {
         )
         val identity = sessionIdentity()
         val session = activeSession(identity, port)
-        val catalogIdentity = catalogIdentity(identity)
+        val queryIdentity = queryIdentity(identity)
 
         val catalog = session.acquireCatalogReplacementAccess("catalog") { }
-        val snapshot = try { catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity)) }
+        val snapshot = try { catalog.gateway.queryCatalog(CameraCatalogQuery(queryIdentity)) }
         finally { catalog.release() }
 
-        assertSame(catalogIdentity, snapshot.identity)
+        assertSame(queryIdentity, snapshot.identity)
+        assertEquals(queryIdentity.queryID, snapshot.identity.queryID)
+        assertEquals("all-media", snapshot.identity.queryFingerprint)
         assertEquals(listOf("load-catalog", "fast-initial-files"), port.calls)
         val media = snapshot.media.single()
         assertEquals(0xF0000001L, media.locator.objectHandle)
@@ -54,7 +56,7 @@ class VendorWifiTransportOperationsTest {
         val session = activeSession(identity, port)
         val catalog = session.acquireCatalogReplacementAccess("catalog") { }
         val media = try {
-            catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity(identity))).media.single()
+            catalog.gateway.queryCatalog(CameraCatalogQuery(queryIdentity(identity))).media.single()
         } finally { catalog.release() }
         val originalSink = RecordingDownloadSink()
         val compressedSink = RecordingDownloadSink()
@@ -89,7 +91,7 @@ class VendorWifiTransportOperationsTest {
         val session = activeSession(identity, port)
         val catalog = session.acquireCatalogReplacementAccess("catalog") { }
         val snapshot = try {
-            catalog.gateway.queryCatalog(CameraCatalogQuery(catalogIdentity(identity)))
+            catalog.gateway.queryCatalog(CameraCatalogQuery(queryIdentity(identity)))
         } finally { catalog.release() }
 
         assertEquals(2435, snapshot.media.size)
@@ -176,12 +178,11 @@ class VendorWifiTransportOperationsTest {
         generation = 1,
     )
 
-    private fun catalogIdentity(session: CameraSessionIdentity): CameraCatalogIdentity =
-        CameraCatalogIdentity(
+    private fun queryIdentity(session: CameraSessionIdentity): CameraCatalogQueryIdentity =
+        CameraCatalogQueryIdentity(
             cameraID = session.cameraID,
             sessionID = session.sessionID,
-            catalogGeneration = 1,
-            snapshotID = UUID.randomUUID(),
+            queryID = UUID.randomUUID(),
             queryFingerprint = "all-media",
         )
 

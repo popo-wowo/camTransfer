@@ -85,8 +85,9 @@ internal class CameraMediaScheduler(
         override val capabilities: CameraMediaCapabilities = this@CameraMediaScheduler.capabilities
 
         override suspend fun queryCatalog(query: CameraCatalogQuery): CameraCatalogSnapshot {
-            require(query.identity.cameraID == identity.cameraID)
-            require(query.identity.sessionID == identity.sessionID)
+            require(query.identity.belongsTo(identity)) {
+                "catalog query belongs to a stale camera session"
+            }
             arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.CATALOG_REPLACEMENT))
             return runPhysicalCommand(
                 operation = CameraMediaCommandOperation.QUERY_CATALOG,

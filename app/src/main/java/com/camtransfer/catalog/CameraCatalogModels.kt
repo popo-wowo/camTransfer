@@ -2,14 +2,15 @@ package com.camtransfer.catalog
 
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.CameraCatalogQueryIdentity
 
 enum class CatalogCandidateKind {
     AUTHORITATIVE,
     EPHEMERAL,
 }
 
-data class CameraCatalogCandidate(
-    val identity: CameraCatalogIdentity,
+data class CameraCatalogResolution(
+    val query: CameraCatalogQueryIdentity,
     val media: List<CameraMediaReference>,
     val kind: CatalogCandidateKind,
 )
@@ -21,5 +22,7 @@ data class CameraGallerySnapshot(
     val totalHandles: Int = media.size,
     val failedMetadataCount: Int = 0,
     val metadataComplete: Boolean = resolvedMetadataCount + failedMetadataCount >= totalHandles,
-    val snapshotRevision: Int = 0,
+    val metadataRevision: Long = 0,
+    @Deprecated("Use metadataRevision")
+    val snapshotRevision: Int = metadataRevision.toInt(),
 )

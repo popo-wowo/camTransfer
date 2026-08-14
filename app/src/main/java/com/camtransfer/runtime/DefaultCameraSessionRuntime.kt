@@ -61,9 +61,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 object CameraRuntimeMediaKey {
-    fun forMedia(media: CameraMediaReference): String =
-        DownloadRecoveryPolicy.stableMediaKey(media.identity)
-            ?: "session:${media.locator.sessionID}:${media.locator.objectHandle}"
+    fun forMedia(media: CameraMediaReference, mediaVariant: String = "original"): String {
+        require(mediaVariant.isNotBlank()) { "mediaVariant must not be blank" }
+        return "media:${media.identity.cameraID}:${media.locator.sessionID}:" +
+            "${media.locator.objectHandle}:$mediaVariant"
+    }
 }
 
 class DefaultCameraSessionRuntime(
@@ -411,20 +413,10 @@ class DefaultCameraSessionRuntime(
                     ),
                 ).getOrThrow()
                 is CameraRuntimeCommand.LoadGallery -> mutation.currentSession()?.identity?.let { session ->
-                    publish(
-                        CameraRuntimeEvent.CatalogFailedRecoverable(
-                            session = session,
-                            previous = catalogAttemptPrevious,
-                        ),
-                    )
+                    restoreCatalogAttemptState(session)
                 }
                 is CameraRuntimeCommand.StartQuickDownload -> mutation.currentSession()?.identity?.let { session ->
-                    publish(
-                        CameraRuntimeEvent.CatalogFailedRecoverable(
-                            session = session,
-                            previous = catalogAttemptPrevious,
-                        ),
-                    )
+                    restoreCatalogAttemptState(session)
                 }
                 else -> Unit
             }
@@ -511,15 +503,28 @@ class DefaultCameraSessionRuntime(
         }
         catalogAttemptPrevious = previous
         val nextCatalogGeneration =
-            (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
+            (catalogRuntime.publishedGallery.value?.identity?.catalogGeneration ?: 0) + 1
         publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextCatalogGeneration))
-        val candidate = try {
+        val resolution = try {
             catalogRuntime.query(catalogAccess.gateway, command.queryFingerprint)
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                catalogAccess.release()
+                restoreGalleryAdmission(session)
+            }
+            throw error
         } finally {
             catalogAccess.release()
         }
-        publish(CameraRuntimeEvent.CatalogValidated(session.identity, candidate.identity))
-        val published = catalogRuntime.installGallerySnapshot(candidate)
+        val published = try {
+            catalogRuntime.installGallerySnapshot(resolution)
+        } catch (error: Throwable) {
+            withContext(NonCancellable) { restoreGalleryAdmission(session) }
+            throw error
+        }
+        _gallerySession.value?.cancelMediaPipelines()
+        clearGalleryPublication()
+        publish(CameraRuntimeEvent.CatalogValidated(session.identity, published.identity))
         val newGalleryAccess = session.acquireGalleryAccess("gallery:${published.identity.snapshotID}")
         galleryAccess = newGalleryAccess
         val gallery = CameraGallerySession(
@@ -625,12 +630,6 @@ class DefaultCameraSessionRuntime(
         ) {
             previousCatalogIdentity().also {
                 catalogAttemptPrevious = it
-                it?.let { identity -> catalogRuntime.revokePublishedGallery(identity) }
-                val nextGeneration =
-                    (catalogRuntime.validatedCandidate.value?.identity?.catalogGeneration ?: 0) + 1
-                _gallerySession.value?.cancelMediaPipelines()
-                clearGalleryPublication()
-                publish(CameraRuntimeEvent.CatalogLoading(session.identity, nextGeneration))
             }
         } else {
             null
@@ -649,10 +648,17 @@ class DefaultCameraSessionRuntime(
                 rule = command.rule,
                 queryFingerprint = "quick:${command.batchID}:${command.rule.hashCode()}",
             )
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                catalogAccess.release()
+                restoreGalleryAdmission(session)
+            }
+            throw error
         } finally {
             catalogAccess.release()
         }
         if (selection.media.isEmpty()) {
+            restoreGalleryAdmission(session)
             routeQuickDownloadCompletion(
                 command.batchID,
                 command.completionPolicy,
@@ -663,15 +669,11 @@ class DefaultCameraSessionRuntime(
         }
         publish(CameraRuntimeEvent.DownloadAdmissionStarted(command.batchID))
         val access = acquireDownloadAccess(session, command.batchID)
-        val ephemeralSnapshot = com.camtransfer.catalog.CameraGallerySnapshot(
-            identity = selection.candidate.identity,
-            media = selection.candidate.media,
-        )
         val hydrated = try {
             catalogRuntime.hydrateSelectedMedia(
                 gatewayIdentity = access.gateway.identity,
                 readObjectInfo = access.gateway::readObjectInfo,
-                snapshot = ephemeralSnapshot,
+                resolution = selection.resolution,
                 orderedHandles = selection.media.map { it.locator.objectHandle },
             )
         } catch (error: Throwable) {
@@ -689,9 +691,15 @@ class DefaultCameraSessionRuntime(
             batchID = command.batchID,
             completionPolicy = request.completionPolicy,
             recovery = false,
-            reloadGalleryAfterCompletion = true,
+            reloadGalleryAfterCompletion = false,
             previousGallery = previousGallery,
-            onFinished = { access.release() },
+            onFinished = {
+                if (command.completionPolicy == DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY) {
+                    releaseDownloadAccess(session, access)
+                } else {
+                    access.release()
+                }
+            },
         ) { onAccepted ->
             downloadRuntime.execute(access.gateway, request, sink, onAccepted)
         }.toString()
@@ -735,7 +743,7 @@ class DefaultCameraSessionRuntime(
         connectionAttemptIdentity = null
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.ResolvingMedia(batchID)))
         val catalogAccess = session.acquireCatalogReplacementAccess("recovery-catalog:$batchID") { }
-        val candidate = try {
+        val resolution = try {
             catalogRuntime.query(
                 catalogAccess.gateway,
                 "recovery:$batchID",
@@ -744,7 +752,7 @@ class DefaultCameraSessionRuntime(
         } finally {
             catalogAccess.release()
         }
-        val mediaByStableKey = candidate.media.mapNotNull { media ->
+        val mediaByStableKey = resolution.media.mapNotNull { media ->
             DownloadRecoveryPolicy.stableMediaKey(media.identity)?.let { it to media }
         }.toMap()
         val completionPolicy = DownloadCompletionPolicy.valueOf(batch.completionPolicy)
@@ -754,7 +762,7 @@ class DefaultCameraSessionRuntime(
         val recoveryItems = journal.downloadItems(batchID)
         val matchedPairs = recoveryItems.mapNotNull { item ->
             val stableKey = item.stableMediaKey ?: return@mapNotNull null
-            val media = mediaByStableKey[stableKey] ?: candidate.media.filter {
+            val media = mediaByStableKey[stableKey] ?: resolution.media.filter {
                 DownloadRecoveryPolicy.matchesPathCandidate(stableKey, it.identity)
             }.singleOrNull() ?: return@mapNotNull null
             item to media
@@ -764,7 +772,7 @@ class DefaultCameraSessionRuntime(
             catalogRuntime.hydrateSelectedMedia(
                 gatewayIdentity = access.gateway.identity,
                 readObjectInfo = access.gateway::readObjectInfo,
-                snapshot = com.camtransfer.catalog.CameraGallerySnapshot(candidate.identity, candidate.media),
+                resolution = resolution,
                 orderedHandles = matched.map { it.locator.objectHandle },
             )
         } catch (error: Throwable) {
@@ -916,11 +924,40 @@ class DefaultCameraSessionRuntime(
         previousGallery: CameraCatalogIdentity?,
     ) {
         when (completionPolicy) {
-            DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY ->
-                reloadGalleryRecoverably(batchID, previousGallery, reason)
+            DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY -> {
+                val session = mutation.currentSession()?.identity
+                if (session != null && previousGallery != null && catalogRuntime.isCurrentPublished(previousGallery)) {
+                    publish(CameraRuntimeEvent.GalleryPublished(previousGallery, session.generation))
+                } else {
+                    reloadGalleryRecoverably(batchID, previousGallery, reason)
+                }
+            }
             DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION ->
                 disconnect(CameraRuntimeCommand.Disconnect("quick-download-$reason"))
         }
+    }
+
+    private suspend fun restoreCatalogAttemptState(session: CameraSessionIdentity) {
+        restoreGalleryAdmission(requireNotNull(mutation.currentSession()))
+        val previous = catalogAttemptPrevious
+        if (previous != null && catalogRuntime.isCurrentPublished(previous)) {
+            publish(CameraRuntimeEvent.GalleryPublished(previous, session.generation))
+        } else {
+            publish(CameraRuntimeEvent.CatalogFailedRecoverable(session, previous))
+        }
+    }
+
+    private suspend fun restoreGalleryAdmission(
+        session: com.camtransfer.media.ActiveCameraSession,
+    ) {
+        val gallery = _gallerySession.value ?: return
+        if (!catalogRuntime.isCurrentPublished(gallery.snapshot.identity)) return
+        if (galleryAccess != null) return
+        val replacement = session.acquireGalleryAccess("gallery-query-restore:${gallery.snapshot.identity.snapshotID}")
+        galleryAccess = replacement
+        gallery.replaceGateway(replacement.gateway)
+        gallery.resumeMediaPipelines()
+        startMetadataExpansion(replacement.gateway)
     }
 
     private suspend fun reloadGalleryRecoverably(

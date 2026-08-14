@@ -27,6 +27,9 @@ internal class VendorWifiTransportOperations(
         query: CameraCatalogQuery,
     ): CameraCatalogSnapshot {
         requireContext(context)
+        require(query.identity.belongsTo(identity)) {
+            "catalog query belongs to a stale Wi-Fi session"
+        }
         return FujifilmInitialCatalogStrategyDispatcher.query(initialCatalogStrategy) { _ ->
             port.loadCatalog()
             CameraCatalogSnapshot(

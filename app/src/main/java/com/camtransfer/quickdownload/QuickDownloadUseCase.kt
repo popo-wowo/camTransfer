@@ -1,6 +1,6 @@
 package com.camtransfer.quickdownload
 
-import com.camtransfer.catalog.CameraCatalogCandidate
+import com.camtransfer.catalog.CameraCatalogResolution
 import com.camtransfer.catalog.CameraCatalogRuntime
 import com.camtransfer.catalog.CameraDownloadScope
 import com.camtransfer.catalog.CameraMediaFilterCandidate
@@ -15,7 +15,7 @@ import com.camtransfer.persistence.RuntimeJournal
 import java.time.LocalDate
 
 data class QuickDownloadSelection(
-    val candidate: CameraCatalogCandidate,
+    val resolution: CameraCatalogResolution,
     val media: List<CameraMediaReference>,
 )
 
@@ -29,13 +29,13 @@ class QuickDownloadUseCase(
         rule: CameraMediaFilterRule,
         queryFingerprint: String,
     ): QuickDownloadSelection {
-        val candidate = catalogRuntime.query(
+        val resolution = catalogRuntime.query(
             gateway,
             queryFingerprint,
             CatalogCandidateKind.EPHEMERAL,
         )
         val downloadedKeys = if (rule.downloadScope == CameraDownloadScope.NOT_DOWNLOADED) {
-            candidate.media.mapNotNull { media ->
+            resolution.media.mapNotNull { media ->
                 DownloadRecoveryPolicy.stableMediaKey(media.identity)?.takeIf { key ->
                     journal.downloadedMedia(gateway.identity.cameraID, key) != null
                 }
@@ -44,7 +44,7 @@ class QuickDownloadUseCase(
             emptySet()
         }
         val filtered = CameraMediaFilterEngine.filter(
-            candidates = candidate.media.map { media ->
+            candidates = resolution.media.map { media ->
                 CameraMediaFilterCandidate(
                     value = media,
                     formats = CameraMediaFilterEngine.resolvedFormat(
@@ -67,6 +67,6 @@ class QuickDownloadUseCase(
             downloadedStableKeys = downloadedKeys,
             today = today(),
         )
-        return QuickDownloadSelection(candidate, filtered)
+        return QuickDownloadSelection(resolution, filtered)
     }
 }
