@@ -62,7 +62,8 @@ UI 只能提交 intent 和订阅 StateFlow；UI 不直接 launch 相机读取 co
 `CameraMediaOperationArbiter` 和 `CameraMediaScheduler` 不得成为两个竞争 owner：
 
 - Arbiter 只决定某类逻辑操作是否获得 session-scoped admission lease，以及何时需要 suspend/cancel-and-join 其他 owner；
-- Scheduler 只接受持有有效 lease 的物理命令，负责优先级、公平性、安全取消边界和唯一 PTP lane；
+- ActiveCameraSession 将 lease 封装成不可伪造的 admitted gateway capability object；业务调用者拿不到裸 gateway，也不需要把 lease 参数扩散到每个方法；
+- Scheduler 只接受 admitted capability object 内部携带的有效 lease，负责优先级、公平性、安全取消边界和唯一 PTP lane；
 - transport implementation 不能绕过 Scheduler 直接执行 PTP；
 - transfer mode coordinator 位于 Scheduler 的串行物理边界内，不能独立持有第二条命令通道。
 
@@ -92,7 +93,26 @@ ownerID
 issuedRevision
 ```
 
-Scheduler 在每个命令执行前校验 lease；session/generation 改变、lease 被撤销或 Runtime 进入 terminating 后，旧 lease 立即失效。逻辑 pipeline 可以独立维护状态，但物理相机访问必须由 Arbiter 统一发放。`GALLERY_SHARED` 不是物理并发，而是多个 Gallery intent 持有可调度的共享 admission，最终仍在同一 lane 上串行执行。
+Scheduler 在每个命令执行前校验 capability object 内封装的 lease；session/generation 改变、lease 被撤销或 Runtime 进入 terminating 后，旧 capability 立即失效。逻辑 pipeline 可以独立维护状态，但物理相机访问必须由 Arbiter 统一发放。`GALLERY_SHARED` 不是物理并发，而是多个 Gallery intent 持有可调度的 shared capability，最终仍在同一 lane 上串行执行。
+
+推荐边界：
+
+```kotlin
+interface CameraMediaAccess<out G> {
+    val gateway: G
+    val admission: CameraMediaAdmissionKind
+    suspend fun release()
+}
+
+suspend fun acquireGalleryAccess(ownerID: String): CameraMediaAccess<GalleryMediaGateway>
+suspend fun acquireCatalogAccess(ownerID: String): CameraMediaAccess<CatalogMediaGateway>
+suspend fun acquireDownloadExclusiveAccess(
+    ownerID: String,
+    suspendAndJoin: suspend () -> Unit,
+): CameraMediaAccess<DownloadMediaGateway>
+```
+
+`CameraMediaAccess.release()` 以 suspend 方式释放 admission，保证释放顺序可等待且不使用阻塞桥接。任何 raw transport gateway 都只能存在于 `ActiveCameraSession/CameraMediaScheduler` 内部，不能暴露给 Runtime、pipeline 或 UI。
 
 ### 4.2 优先级
 

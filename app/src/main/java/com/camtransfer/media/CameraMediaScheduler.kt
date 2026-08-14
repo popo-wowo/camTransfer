@@ -30,6 +30,7 @@ internal class CameraMediaScheduler(
     private val identity: CameraSessionIdentity,
     private val capabilities: CameraMediaCapabilities,
     private val operations: CameraTransportOperations,
+    private val arbiter: CameraMediaOperationArbiter,
 ) {
     private val lane = CameraMediaCommandLane()
     private val admissionMutex = Mutex()
@@ -119,6 +120,63 @@ internal class CameraMediaScheduler(
         }
     }
 
+    fun admittedGalleryGateway(lease: CameraMediaLease): GalleryMediaGateway = object : GalleryMediaGateway {
+        override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
+
+        override suspend fun readObjectInfo(media: CameraMediaReference): CameraObjectDetails {
+            validateMediaReference(media)
+            return runAdmittedGalleryCommand(
+                lease = lease,
+                operation = CameraMediaCommandOperation.READ_OBJECT_INFO,
+                priority = CameraMediaCommandPriority.OBJECT_DETAILS,
+            ) { context -> operations.readObjectInfo(context, media) }
+        }
+
+        override suspend fun readThumbnail(media: CameraMediaReference): ByteArray {
+            validateMediaReference(media)
+            return runAdmittedGalleryCommand(
+                lease = lease,
+                operation = CameraMediaCommandOperation.READ_THUMBNAIL,
+                priority = CameraMediaCommandPriority.VISIBLE_THUMBNAIL,
+            ) { context -> operations.readThumbnail(context, media) }
+        }
+
+        override suspend fun readPreview(media: CameraMediaReference): ByteArray {
+            validateMediaReference(media)
+            return runAdmittedGalleryCommand(
+                lease = lease,
+                operation = CameraMediaCommandOperation.READ_PREVIEW,
+                priority = CameraMediaCommandPriority.EXPLICIT_PREVIEW,
+            ) { context -> operations.readPreview(context, media) }
+        }
+    }
+
+    fun admittedDownloadGateway(lease: CameraMediaLease): DownloadMediaGateway = object : DownloadMediaGateway {
+        override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
+        override val capabilities: CameraMediaCapabilities = this@CameraMediaScheduler.capabilities
+
+        override suspend fun writeOriginal(media: CameraMediaReference, sink: CameraDownloadSink): Long {
+            validateMediaReference(media)
+            arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE))
+            return runDownloadExclusive(CameraMediaCommandOperation.WRITE_ORIGINAL) { context ->
+                arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE))
+                operations.writeOriginal(context, media, sink)
+            }
+        }
+
+        override suspend fun writeCompressed(media: CameraMediaReference, sink: CameraDownloadSink): Long {
+            check(capabilities.supportsCompressedDownload) {
+                "active camera session does not support compressed download"
+            }
+            validateMediaReference(media)
+            arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE))
+            return runDownloadExclusive(CameraMediaCommandOperation.WRITE_COMPRESSED) { context ->
+                arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE))
+                operations.writeCompressed(context, media, sink)
+            }
+        }
+    }
+
     suspend fun close(reason: String): PhysicalCleanupOutcome {
         val jobs = admissionMutex.withLock {
             closed = true
@@ -158,6 +216,24 @@ internal class CameraMediaScheduler(
                 galleryJobs -= job
                 activeJobs -= job
             }
+        }
+    }
+
+    private suspend fun <T> runAdmittedGalleryCommand(
+        lease: CameraMediaLease,
+        operation: CameraMediaCommandOperation,
+        priority: CameraMediaCommandPriority,
+        block: suspend (CameraCommandContext) -> T,
+    ): T {
+        val allowed = setOf(
+            CameraMediaAdmissionKind.GALLERY_SHARED,
+            CameraMediaAdmissionKind.HD_PREVIEW_EXCLUSIVE,
+            CameraMediaAdmissionKind.CATALOG_REPLACEMENT,
+        )
+        arbiter.requireValid(lease, allowed)
+        return runGalleryCommand(operation, priority) { context ->
+            arbiter.requireValid(lease, allowed)
+            block(context)
         }
     }
 

@@ -19,6 +19,7 @@ internal fun interface ActiveSessionInstallProbe {
 class ActiveCameraSession private constructor(
     val identity: CameraSessionIdentity,
     val capabilities: CameraMediaCapabilities,
+    private val arbiter: CameraMediaOperationArbiter,
     private val scheduler: CameraMediaScheduler,
     private val physicalCleanupOwner: PreparedCameraSessionOwnership?,
 ) {
@@ -29,12 +30,34 @@ class ActiveCameraSession private constructor(
     private val closeMutex = Mutex()
     private var closeResult: Result<PhysicalCleanupOutcome>? = null
 
+    internal suspend fun acquireGalleryAccess(ownerID: String): CameraMediaAccess<GalleryMediaGateway> {
+        val lease = arbiter.acquireGalleryShared(ownerID)
+        return DefaultCameraMediaAccess(
+            gateway = scheduler.admittedGalleryGateway(lease),
+            admission = lease.kind,
+            releaseAction = { arbiter.release(lease) },
+        )
+    }
+
+    internal suspend fun acquireDownloadExclusiveAccess(
+        ownerID: String,
+        suspendAndJoin: suspend () -> Unit,
+    ): CameraMediaAccess<DownloadMediaGateway> {
+        val lease = arbiter.acquireDownloadExclusive(ownerID, suspendAndJoin)
+        return DefaultCameraMediaAccess(
+            gateway = scheduler.admittedDownloadGateway(lease),
+            admission = lease.kind,
+            releaseAction = { arbiter.release(lease) },
+        )
+    }
+
     suspend fun close(reason: String): PhysicalCleanupOutcome = closeMutex.withLock {
         val terminal = closeResult ?: runCatching {
             withContext(NonCancellable) {
                 var operationsOutcome: PhysicalCleanupOutcome? = null
                 var operationsFailure: Throwable? = null
                 try {
+                    arbiter.close()
                     operationsOutcome = scheduler.close(reason)
                 } catch (failure: Throwable) {
                     operationsFailure = failure
@@ -57,21 +80,29 @@ class ActiveCameraSession private constructor(
             capabilities: CameraMediaCapabilities,
             operations: CameraTransportOperations,
         ): ActiveCameraSession {
-            val scheduler = CameraMediaScheduler(identity, capabilities, operations)
-            return ActiveCameraSession(identity, capabilities, scheduler, physicalCleanupOwner = null)
+            val arbiter = CameraMediaOperationArbiter(identity)
+            val scheduler = CameraMediaScheduler(identity, capabilities, operations, arbiter)
+            return ActiveCameraSession(identity, capabilities, arbiter, scheduler, physicalCleanupOwner = null)
         }
 
         internal suspend fun create(
             prepared: PreparedCameraSession,
             installProbe: ActiveSessionInstallProbe = ActiveSessionInstallProbe.None,
         ): ActiveCameraSession {
-            val scheduler = CameraMediaScheduler(prepared.identity, prepared.capabilities, prepared.operations)
+            val arbiter = CameraMediaOperationArbiter(prepared.identity)
+            val scheduler = CameraMediaScheduler(
+                prepared.identity,
+                prepared.capabilities,
+                prepared.operations,
+                arbiter,
+            )
             val ownership = prepared.transferOwnership()
             return try {
                 installProbe.afterOwnershipTransfer()
                 ActiveCameraSession(
                     identity = prepared.identity,
                     capabilities = prepared.capabilities,
+                    arbiter = arbiter,
                     scheduler = scheduler,
                     physicalCleanupOwner = ownership,
                 )
@@ -84,5 +115,20 @@ class ActiveCameraSession private constructor(
                 throw failure
             }
         }
+    }
+}
+
+private class DefaultCameraMediaAccess<out G>(
+    override val gateway: G,
+    override val admission: CameraMediaAdmissionKind,
+    private val releaseAction: suspend () -> Unit,
+) : CameraMediaAccess<G> {
+    private val releaseMutex = Mutex()
+    private var released = false
+
+    override suspend fun release() = releaseMutex.withLock {
+        if (released) return@withLock
+        released = true
+        releaseAction()
     }
 }

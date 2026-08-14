@@ -119,7 +119,6 @@ Expected: FAIL，原因是 terminal pipeline/admission/collection policy 尚未�
 
 **Files:**
 - Create: `app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt`
-- Modify: `app/src/main/java/com/camtransfer/media/CameraMediaGateways.kt`
 - Modify: `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
 - Modify: `app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt`
 - Test: `app/src/test/java/com/camtransfer/media/CameraMediaOperationArbiterTest.kt`
@@ -157,24 +156,23 @@ internal sealed interface CameraMediaAdmissionState {
 
 `acquireExclusive` 必须在 mutex 内先进入 `PendingExclusive` 并递增 revision，使旧 shared leases 立即失效；随后执行传入的 `suspendAndJoin`；最后才颁发 exclusive lease。失败时恢复 Idle 或进入 Terminating，不能短暂恢复 shared admission。
 
-- [ ] **Step 3: 让 gateway 调用显式携带 lease**
+- [ ] **Step 3: 用 capability object 封装 lease**
 
-把 gateway 签名收口为：
+保留现有业务 gateway 方法签名，把权限封装在不可伪造的 access object：
 
 ```kotlin
-interface GalleryMediaGateway {
-    val identity: CameraSessionIdentity
-    suspend fun readObjectInfo(lease: CameraMediaLease, media: CameraMediaReference): CameraObjectDetails
-    suspend fun readThumbnail(lease: CameraMediaLease, media: CameraMediaReference): ByteArray
-    suspend fun readPreview(lease: CameraMediaLease, media: CameraMediaReference): ByteArray
+interface CameraMediaAccess<out G> {
+    val gateway: G
+    val admission: CameraMediaAdmissionKind
+    suspend fun release()
 }
 ```
 
-Catalog 和 Download gateways 使用相同规则。
+`ActiveCameraSession` 提供 `acquireGalleryAccess`、`acquireCatalogAccess` 和 `acquireDownloadExclusiveAccess`。每个返回 gateway 都在 Scheduler 内部捕获对应 lease；raw Scheduler gateway 不再直接暴露。`release()` 以 suspend 方式释放 admission。
 
 - [ ] **Step 4: Scheduler 验证 lease 后才入 lane**
 
-移除 Scheduler 内部第二套 `exclusiveRelease/downloadLeaseMutex` 权限真相；Scheduler 保留唯一 command lane、priority 和 cancellation drain。每个命令在入队前及实际执行前都调用 `arbiter.requireValid(lease, allowedKinds)`。
+移除 Scheduler 内部第二套 `exclusiveRelease/downloadLeaseMutex` 权限真相；Scheduler 保留唯一 command lane、priority 和 cancellation drain。每个 admitted gateway 方法在入队前及实际执行前都调用 `arbiter.requireValid(capturedLease, allowedKinds)`。
 
 - [ ] **Step 5: 测试 stale generation、撤销和 exclusive**
 
@@ -191,7 +189,7 @@ Expected: PASS，0 failures。
 - [ ] **Step 7: 提交**
 
 ```bash
-git add app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt app/src/main/java/com/camtransfer/media/CameraMediaGateways.kt app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt app/src/test/java/com/camtransfer/media/CameraMediaOperationArbiterTest.kt app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt
+git add app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt app/src/test/java/com/camtransfer/media/CameraMediaOperationArbiterTest.kt app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt
 git commit -m "refactor(android): enforce global media admission leases"
 ```
 
@@ -628,4 +626,3 @@ Expected: device online、install success、App 有 PID。若 serial 变化，�
 - [ ] **Step 6: 最终 review**
 
 逐条对照设计文档 12 个章节，确认每个硬约束都有代码 owner、自动化测试和证据边界。然后使用 `superpowers:requesting-code-review`；修复所有 Critical/Important 后重新执行 Steps 1–5。
-
