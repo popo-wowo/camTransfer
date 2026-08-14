@@ -11,18 +11,29 @@ import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
+import com.camtransfer.media.CameraTransportTelemetrySource
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.connection.FujifilmInitialCatalogStrategyDispatcher
 import com.camtransfer.runtime.connection.InitialCatalogStrategyID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 
 internal class VendorWifiTransportOperations(
     private val identity: CameraSessionIdentity,
     private val port: VendorWifiMediaPort,
     private val initialCatalogStrategy: InitialCatalogStrategyID = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
-) : CameraTransportOperations {
+    override val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    override val telemetryContext: CameraRuntimeTelemetryContext = CameraRuntimeTelemetryContext(
+        sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+        generation = identity.generation,
+        executionState = CameraRuntimeExecutionState.GALLERY_READY,
+    ),
+) : CameraTransportOperations, CameraTransportTelemetrySource {
     override suspend fun queryCatalog(
         context: CameraCommandContext,
         query: CameraCatalogQuery,

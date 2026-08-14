@@ -31,6 +31,10 @@ import com.camtransfer.runtime.connection.FujifilmPreparedGallerySessionResult
 import com.camtransfer.runtime.connection.FujifilmProductionProtocolPrimitiveFactory
 import com.camtransfer.runtime.connection.InitialCatalogStrategyID
 import com.camtransfer.runtime.connection.PtpInitStrategyID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.wifi.WifiConnector
@@ -70,7 +74,13 @@ internal class VendorWifiCameraSessionFactory(
     companion object {
         fun production(
             primitives: VendorWifiProductionConnectionPrimitives,
+            telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
         ): VendorWifiCameraSessionFactory = VendorWifiCameraSessionFactory { context ->
+            val telemetryContext = CameraRuntimeTelemetryContext(
+                sessionID = CameraRuntimeCorrelationID.of(context.identity.sessionID.toString()),
+                generation = context.identity.generation,
+                executionState = CameraRuntimeExecutionState.CONNECTING,
+            )
             val handshakeLease = primitives.handshakeLease(context.expectedCameraID)
             val handshake = handshakeLease.handshake
             val engine = DefaultFujifilmProtocolEngine(
@@ -103,6 +113,10 @@ internal class VendorWifiCameraSessionFactory(
                                 identity = identity,
                                 port = port,
                                 initialCatalogStrategy = initialCatalogStrategy,
+                                telemetry = telemetry,
+                                telemetryContext = telemetryContext.copy(
+                                    executionState = CameraRuntimeExecutionState.GALLERY_READY,
+                                ),
                             ),
                             resource = LogicalGallerySessionResource(identity.sessionID.toString()).also(acquired),
                         )
@@ -112,6 +126,8 @@ internal class VendorWifiCameraSessionFactory(
                     directBluetoothDevice = primitives.directBluetoothDevice,
                     preferCompressedDownloads = primitives.preferCompressedDownloads,
                 ).backend(),
+                telemetry = telemetry,
+                telemetryContext = telemetryContext,
             )
             val orchestrator = CameraConnectionOrchestrator(
                 expectedCameraID = context.expectedCameraID,
@@ -128,6 +144,7 @@ internal class VendorWifiCameraSessionFactory(
                 engine = engine,
                 timeoutPolicy = productionConnectionTimeoutPolicy(),
                 onExecutionChanged = context::publishConnectionExecution,
+                telemetry = telemetry,
             )
             CameraConnectionOrchestratorContract(orchestrator::connect)
         }
