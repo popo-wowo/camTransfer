@@ -6,6 +6,7 @@ import com.camtransfer.persistence.entity.DownloadCommitEntity
 import com.camtransfer.persistence.entity.DownloadItemEntity
 import com.camtransfer.persistence.entity.DownloadedMediaEntity
 import com.camtransfer.persistence.entity.RuntimeCommandEntity
+import com.camtransfer.persistence.entity.RuntimeRecoveryEntity
 import com.camtransfer.runtime.AcceptedCameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandReplayPolicy
@@ -17,6 +18,7 @@ class RoomRuntimeJournal(
 ) : RuntimeJournal {
     private val commandDao = database.runtimeCommandDao()
     private val downloadDao = database.downloadJournalDao()
+    private val recoveryDao = database.runtimeRecoveryDao()
 
     override suspend fun acceptCommand(
         envelope: CameraRuntimeCommandEnvelope,
@@ -163,7 +165,7 @@ class RoomRuntimeJournal(
         downloadDao.findItems(batchID.toString()).map { it.toRecord() }
 
     override suspend fun persistDownloadCommit(commit: DownloadCommitJournalRecord) {
-        require(commit.phase == DownloadCommitJournalPhase.INTENT_PERSISTED) {
+        require(commit.commitStage == DownloadCommitJournalPhase.INTENT_PERSISTED) {
             "new download commit must start at intentPersisted"
         }
         require(commit.phaseVersion == 0L) { "new download commit phaseVersion must be zero" }
@@ -174,7 +176,8 @@ class RoomRuntimeJournal(
         itemID: UUID,
         expectedPhaseVersion: Long,
         newPhase: DownloadCommitJournalPhase,
-        stagingUriOrPath: String?,
+        appStagingPath: String?,
+        providerUri: String?,
         finalUri: String?,
         verifiedSize: Long?,
         verifiedHash: String?,
@@ -189,11 +192,32 @@ class RoomRuntimeJournal(
             itemID = itemID.toString(),
             expectedPhaseVersion = expectedPhaseVersion,
             newPhase = newPhase.name,
-            stagingUriOrPath = stagingUriOrPath,
+            stagingUriOrPath = appStagingPath,
+            providerUri = providerUri,
             finalUri = finalUri,
             verifiedSize = verifiedSize,
             verifiedHash = verifiedHash,
         ) == 1
+    }
+
+    override suspend fun recordDownloadCommitEvidence(
+        itemID: UUID,
+        errorClass: String?,
+        errorMessage: String?,
+        providerUpdateCount: Int?,
+        expectedBytes: Long?,
+        actualBytes: Long?,
+    ) {
+        check(
+            downloadDao.updateCommitEvidence(
+                itemID.toString(),
+                errorClass,
+                errorMessage,
+                providerUpdateCount,
+                expectedBytes,
+                actualBytes,
+            ) == 1,
+        ) { "cannot update evidence for unknown download commit $itemID" }
     }
 
     override suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord? =
@@ -219,6 +243,30 @@ class RoomRuntimeJournal(
         mediaKey: String,
     ): DownloadedMediaJournalRecord? =
         downloadDao.findDownloadedMedia(cameraID, mediaKey)?.toRecord()
+
+    override suspend fun persistRuntimeRecovery(record: RuntimeRecoveryJournalRecord) {
+        recoveryDao.upsert(
+            RuntimeRecoveryEntity(
+                lastStopCause = record.lastStopCause,
+                lastSessionID = record.lastSessionID?.toString(),
+                lastGeneration = record.lastGeneration,
+                cameraRecoveryRequired = record.cameraRecoveryRequired,
+                activeBatchID = record.activeBatchID?.toString(),
+                updatedAtEpochMillis = record.updatedAtEpochMillis,
+            ),
+        )
+    }
+
+    override suspend fun runtimeRecovery(): RuntimeRecoveryJournalRecord? = recoveryDao.find()?.let {
+        RuntimeRecoveryJournalRecord(
+            lastStopCause = it.lastStopCause,
+            lastSessionID = it.lastSessionID?.let(UUID::fromString),
+            lastGeneration = it.lastGeneration,
+            cameraRecoveryRequired = it.cameraRecoveryRequired,
+            activeBatchID = it.activeBatchID?.let(UUID::fromString),
+            updatedAtEpochMillis = it.updatedAtEpochMillis,
+        )
+    }
 
     private fun DownloadBatchJournalRecord.toEntity(): DownloadBatchEntity = DownloadBatchEntity(
         batchID = batchID.toString(),
@@ -284,12 +332,18 @@ class RoomRuntimeJournal(
             externalAllocationKey = externalAllocationKey,
             sinkType = sinkType,
             targetDescriptor = targetDescriptor,
-            stagingUriOrPath = stagingUriOrPath,
+            stagingUriOrPath = appStagingPath,
             finalUri = finalUri,
-            commitPhase = phase.name,
+            commitPhase = commitStage.name,
             phaseVersion = phaseVersion,
             verifiedSize = verifiedSize,
             verifiedHash = verifiedHash,
+            providerUri = providerUri,
+            errorClass = errorClass,
+            errorMessage = errorMessage,
+            providerUpdateCount = providerUpdateCount,
+            expectedBytes = expectedBytes,
+            actualBytes = actualBytes,
         )
 
     private fun DownloadCommitEntity.toRecord(): DownloadCommitJournalRecord =
@@ -298,12 +352,18 @@ class RoomRuntimeJournal(
             externalAllocationKey = externalAllocationKey,
             sinkType = sinkType,
             targetDescriptor = targetDescriptor,
-            stagingUriOrPath = stagingUriOrPath,
+            appStagingPath = stagingUriOrPath,
+            providerUri = providerUri,
             finalUri = finalUri,
-            phase = DownloadCommitJournalPhase.valueOf(commitPhase),
+            commitStage = DownloadCommitJournalPhase.valueOf(commitPhase),
             phaseVersion = phaseVersion,
             verifiedSize = verifiedSize,
             verifiedHash = verifiedHash,
+            errorClass = errorClass,
+            errorMessage = errorMessage,
+            providerUpdateCount = providerUpdateCount,
+            expectedBytes = expectedBytes,
+            actualBytes = actualBytes,
         )
 
     private fun DownloadedMediaJournalRecord.toEntity(): DownloadedMediaEntity =

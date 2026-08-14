@@ -276,6 +276,98 @@ class RoomRuntimeJournalTest {
     }
 
     @Test
+    fun runtimeRecoverySingletonSurvivesJournalReconstruction() = runBlocking {
+        val record = RuntimeRecoveryJournalRecord(
+            lastStopCause = "PROCESS_RECREATED",
+            lastSessionID = UUID.randomUUID(),
+            lastGeneration = 7,
+            cameraRecoveryRequired = false,
+            activeBatchID = UUID.randomUUID(),
+            updatedAtEpochMillis = 500,
+        )
+
+        journal.persistRuntimeRecovery(record)
+
+        assertEquals(record, RoomRuntimeJournal(database).runtimeRecovery())
+    }
+
+    @Test
+    fun runtimeRecoverySingletonSurvivesFileBackedDatabaseReopen() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val databaseName = "runtime-recovery-${UUID.randomUUID()}"
+        val record = RuntimeRecoveryJournalRecord(
+            lastStopCause = "SYSTEM_STOP",
+            lastSessionID = UUID.randomUUID(),
+            lastGeneration = 9,
+            cameraRecoveryRequired = true,
+            activeBatchID = UUID.randomUUID(),
+            updatedAtEpochMillis = 700,
+        )
+        val first = Room.databaseBuilder(context, CamTransferDatabase::class.java, databaseName).build()
+        RoomRuntimeJournal(first).persistRuntimeRecovery(record)
+        first.close()
+        val reopened = Room.databaseBuilder(context, CamTransferDatabase::class.java, databaseName).build()
+        try {
+            assertEquals(record, RoomRuntimeJournal(reopened).runtimeRecovery())
+        } finally {
+            reopened.close()
+        }
+        context.deleteDatabase(databaseName)
+        Unit
+    }
+
+    @Test
+    fun migration3To4PreservesCommitColumnsAndAddsRecoveryEvidence() {
+        val databaseName = "runtime-journal-migration-${UUID.randomUUID()}"
+        migrationHelper.createDatabase(databaseName, 3).apply {
+            execSQL(
+                """
+                INSERT INTO download_batch(batchID, cameraID, origin, attemptKind, completionPolicy,
+                    entitlementLeaseID, state, stateVersion, createdAtEpochMillis, updatedAtEpochMillis)
+                VALUES('batch-old', 'camera-a', 'GALLERY_MANUAL', 'NORMAL',
+                    'KEEP_SESSION_AND_RETURN_GALLERY', 'lease-old', 'PAUSED', 0, 1, 1)
+                """.trimIndent(),
+            )
+            execSQL(
+                """
+                INSERT INTO download_item(itemID, batchID, ordinal, batchMediaKey, stableMediaKey,
+                    identityStrength, transferMode, state, stateVersion, bytesTransferred,
+                    expectedBytes, updatedAtEpochMillis)
+                VALUES('item-old', 'batch-old', 0, 'stable-old', 'stable-old',
+                    'STORAGE_PATH_EXACT', 'ORIGINAL', 'COMMITTING', 0, 10, 10, 1)
+                """.trimIndent(),
+            )
+            execSQL(
+                """
+                INSERT INTO download_commit(itemID, externalAllocationKey, sinkType, targetDescriptor,
+                    stagingUriOrPath, finalUri, commitPhase, phaseVersion, verifiedSize, verifiedHash)
+                VALUES('item-old', 'allocation-old', 'MEDIA_STORE', 'Pictures/CamTransfer/old.RAF',
+                    '/files/camera-download-staging/old.staging', 'content://media/1',
+                    'COMMIT_STARTED', 3, 10, NULL)
+                """.trimIndent(),
+            )
+            close()
+        }
+
+        val migrated = migrationHelper.runMigrationsAndValidate(
+            databaseName,
+            4,
+            true,
+            CamTransferDatabase.MIGRATION_3_4,
+        )
+        migrated.query(
+            "SELECT stagingUriOrPath, commitPhase, providerUri, expectedBytes FROM download_commit WHERE itemID='item-old'",
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("/files/camera-download-staging/old.staging", cursor.getString(0))
+            assertEquals("COMMIT_STARTED", cursor.getString(1))
+            assertEquals("content://media/1", cursor.getString(2))
+            assertEquals(null, if (cursor.isNull(3)) null else cursor.getLong(3))
+        }
+        migrated.close()
+    }
+
+    @Test
     fun staleCommitPhaseCannotOverwriteNewerExternalSideEffect() = runBlocking {
         val fixture = createBatchFixture()
         val itemID = fixture.items.single().itemID
@@ -286,9 +378,10 @@ class RoomRuntimeJournalTest {
                 externalAllocationKey = "allocation-$itemID",
                 sinkType = "MEDIA_STORE",
                 targetDescriptor = "Pictures/CamTransfer/DSCF0001.JPG",
-                stagingUriOrPath = null,
+                appStagingPath = null,
+                providerUri = null,
                 finalUri = null,
-                phase = DownloadCommitJournalPhase.INTENT_PERSISTED,
+                commitStage = DownloadCommitJournalPhase.INTENT_PERSISTED,
                 phaseVersion = 0,
                 verifiedSize = null,
                 verifiedHash = null,
@@ -299,8 +392,9 @@ class RoomRuntimeJournalTest {
             journal.compareAndSetDownloadCommitPhase(
                 itemID = itemID,
                 expectedPhaseVersion = 0,
-                newPhase = DownloadCommitJournalPhase.SINK_ALLOCATED,
-                stagingUriOrPath = "content://pending/1",
+                newPhase = DownloadCommitJournalPhase.STAGING_ALLOCATED,
+                appStagingPath = "/files/camera-download-staging/1.staging",
+                providerUri = null,
                 finalUri = null,
                 verifiedSize = null,
                 verifiedHash = null,
@@ -311,7 +405,8 @@ class RoomRuntimeJournalTest {
                 itemID = itemID,
                 expectedPhaseVersion = 0,
                 newPhase = DownloadCommitJournalPhase.COMPLETED,
-                stagingUriOrPath = null,
+                appStagingPath = null,
+                providerUri = null,
                 finalUri = "content://final/stale",
                 verifiedSize = 1024,
                 verifiedHash = "stale",
@@ -319,8 +414,8 @@ class RoomRuntimeJournalTest {
         )
 
         assertEquals(
-            DownloadCommitJournalPhase.SINK_ALLOCATED,
-            journal.downloadCommit(itemID)?.phase,
+            DownloadCommitJournalPhase.STAGING_ALLOCATED,
+            journal.downloadCommit(itemID)?.commitStage,
         )
         assertEquals(1L, journal.downloadCommit(itemID)?.phaseVersion)
     }

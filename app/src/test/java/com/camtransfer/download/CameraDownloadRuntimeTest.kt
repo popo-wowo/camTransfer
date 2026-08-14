@@ -77,7 +77,7 @@ class CameraDownloadRuntimeTest {
         assertEquals(listOf(0, 1), journal.downloadItems(batchID).map { it.ordinal })
         val completedItems = journal.downloadItems(batchID)
         assertTrue(completedItems.all { it.state == DownloadItemJournalState.COMPLETED })
-        val commitPhases = completedItems.map { journal.downloadCommit(it.itemID)?.phase }
+        val commitPhases = completedItems.map { journal.downloadCommit(it.itemID)?.commitStage }
         assertTrue(commitPhases.all { it == DownloadCommitJournalPhase.COMPLETED })
         assertNull(journal.findRecoverableBatch())
         assertEquals(DownloadRuntimeState.Completed(batchID), runtime.state.value)
@@ -367,6 +367,39 @@ class CameraDownloadRuntimeTest {
         )
     }
 
+    @Test
+    fun crashAfterPublishReconcilesLocallyWithoutCameraGateway() = runBlocking {
+        val identity = sessionIdentity()
+        val sink = CrashAfterPublishSink(journal)
+        val runtime = CameraDownloadRuntime(journal, clock = { 100L })
+
+        val firstAttempt = runCatching {
+            runtime.execute(
+                gateway = RecordingDownloadGateway(identity, mutableListOf()),
+                request = DownloadBatchRequest(
+                    origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                    completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                    entitlementLeaseID = "lease-local",
+                    items = listOf(DownloadItemRequest(media(identity, 1), DownloadTransferMode.ORIGINAL)),
+                ),
+                sink = sink,
+            )
+        }
+        assertTrue(firstAttempt.isFailure)
+        val batchID = requireNotNull(journal.findRecoverableBatch()).batchID
+        val failedCommit = requireNotNull(journal.downloadCommit(journal.downloadItems(batchID).single().itemID))
+        assertEquals(DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, failedCommit.commitStage)
+        assertTrue(failedCommit.providerUri?.startsWith("content://media/") == true)
+        assertEquals("java.lang.IllegalStateException", failedCommit.errorClass)
+
+        assertEquals(
+            LocalDownloadReconcileResult.Completed,
+            CameraDownloadRuntime(journal, clock = { 200L }).reconcileLocal(batchID, sink),
+        )
+        assertEquals(1, sink.publishCalls)
+        assertEquals(DownloadCommitJournalPhase.COMPLETED, journal.downloadCommit(journal.downloadItems(batchID).single().itemID)?.commitStage)
+    }
+
     private class RecordingDownloadGateway(
         override val identity: CameraSessionIdentity,
         private val events: MutableList<String>,
@@ -416,6 +449,41 @@ class CameraDownloadRuntimeTest {
             stagingDescriptor: String?,
             finalUri: String?,
         ): DownloadReconciliation = DownloadReconciliation.Allocate
+    }
+
+    private class CrashAfterPublishSink(private val journal: RoomRuntimeJournal) : DownloadSink {
+        override val sinkType = DownloadSinkType.MEDIA_STORE
+        var published = false
+        var publishCalls = 0
+
+        override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation = object : DownloadAllocation {
+            override val stagingDescriptor = "/files/camera-download-staging/${intent.itemID}.staging"
+            override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T = block(OutputStream.nullOutputStream())
+            override suspend fun prepareProvider() = "content://media/${intent.itemID}"
+            override suspend fun copyToProvider() {
+                val persisted = requireNotNull(journal.downloadCommit(intent.itemID))
+                assertEquals(DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, persisted.commitStage)
+                assertEquals("content://media/${intent.itemID}", persisted.providerUri)
+            }
+            override suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult {
+                publishCalls += 1
+                published = true
+                error("simulated process death after provider publish")
+            }
+            override suspend fun commit(expectedBytes: Long): DownloadCommitResult = error("split commit required")
+            override suspend fun abort() = Unit
+        }
+
+        override suspend fun reconcile(
+            intent: DownloadSinkIntent,
+            persistedPhase: DownloadCommitJournalPhase,
+            stagingDescriptor: String?,
+            finalUri: String?,
+        ): DownloadReconciliation = if (published) {
+            DownloadReconciliation.AlreadyCommitted(requireNotNull(finalUri))
+        } else {
+            DownloadReconciliation.Allocate
+        }
     }
 
     private fun sessionIdentity() = CameraSessionIdentity(
