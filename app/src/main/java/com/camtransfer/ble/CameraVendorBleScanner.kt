@@ -26,7 +26,7 @@ class CameraVendorBleScanner(private val context: Context) {
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 if (isLikelyCameraVendorCamera(result)) {
-                    Log.d(TAG, "Match: name=${result.device.name}, addr=${result.device.address}")
+                    Log.d(TAG, "Camera match detected")
                     trySend(result)
                 }
             }
@@ -61,7 +61,7 @@ class CameraVendorBleScanner(private val context: Context) {
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 if (isLikelyCameraVendorCamera(result)) {
-                    Log.d(TAG, "Match (unfiltered): name=${result.device.name}, addr=${result.device.address}")
+                    Log.d(TAG, "Camera match detected during unfiltered scan")
                     trySend(result)
                 }
             }

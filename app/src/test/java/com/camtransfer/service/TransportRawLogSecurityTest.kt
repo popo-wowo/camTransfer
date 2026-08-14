@@ -50,4 +50,12 @@ class TransportRawLogSecurityTest {
         assertFalse(source.contains("ssid=${'$'}{configuration.ssid}"))
         assertFalse(source.contains("passphrase=${'$'}{configuration.passphrase}"))
     }
+
+    @Test
+    fun bleScannerRawLogsDoNotRenderDeviceNameOrAddress() {
+        val source = File("src/main/java/com/camtransfer/ble/CameraVendorBleScanner.kt").readText()
+
+        assertFalse(source.contains("${'$'}{result.device.name}"))
+        assertFalse(source.contains("${'$'}{result.device.address}"))
+    }
 }
