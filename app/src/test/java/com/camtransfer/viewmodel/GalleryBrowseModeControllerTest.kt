@@ -142,6 +142,45 @@ class GalleryBrowseModeControllerTest {
     }
 
     @Test
+    fun resolvedRawAndVideoKindsOverrideExtendedStillHints() {
+        val activeDate = LocalDate.of(2026, 6, 28)
+        val files = listOf(
+            cameraFile(
+                handle = 1,
+                filename = "DSCF0001.RAF",
+                captureDate = "20260628",
+                format = PtpObjectFormat.CAMERA_VENDOR_RAF,
+                formatHints = setOf(CameraFileFormatHint.RAW, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 2,
+                filename = "DSCF0002.RAW",
+                captureDate = "20260628",
+                format = PtpObjectFormat.CAMERA_VENDOR_RAF_ALT,
+                formatHints = setOf(CameraFileFormatHint.HEIF, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 3,
+                filename = "DSCF0003.MOV",
+                captureDate = "20260628",
+                format = PtpObjectFormat.MOV,
+                formatHints = setOf(CameraFileFormatHint.VIDEO, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 4,
+                filename = "0x00000004",
+                captureDate = "20260628",
+                format = PtpObjectFormat.UNDEFINED,
+                formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+        )
+
+        val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate)
+
+        assertEquals(listOf(4), items.map { it.previewFile.info.handle })
+    }
+
+    @Test
     fun availableDatesComeFromPlaceholdersBeforeFormatsAreResolved() {
         val files = listOf(
             cameraFile(

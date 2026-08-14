@@ -2,6 +2,7 @@ package com.camtransfer.viewmodel.gallery
 
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.CameraFileFormatHint
+import com.camtransfer.protocol.PtpObjectFormat
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -182,12 +183,14 @@ internal object HighDefinitionPreviewSessionPolicy {
         }.getOrNull()
     }
 
-    private fun isDisplayPreviewFile(file: CameraFile): Boolean =
-        file.info.isJpeg ||
-            file.info.isHeif ||
-            CameraFileFormatHint.JPG in file.formatHints ||
+    private fun isDisplayPreviewFile(file: CameraFile): Boolean {
+        if (file.info.isRaw || file.info.isVideo) return false
+        if (file.info.isJpeg || file.info.isHeif) return true
+        if (file.info.format != PtpObjectFormat.UNDEFINED) return false
+        return CameraFileFormatHint.JPG in file.formatHints ||
             CameraFileFormatHint.HEIF in file.formatHints ||
             CameraFileFormatHint.EXTENDED_STILL_CANDIDATE in file.formatHints
+    }
 
     private fun isDateSelectablePlaceholder(file: CameraFile): Boolean =
         !file.info.isVideo &&

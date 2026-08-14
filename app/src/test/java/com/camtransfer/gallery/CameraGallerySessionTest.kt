@@ -14,7 +14,11 @@ import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -22,6 +26,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.coroutines.CoroutineContext
 
 class CameraGallerySessionTest {
 
@@ -194,6 +199,59 @@ class CameraGallerySessionTest {
         gallery.cancelMediaPipelines()
     }
 
+    @Test
+    fun queuedMetadataResubmitCannotOvertakeNewerViewport() = runBlocking {
+        val fixture = metadataRaceFixture()
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.initialMedia.first()))
+        fixture.dispatcher.runAll()
+        assertEquals(1, fixture.gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation)
+        val revisionOneMedia = fixture.initialMedia.map { media ->
+            media.copy(displayMetadata = CameraMediaDisplayMetadata(orientation = 2))
+        }
+        val revisionOne = fixture.snapshot.copy(media = revisionOneMedia, metadataRevision = 1)
+
+        assertTrue(fixture.gallery.publishSnapshot(revisionOne))
+        fixture.gallery.submitThumbnailViewport(listOf(revisionOneMedia.last()))
+        fixture.dispatcher.runNewestUntilOnly(1)
+        assertEquals(2, fixture.gallery.thumbnailPipelineState.value.decodedMetadata[2L]?.orientation)
+
+        fixture.dispatcher.runAll()
+
+        assertEquals(1, fixture.gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation)
+        fixture.gallery.cancelMediaPipelines()
+        fixture.scope.cancel()
+    }
+
+    @Test
+    fun olderMetadataResubmitCannotOvertakeNewerSnapshot() = runBlocking {
+        val fixture = metadataRaceFixture()
+        fixture.gallery.submitThumbnailViewport(listOf(fixture.initialMedia.first()))
+        fixture.dispatcher.runAll()
+        val revisionOne = fixture.snapshot.copy(
+            media = fixture.initialMedia.map { media ->
+                media.copy(displayMetadata = CameraMediaDisplayMetadata(orientation = 2))
+            },
+            metadataRevision = 1,
+        )
+        val revisionTwo = revisionOne.copy(
+            media = revisionOne.media.map { media ->
+                media.copy(displayMetadata = CameraMediaDisplayMetadata(orientation = 3))
+            },
+            metadataRevision = 2,
+        )
+
+        assertTrue(fixture.gallery.publishSnapshot(revisionOne))
+        assertTrue(fixture.gallery.publishSnapshot(revisionTwo))
+        fixture.dispatcher.runNewestUntilOnly(1)
+        assertEquals(3, fixture.gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation)
+
+        fixture.dispatcher.runAll()
+
+        assertEquals(3, fixture.gallery.thumbnailPipelineState.value.decodedMetadata[1L]?.orientation)
+        fixture.gallery.cancelMediaPipelines()
+        fixture.scope.cancel()
+    }
+
     private suspend fun eventually(condition: () -> Boolean) {
         kotlinx.coroutines.withTimeout(2_000) {
             while (!condition()) kotlinx.coroutines.delay(1)
@@ -233,6 +291,48 @@ class CameraGallerySessionTest {
         return fixture
     }
 
+    private fun metadataRaceFixture(): MetadataRaceFixture {
+        val session = CameraSessionIdentity(
+            sessionID = UUID.randomUUID(),
+            cameraID = "camera-a",
+            transport = CameraTransportKind.WIFI_PTP,
+            generation = 1,
+        )
+        val initialMedia = listOf(
+            media(session).copy(displayMetadata = CameraMediaDisplayMetadata(orientation = 1)),
+            media(session).copy(
+                identity = media(session).identity.copy(filename = "DSCF0002.JPG"),
+                locator = CameraMediaLocator(session.sessionID, 1, 2),
+                displayMetadata = CameraMediaDisplayMetadata(orientation = 1),
+            ),
+        )
+        val snapshot = CameraGallerySnapshot(
+            identity = CameraCatalogIdentity(
+                cameraID = session.cameraID,
+                sessionID = session.sessionID,
+                catalogGeneration = 1,
+                snapshotID = UUID.randomUUID(),
+            ),
+            media = initialMedia,
+        )
+        val dispatcher = ControllableDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val gallery = CameraGallerySession(
+            snapshot = snapshot,
+            gateway = FakeGalleryGateway(session),
+            isCurrentCatalog = { true },
+            requestDisconnect = {},
+            scope = scope,
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { bytes, _ -> CameraDecodedImage(bytes.copyOf()) },
+                isCurrentCatalog = { true },
+                scope = scope,
+                dispatcher = dispatcher,
+            ),
+        )
+        return MetadataRaceFixture(snapshot, initialMedia, gallery, dispatcher, scope)
+    }
+
     private data class Fixture(
         val snapshot: CameraGallerySnapshot,
         val media: CameraMediaReference,
@@ -240,6 +340,38 @@ class CameraGallerySessionTest {
         val gallery: CameraGallerySession,
         var currentCatalog: CameraCatalogIdentity,
     )
+
+    private data class MetadataRaceFixture(
+        val snapshot: CameraGallerySnapshot,
+        val initialMedia: List<CameraMediaReference>,
+        val gallery: CameraGallerySession,
+        val dispatcher: ControllableDispatcher,
+        val scope: CoroutineScope,
+    )
+
+    private class ControllableDispatcher : CoroutineDispatcher() {
+        private val tasks = java.util.ArrayDeque<Runnable>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
+
+        fun runNewestUntilOnly(remaining: Int) {
+            var steps = 0
+            while (tasks.size > remaining) {
+                check(++steps < 1_000) { "dispatcher did not quiesce" }
+                tasks.removeLast().run()
+            }
+        }
+
+        fun runAll() {
+            var steps = 0
+            while (tasks.isNotEmpty()) {
+                check(++steps < 1_000) { "dispatcher did not quiesce" }
+                tasks.removeFirst().run()
+            }
+        }
+    }
 
     private class FakeGalleryGateway(
         override val identity: CameraSessionIdentity,

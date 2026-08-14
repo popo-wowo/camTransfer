@@ -13,6 +13,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class CameraGalleryMode {
     THUMBNAILS,
@@ -40,8 +42,10 @@ internal class CameraGallerySession(
     private var mode = CameraGalleryMode.THUMBNAILS
     val currentMode: CameraGalleryMode get() = mode
 
-    @Volatile
+    private val thumbnailViewportStateLock = Any()
+    private val thumbnailSubmissionMutex = Mutex()
     private var latestThumbnailViewport: List<CameraMediaReference> = emptyList()
+    private var latestThumbnailViewportToken = 0L
     private val thumbnailPipeline = CameraGalleryThumbnailPipeline(
         gateway = object : GalleryMediaGateway {
             override val identity get() = this@CameraGallerySession.gateway.identity
@@ -97,11 +101,7 @@ internal class CameraGallerySession(
 
     suspend fun submitThumbnailViewport(media: List<CameraMediaReference>) {
         mode = CameraGalleryMode.THUMBNAILS
-        latestThumbnailViewport = media
-        thumbnailPipeline.submitViewport(
-            CameraGalleryThumbnailFence(gateway.identity, snapshot.identity),
-            media,
-        )
+        submitThumbnailViewportIfCurrent(stageThumbnailViewport(media))
     }
 
     suspend fun activateHighDefinitionFocus(focus: CameraGalleryHDPreviewFocus) {
@@ -131,8 +131,11 @@ internal class CameraGallerySession(
     suspend fun resumeLatestThumbnailViewport() {
         mode = CameraGalleryMode.THUMBNAILS
         thumbnailPipeline.resume()
-        if (latestThumbnailViewport.isNotEmpty()) {
-            submitThumbnailViewport(latestThumbnailViewport)
+        val latestViewport = synchronized(thumbnailViewportStateLock) {
+            latestThumbnailViewport
+        }
+        if (latestViewport.isNotEmpty()) {
+            submitThumbnailViewport(latestViewport)
         }
     }
 
@@ -145,34 +148,85 @@ internal class CameraGallerySession(
     }
 
     fun publishSnapshot(next: CameraGallerySnapshot): Boolean {
-        val previous = snapshot
-        val current = previous.identity
-        if (next.identity.cameraID != current.cameraID ||
-            next.identity.sessionID != current.sessionID ||
-            next.identity.catalogGeneration != current.catalogGeneration ||
-            next.metadataRevision <= previous.metadataRevision
-        ) return false
-        val previousViewport = latestThumbnailViewport
-        val nextByHandle = next.media.associateBy { it.locator.objectHandle }
-        val refreshedViewport = previousViewport.mapNotNull { item ->
-            nextByHandle[item.locator.objectHandle]
-        }
-        val preservesViewport = refreshedViewport.size == previousViewport.size
-        val displayMetadataChanged = preservesViewport && previousViewport.indices.any { index ->
-            previousViewport[index].displayMetadata != refreshedViewport[index].displayMetadata
-        }
-        _currentSnapshot.value = next
-        if (preservesViewport) latestThumbnailViewport = refreshedViewport
-        if (mode == CameraGalleryMode.THUMBNAILS && displayMetadataChanged) {
-            scope.launch {
-                thumbnailPipeline.submitViewport(
-                    CameraGalleryThumbnailFence(gateway.identity, next.identity),
-                    refreshedViewport,
+        val submission = synchronized(thumbnailViewportStateLock) {
+            val previous = snapshot
+            val current = previous.identity
+            if (next.identity.cameraID != current.cameraID ||
+                next.identity.sessionID != current.sessionID ||
+                next.identity.catalogGeneration != current.catalogGeneration ||
+                next.metadataRevision <= previous.metadataRevision
+            ) return false
+            val previousViewport = latestThumbnailViewport
+            val nextByHandle = next.media.associateBy { it.locator.objectHandle }
+            val refreshedViewport = previousViewport.mapNotNull { item ->
+                nextByHandle[item.locator.objectHandle]
+            }
+            val preservesViewport = refreshedViewport.size == previousViewport.size
+            val displayMetadataChanged = preservesViewport && previousViewport.indices.any { index ->
+                previousViewport[index].displayMetadata != refreshedViewport[index].displayMetadata
+            }
+            _currentSnapshot.value = next
+            if (preservesViewport) latestThumbnailViewport = refreshedViewport
+            if (displayMetadataChanged) {
+                latestThumbnailViewportToken += 1
+                ThumbnailViewportSubmission(
+                    token = latestThumbnailViewportToken,
+                    media = refreshedViewport,
                 )
+            } else {
+                if (!preservesViewport && previousViewport.isNotEmpty()) {
+                    latestThumbnailViewportToken += 1
+                }
+                null
+            }
+        }
+        if (mode == CameraGalleryMode.THUMBNAILS && submission != null) {
+            scope.launch {
+                submitThumbnailViewportIfCurrent(submission)
             }
         }
         return true
     }
+
+    private fun stageThumbnailViewport(media: List<CameraMediaReference>): ThumbnailViewportSubmission =
+        synchronized(thumbnailViewportStateLock) {
+            val current = snapshot
+            val currentByHandle = current.media.associateBy { it.locator.objectHandle }
+            val refreshed = media.map { item ->
+                currentByHandle[item.locator.objectHandle] ?: item
+            }
+            latestThumbnailViewport = refreshed
+            latestThumbnailViewportToken += 1
+            ThumbnailViewportSubmission(
+                token = latestThumbnailViewportToken,
+                media = refreshed,
+            )
+        }
+
+    private suspend fun submitThumbnailViewportIfCurrent(submission: ThumbnailViewportSubmission) {
+        thumbnailSubmissionMutex.withLock {
+            val currentSubmission = synchronized(thumbnailViewportStateLock) {
+                if (latestThumbnailViewportToken != submission.token) return@synchronized null
+                val current = snapshot
+                val currentByHandle = current.media.associateBy { it.locator.objectHandle }
+                val refreshed = submission.media.mapNotNull { item ->
+                    currentByHandle[item.locator.objectHandle]
+                }
+                if (refreshed.size != submission.media.size) null else current.identity to refreshed
+            }
+            if (currentSubmission == null || mode != CameraGalleryMode.THUMBNAILS) return@withLock
+            val (catalog, media) = currentSubmission
+            thumbnailPipeline.submitViewport(
+                CameraGalleryThumbnailFence(gateway.identity, catalog),
+                media,
+            )
+        }
+    }
+
+    private data class ThumbnailViewportSubmission(
+        val token: Long,
+        val media: List<CameraMediaReference>,
+    )
 
     suspend fun exit(reason: String) {
         requestDisconnect(reason)
