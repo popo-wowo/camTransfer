@@ -10,6 +10,7 @@ object CameraRuntimeDatabaseFactory {
             .addMigrations(
                 CamTransferDatabase.MIGRATION_1_2,
                 CamTransferDatabase.MIGRATION_2_3,
+                CamTransferDatabase.MIGRATION_3_4,
             )
             .build()
 }

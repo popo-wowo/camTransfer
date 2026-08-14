@@ -71,10 +71,12 @@ data class DownloadItemJournalRecord(
 
 enum class DownloadCommitJournalPhase {
     INTENT_PERSISTED,
-    SINK_ALLOCATED,
-    BYTES_COMPLETE,
+    STAGING_ALLOCATED,
+    TRANSFER_VERIFIED,
     COMMIT_STARTED,
-    PROVIDER_COMMITTED,
+    PROVIDER_URI_PERSISTED,
+    COMMIT_PUBLISHED,
+    READBACK_VERIFIED,
     COMPLETED,
 }
 
@@ -83,12 +85,27 @@ data class DownloadCommitJournalRecord(
     val externalAllocationKey: String,
     val sinkType: String,
     val targetDescriptor: String,
-    val stagingUriOrPath: String?,
+    val appStagingPath: String?,
+    val providerUri: String?,
     val finalUri: String?,
-    val phase: DownloadCommitJournalPhase,
+    val commitStage: DownloadCommitJournalPhase,
     val phaseVersion: Long,
     val verifiedSize: Long?,
     val verifiedHash: String?,
+    val errorClass: String? = null,
+    val errorMessage: String? = null,
+    val providerUpdateCount: Int? = null,
+    val expectedBytes: Long? = null,
+    val actualBytes: Long? = null,
+)
+
+data class RuntimeRecoveryJournalRecord(
+    val lastStopCause: String,
+    val lastSessionID: UUID?,
+    val lastGeneration: Long,
+    val cameraRecoveryRequired: Boolean,
+    val activeBatchID: UUID?,
+    val updatedAtEpochMillis: Long,
 )
 
 data class DownloadedMediaJournalRecord(
@@ -149,11 +166,21 @@ interface RuntimeJournal {
         itemID: UUID,
         expectedPhaseVersion: Long,
         newPhase: DownloadCommitJournalPhase,
-        stagingUriOrPath: String?,
+        appStagingPath: String?,
+        providerUri: String?,
         finalUri: String?,
         verifiedSize: Long?,
         verifiedHash: String?,
     ): Boolean
+
+    suspend fun recordDownloadCommitEvidence(
+        itemID: UUID,
+        errorClass: String?,
+        errorMessage: String?,
+        providerUpdateCount: Int?,
+        expectedBytes: Long?,
+        actualBytes: Long?,
+    )
 
     suspend fun downloadCommit(itemID: UUID): DownloadCommitJournalRecord?
 
@@ -169,4 +196,8 @@ interface RuntimeJournal {
         cameraID: String,
         mediaKey: String,
     ): DownloadedMediaJournalRecord?
+
+    suspend fun persistRuntimeRecovery(record: RuntimeRecoveryJournalRecord)
+
+    suspend fun runtimeRecovery(): RuntimeRecoveryJournalRecord?
 }

@@ -28,4 +28,10 @@ data class DownloadCommitEntity(
     val phaseVersion: Long,
     val verifiedSize: Long?,
     val verifiedHash: String?,
+    val providerUri: String?,
+    val errorClass: String?,
+    val errorMessage: String?,
+    val providerUpdateCount: Int?,
+    val expectedBytes: Long?,
+    val actualBytes: Long?,
 )

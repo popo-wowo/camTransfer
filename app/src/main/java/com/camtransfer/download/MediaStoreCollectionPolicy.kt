@@ -25,6 +25,17 @@ internal object MediaStoreCollectionPolicy {
         }
     }
 
+    fun inferredMimeType(displayName: String): String = when (displayName.substringAfterLast('.', "").lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "heif", "heic", "hif" -> "image/heif"
+        "raf" -> "image/x-fuji-raf"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "mov" -> "video/quicktime"
+        "mp4", "m4v" -> "video/mp4"
+        else -> "application/octet-stream"
+    }
+
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "heif", "heic", "hif", "png", "webp")
     private val VIDEO_EXTENSIONS = setOf("mov", "mp4", "m4v")
 }

@@ -31,6 +31,50 @@ class CameraDownloadRuntime(
     private val _state = MutableStateFlow<DownloadRuntimeState>(DownloadRuntimeState.Idle)
     val state: StateFlow<DownloadRuntimeState> = _state.asStateFlow()
 
+    suspend fun reconcileLocal(batchID: UUID, sink: DownloadSink): LocalDownloadReconcileResult =
+        executionMutex.withLock {
+            val batch = journal.downloadBatch(batchID) ?: return@withLock LocalDownloadReconcileResult.NoWork
+            var cameraRequired = false
+            journal.downloadItems(batchID).forEach { record ->
+                if (record.state == DownloadItemJournalState.COMPLETED) return@forEach
+                val commit = journal.downloadCommit(record.itemID) ?: run {
+                    cameraRequired = true
+                    return@forEach
+                }
+                val displayName = commit.targetDescriptor.substringAfterLast('/')
+                val intent = DownloadSinkIntent(
+                    itemID = record.itemID,
+                    ordinal = record.ordinal,
+                    externalAllocationKey = commit.externalAllocationKey,
+                    displayName = displayName,
+                    mimeType = MediaStoreCollectionPolicy.inferredMimeType(displayName),
+                    relativePath = commit.targetDescriptor.substringBeforeLast('/', ""),
+                    expectedBytes = commit.verifiedSize ?: record.expectedBytes,
+                )
+                when (val result = sink.reconcile(intent, commit.commitStage, commit.appStagingPath, commit.providerUri ?: commit.finalUri)) {
+                    is DownloadReconciliation.AlreadyCommitted -> {
+                        completeReconciledItem(batch.cameraID, record, commit, result.finalUri)
+                        sink.cleanupVerified(commit.appStagingPath)
+                    }
+                    is DownloadReconciliation.ResumeLocal -> {
+                        val allocation = requireNotNull(sink.resumeLocal(intent, result.stagingDescriptor, result.providerUri))
+                        val committed = completeLocalCommit(record, allocation, commit)
+                        recordDownloaded(batch.cameraID, record, committed.finalUri)
+                        transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, record.expectedBytes)
+                    }
+                    DownloadReconciliation.Allocate,
+                    is DownloadReconciliation.Adopt,
+                    -> cameraRequired = true
+                }
+            }
+            if (cameraRequired) LocalDownloadReconcileResult.CameraTransferRequired
+            else {
+                transitionBatch(batchID, DownloadBatchJournalState.COMPLETED)
+                _state.value = DownloadRuntimeState.Completed(batchID)
+                LocalDownloadReconcileResult.Completed
+            }
+        }
+
     suspend fun preflight(submission: CameraDownloadSubmission): DownloadSubmissionAdmission {
         val recoverable = journal.findRecoverableBatch()
         return when (submission.attemptKind) {
@@ -227,7 +271,7 @@ class CameraDownloadRuntime(
     suspend fun discard(batchID: UUID, sink: DownloadSink): Boolean {
         journal.downloadItems(batchID).forEach { item ->
             journal.downloadCommit(item.itemID)?.let { commit ->
-                sink.discard(commit.externalAllocationKey, commit.stagingUriOrPath, commit.finalUri)
+                sink.discard(commit.externalAllocationKey, commit.appStagingPath, commit.providerUri ?: commit.finalUri)
             }
         }
         return journal.discardRecoverableBatch(batchID)
@@ -274,13 +318,23 @@ class CameraDownloadRuntime(
             when (
                 val reconciliation = sink.reconcile(
                     intent,
-                    existingCommit.phase,
-                    existingCommit.stagingUriOrPath,
-                    existingCommit.finalUri,
+                    existingCommit.commitStage,
+                    existingCommit.appStagingPath,
+                    existingCommit.providerUri ?: existingCommit.finalUri,
                 )
             ) {
                 is DownloadReconciliation.AlreadyCommitted -> {
                     completeReconciledItem(gateway, request.media, record, existingCommit, reconciliation.finalUri)
+                    sink.cleanupVerified(existingCommit.appStagingPath)
+                    return
+                }
+                is DownloadReconciliation.ResumeLocal -> {
+                    val allocation = requireNotNull(
+                        sink.resumeLocal(intent, reconciliation.stagingDescriptor, reconciliation.providerUri),
+                    )
+                    val committed = completeLocalCommit(record, allocation, existingCommit)
+                    recordDownloaded(gateway, request.media, record, committed.finalUri)
+                    transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, record.expectedBytes)
                     return
                 }
                 DownloadReconciliation.Allocate,
@@ -288,8 +342,8 @@ class CameraDownloadRuntime(
                 -> {
                     sink.discard(
                         existingCommit.externalAllocationKey,
-                        existingCommit.stagingUriOrPath,
-                        existingCommit.finalUri,
+                        existingCommit.appStagingPath,
+                        existingCommit.providerUri ?: existingCommit.finalUri,
                     )
                     check(journal.deleteDownloadCommit(record.itemID))
                 }
@@ -312,9 +366,10 @@ class CameraDownloadRuntime(
                 externalAllocationKey = intent.externalAllocationKey,
                 sinkType = sink.sinkType.name,
                 targetDescriptor = "${intent.relativePath}/${intent.displayName}",
-                stagingUriOrPath = null,
+                appStagingPath = null,
+                providerUri = null,
                 finalUri = null,
-                phase = DownloadCommitJournalPhase.INTENT_PERSISTED,
+                commitStage = DownloadCommitJournalPhase.INTENT_PERSISTED,
                 phaseVersion = 0,
                 verifiedSize = null,
                 verifiedHash = null,
@@ -324,36 +379,47 @@ class CameraDownloadRuntime(
         val allocation = sink.acquire(intent)
         var providerCommitted = false
         try {
-            advanceCommit(record.itemID, DownloadCommitJournalPhase.SINK_ALLOCATED, allocation.stagingDescriptor)
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.STAGING_ALLOCATED, allocation.stagingDescriptor)
             val bytes = when (request.mode) {
                 DownloadTransferMode.ORIGINAL -> gateway.writeOriginal(request.media, allocation)
                 DownloadTransferMode.COMPRESSED -> gateway.writeCompressed(request.media, allocation)
             }
             transitionItem(record.itemID, DownloadItemJournalState.TRANSFERRING, bytes)
-            advanceCommit(record.itemID, DownloadCommitJournalPhase.BYTES_COMPLETE, allocation.stagingDescriptor, bytes)
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.TRANSFER_VERIFIED, allocation.stagingDescriptor, verifiedSize = bytes)
             transitionItem(record.itemID, DownloadItemJournalState.COMMITTING, bytes)
-            advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_STARTED, allocation.stagingDescriptor, bytes)
-            val committed = allocation.commit(bytes)
-            providerCommitted = true
-            advanceCommit(
-                record.itemID,
-                DownloadCommitJournalPhase.PROVIDER_COMMITTED,
-                allocation.stagingDescriptor,
-                committed.verifiedSize,
-                committed.finalUri,
-                committed.verifiedHash,
-            )
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_STARTED, allocation.stagingDescriptor, verifiedSize = bytes)
+            val providerUri = allocation.prepareProvider()
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, allocation.stagingDescriptor, providerUri = providerUri, verifiedSize = bytes)
+            allocation.copyToProvider()
+            val committed = withContext(NonCancellable) {
+                allocation.publishAndReadback(bytes).also { result ->
+                    providerCommitted = true
+                    advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_PUBLISHED, allocation.stagingDescriptor, result.finalUri, result.verifiedSize, result.finalUri, result.verifiedHash)
+                    advanceCommit(record.itemID, DownloadCommitJournalPhase.READBACK_VERIFIED, allocation.stagingDescriptor, result.finalUri, result.verifiedSize, result.finalUri, result.verifiedHash)
+                }
+            }
+            allocation.cleanupVerified()
             recordDownloaded(gateway, request.media, record, committed.finalUri)
             advanceCommit(
                 record.itemID,
                 DownloadCommitJournalPhase.COMPLETED,
                 allocation.stagingDescriptor,
+                committed.finalUri,
                 committed.verifiedSize,
                 committed.finalUri,
                 committed.verifiedHash,
             )
             transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, bytes)
         } catch (error: Throwable) {
+            val evidence = error as? DownloadCommitException
+            journal.recordDownloadCommitEvidence(
+                record.itemID,
+                error::class.java.name,
+                error.message,
+                evidence?.providerUpdateCount,
+                evidence?.expectedBytes ?: intent.expectedBytes,
+                evidence?.actualBytes,
+            )
             if (!providerCommitted) runCatching { allocation.abort() }
             throw error
         }
@@ -367,20 +433,89 @@ class CameraDownloadRuntime(
         finalUri: String,
     ) {
         var current = commit
-        while (current.phase != DownloadCommitJournalPhase.COMPLETED) {
-            val next = DownloadCommitJournalPhase.entries[current.phase.ordinal + 1]
+        while (current.commitStage != DownloadCommitJournalPhase.COMPLETED) {
+            val next = DownloadCommitJournalPhase.entries[current.commitStage.ordinal + 1]
             advanceCommit(
                 record.itemID,
                 next,
-                current.stagingUriOrPath,
-                current.verifiedSize ?: record.expectedBytes,
+                current.appStagingPath,
                 finalUri,
+                current.verifiedSize ?: record.expectedBytes,
                 current.verifiedHash,
             )
             current = checkNotNull(journal.downloadCommit(record.itemID))
         }
         recordDownloaded(gateway, media, record, finalUri)
         transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, record.expectedBytes)
+    }
+
+    private suspend fun completeReconciledItem(
+        cameraID: String,
+        record: DownloadItemJournalRecord,
+        commit: DownloadCommitJournalRecord,
+        finalUri: String,
+    ) {
+        var current = commit
+        while (current.commitStage != DownloadCommitJournalPhase.COMPLETED) {
+            val next = DownloadCommitJournalPhase.entries[current.commitStage.ordinal + 1]
+            advanceCommit(record.itemID, next, current.appStagingPath, finalUri, current.verifiedSize ?: record.expectedBytes, finalUri, current.verifiedHash)
+            current = checkNotNull(journal.downloadCommit(record.itemID))
+        }
+        recordDownloaded(cameraID, record, finalUri)
+        transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, record.expectedBytes)
+    }
+
+    private suspend fun completeLocalCommit(
+        record: DownloadItemJournalRecord,
+        allocation: DownloadAllocation,
+        commit: DownloadCommitJournalRecord,
+    ): DownloadCommitResult {
+        var current = commit
+        val expectedCommitBytes = commit.verifiedSize ?: record.bytesTransferred.takeIf { it > 0L } ?: record.expectedBytes
+        while (current.commitStage.ordinal < DownloadCommitJournalPhase.COMMIT_STARTED.ordinal) {
+            val next = DownloadCommitJournalPhase.entries[current.commitStage.ordinal + 1]
+            advanceCommit(
+                record.itemID,
+                next,
+                allocation.stagingDescriptor,
+                providerUri = current.providerUri,
+                verifiedSize = expectedCommitBytes,
+            )
+            current = checkNotNull(journal.downloadCommit(record.itemID))
+        }
+        var providerUri = current.providerUri
+        if (current.commitStage == DownloadCommitJournalPhase.COMMIT_STARTED) {
+            providerUri = allocation.prepareProvider()
+            advanceCommit(
+                record.itemID,
+                DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+                allocation.stagingDescriptor,
+                providerUri = providerUri,
+                verifiedSize = expectedCommitBytes,
+            )
+            current = checkNotNull(journal.downloadCommit(record.itemID))
+        }
+        if (current.commitStage == DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED) {
+            allocation.copyToProvider()
+        }
+        val result = withContext(NonCancellable) {
+            allocation.publishAndReadback(expectedCommitBytes).also { readback ->
+                current = checkNotNull(journal.downloadCommit(record.itemID))
+                if (current.commitStage == DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED) {
+                    advanceCommit(record.itemID, DownloadCommitJournalPhase.COMMIT_PUBLISHED, allocation.stagingDescriptor, readback.finalUri, readback.verifiedSize, readback.finalUri, readback.verifiedHash)
+                    current = checkNotNull(journal.downloadCommit(record.itemID))
+                }
+                if (current.commitStage == DownloadCommitJournalPhase.COMMIT_PUBLISHED) {
+                    advanceCommit(record.itemID, DownloadCommitJournalPhase.READBACK_VERIFIED, allocation.stagingDescriptor, readback.finalUri, readback.verifiedSize, readback.finalUri, readback.verifiedHash)
+                }
+            }
+        }
+        allocation.cleanupVerified()
+        current = checkNotNull(journal.downloadCommit(record.itemID))
+        if (current.commitStage == DownloadCommitJournalPhase.READBACK_VERIFIED) {
+            advanceCommit(record.itemID, DownloadCommitJournalPhase.COMPLETED, allocation.stagingDescriptor, result.finalUri, result.verifiedSize, result.finalUri, result.verifiedHash)
+        }
+        return result
     }
 
     private suspend fun finishStoppedBatch(batchID: UUID) {
@@ -437,9 +572,17 @@ class CameraDownloadRuntime(
         record: DownloadItemJournalRecord,
         uri: String,
     ) {
+        recordDownloaded(gateway.identity.cameraID, record, uri)
+    }
+
+    private suspend fun recordDownloaded(
+        cameraID: String,
+        record: DownloadItemJournalRecord,
+        uri: String,
+    ) {
         journal.recordDownloadedMedia(
             DownloadedMediaJournalRecord(
-                cameraID = gateway.identity.cameraID,
+                cameraID = cameraID,
                 mediaKey = record.stableMediaKey ?: record.batchMediaKey,
                 uri = uri,
                 downloadedAtEpochMillis = clock(),
@@ -452,6 +595,7 @@ class CameraDownloadRuntime(
         itemID: UUID,
         phase: DownloadCommitJournalPhase,
         stagingDescriptor: String?,
+        providerUri: String? = null,
         verifiedSize: Long? = null,
         finalUri: String? = null,
         verifiedHash: String? = null,
@@ -462,7 +606,8 @@ class CameraDownloadRuntime(
                 itemID = itemID,
                 expectedPhaseVersion = current.phaseVersion,
                 newPhase = phase,
-                stagingUriOrPath = stagingDescriptor,
+                appStagingPath = stagingDescriptor,
+                providerUri = providerUri,
                 finalUri = finalUri,
                 verifiedSize = verifiedSize,
                 verifiedHash = verifiedHash,
@@ -534,4 +679,10 @@ class CameraDownloadRuntime(
             DownloadItemJournalState.CANCELLED,
         )
     }
+}
+
+enum class LocalDownloadReconcileResult {
+    NoWork,
+    Completed,
+    CameraTransferRequired,
 }

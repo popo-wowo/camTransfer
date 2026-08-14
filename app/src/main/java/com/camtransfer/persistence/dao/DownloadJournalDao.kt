@@ -106,7 +106,8 @@ interface DownloadJournalDao {
             stagingUriOrPath = :stagingUriOrPath,
             finalUri = :finalUri,
             verifiedSize = :verifiedSize,
-            verifiedHash = :verifiedHash
+            verifiedHash = :verifiedHash,
+            providerUri = :providerUri
         WHERE itemID = :itemID AND phaseVersion = :expectedPhaseVersion
         """,
     )
@@ -115,9 +116,30 @@ interface DownloadJournalDao {
         expectedPhaseVersion: Long,
         newPhase: String,
         stagingUriOrPath: String?,
+        providerUri: String?,
         finalUri: String?,
         verifiedSize: Long?,
         verifiedHash: String?,
+    ): Int
+
+    @Query(
+        """
+        UPDATE download_commit
+        SET errorClass = :errorClass,
+            errorMessage = :errorMessage,
+            providerUpdateCount = :providerUpdateCount,
+            expectedBytes = :expectedBytes,
+            actualBytes = :actualBytes
+        WHERE itemID = :itemID
+        """,
+    )
+    suspend fun updateCommitEvidence(
+        itemID: String,
+        errorClass: String?,
+        errorMessage: String?,
+        providerUpdateCount: Int?,
+        expectedBytes: Long?,
+        actualBytes: Long?,
     ): Int
 
     @Query("DELETE FROM download_batch WHERE batchID = :batchID AND state IN (:states)")

@@ -33,6 +33,11 @@ sealed interface DownloadReconciliation {
         val finalUri: String?,
     ) : DownloadReconciliation
 
+    data class ResumeLocal(
+        val stagingDescriptor: String,
+        val providerUri: String?,
+    ) : DownloadReconciliation
+
     data class AlreadyCommitted(
         val finalUri: String,
     ) : DownloadReconciliation
@@ -40,13 +45,29 @@ sealed interface DownloadReconciliation {
 
 interface DownloadAllocation : CameraDownloadSink {
     val stagingDescriptor: String
+    suspend fun prepareProvider(): String? = null
+    suspend fun copyToProvider() = Unit
+    suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult = commit(expectedBytes)
+    suspend fun cleanupVerified() = Unit
     suspend fun commit(expectedBytes: Long): DownloadCommitResult
     suspend fun abort()
 }
 
+class DownloadCommitException(
+    val commitStage: DownloadCommitJournalPhase,
+    val providerUri: String?,
+    val providerUpdateCount: Int?,
+    val expectedBytes: Long?,
+    val actualBytes: Long?,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
 interface DownloadSink {
     val sinkType: DownloadSinkType
     suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation
+    suspend fun resumeLocal(intent: DownloadSinkIntent, stagingDescriptor: String, providerUri: String?): DownloadAllocation? = null
+    suspend fun cleanupVerified(stagingDescriptor: String?) = Unit
     suspend fun reconcile(
         intent: DownloadSinkIntent,
         persistedPhase: DownloadCommitJournalPhase,

@@ -16,8 +16,10 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.camtransfer.R
 import com.camtransfer.download.MediaStoreDownloadSink
+import com.camtransfer.download.CameraDownloadRuntime
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.RoomRuntimeJournal
+import com.camtransfer.persistence.RuntimeRecoveryJournalRecord
 import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.DefaultCameraSessionRuntime
 import com.camtransfer.runtime.SessionMutationCoordinator
@@ -48,10 +50,17 @@ class CameraRuntimeService : LifecycleService() {
             cameraService.productionConnectionPrimitives(),
         )
         database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
+        val journal = RoomRuntimeJournal(database)
+        val mediaStoreSink = MediaStoreDownloadSink(applicationContext)
+        runBlocking(Dispatchers.IO) {
+            runCatching {
+                journal.findRecoverableBatch()?.let { CameraDownloadRuntime(journal).reconcileLocal(it.batchID, mediaStoreSink) }
+            }
+        }
         runtime = DefaultCameraSessionRuntime(
-            journal = RoomRuntimeJournal(database),
+            journal = journal,
             mutation = SessionMutationCoordinator(sessionFactory),
-            sink = MediaStoreDownloadSink(applicationContext),
+            sink = mediaStoreSink,
             pairNewCamera = cameraService::pairNewCameraForRuntime,
             confirmPairing = cameraService::confirmPairingForRuntime,
             cancelPairing = cameraService::cancelPairingForRuntime,
@@ -108,7 +117,37 @@ class CameraRuntimeService : LifecycleService() {
     override fun onDestroy() {
         releaseLocks()
         if (::runtime.isInitialized) {
+            val stoppedSnapshot = runtime.snapshot.value
             runBlocking(Dispatchers.IO) {
+                if (::database.isInitialized) {
+                    val journal = RoomRuntimeJournal(database)
+                    val identity = when (val session = stoppedSnapshot.session) {
+                        is com.camtransfer.runtime.CameraSessionState.TransportReady -> session.identity
+                        is com.camtransfer.runtime.CameraSessionState.Disconnecting -> session.identity
+                        is com.camtransfer.runtime.CameraSessionState.Failed -> session.identity
+                        else -> null
+                    }
+                    val generation = identity?.generation ?: (stoppedSnapshot.session as? com.camtransfer.runtime.CameraSessionState.Connecting)?.generation ?: 0L
+                    val activeBatchID = when (val download = stoppedSnapshot.download) {
+                        is com.camtransfer.runtime.CameraDownloadState.Queued -> download.batchID
+                        is com.camtransfer.runtime.CameraDownloadState.Active -> download.batchID
+                        is com.camtransfer.runtime.CameraDownloadState.Stopping -> download.batchID
+                        is com.camtransfer.runtime.CameraDownloadState.Paused -> download.batchID
+                        is com.camtransfer.runtime.CameraDownloadState.Recovering -> download.batchID
+                        is com.camtransfer.runtime.CameraDownloadState.Failed -> download.batchID
+                        else -> null
+                    }
+                    journal.persistRuntimeRecovery(
+                        RuntimeRecoveryJournalRecord(
+                            lastStopCause = "SERVICE_DESTROYED",
+                            lastSessionID = identity?.sessionID,
+                            lastGeneration = generation,
+                            cameraRecoveryRequired = journal.findRecoverableBatch() != null,
+                            activeBatchID = activeBatchID,
+                            updatedAtEpochMillis = System.currentTimeMillis(),
+                        ),
+                    )
+                }
                 runCatching {
                     if (runtime.snapshot.value.session !is com.camtransfer.runtime.CameraSessionState.Idle ||
                         runtime.snapshot.value.pairing != com.camtransfer.runtime.CameraPairingState.IDLE

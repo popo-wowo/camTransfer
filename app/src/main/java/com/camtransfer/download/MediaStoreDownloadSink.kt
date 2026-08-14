@@ -1,32 +1,44 @@
 package com.camtransfer.download
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 
-class MediaStoreDownloadSink(
-    context: Context,
+class MediaStoreDownloadSink internal constructor(
+    private val stagingStore: AppDownloadStagingStore,
+    private val provider: MediaStoreProvider,
 ) : DownloadSink {
     override val sinkType = DownloadSinkType.MEDIA_STORE
-    private val provider = MediaStoreDocumentProvider(context.applicationContext)
+
+    constructor(context: Context) : this(
+        AppDownloadStagingStore(context.applicationContext),
+        MediaStoreDocumentProvider(context.applicationContext),
+    )
 
     override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
-        val objectRef = provider.find(intent, intent.externalAllocationKey, null) ?: provider.allocate(intent)
-        return object : DownloadAllocation {
-            override val stagingDescriptor = objectRef.stagingDescriptor
+        val staging = stagingStore.fileFor(intent.externalAllocationKey, intent.displayName)
+        return Allocation(intent, staging, provider, null)
+    }
 
-            override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T =
-                provider.write(objectRef, block)
+    override suspend fun resumeLocal(
+        intent: DownloadSinkIntent,
+        stagingDescriptor: String,
+        providerUri: String?,
+    ): DownloadAllocation = Allocation(intent, File(stagingDescriptor), provider, providerUri)
 
-            override suspend fun commit(expectedBytes: Long): DownloadCommitResult =
-                provider.commit(objectRef, expectedBytes)
-
-            override suspend fun abort() = provider.delete(objectRef)
-        }
+    override suspend fun cleanupVerified(stagingDescriptor: String?) {
+        if (stagingDescriptor != null) File(stagingDescriptor).delete()
     }
 
     override suspend fun reconcile(
@@ -35,175 +47,223 @@ class MediaStoreDownloadSink(
         stagingDescriptor: String?,
         finalUri: String?,
     ): DownloadReconciliation {
-        val objectRef = provider.find(intent, intent.externalAllocationKey, stagingDescriptor)
-            ?: return DownloadReconciliation.Allocate
-        if (objectRef.committed && (intent.expectedBytes <= 0L || objectRef.observedSize == intent.expectedBytes)) {
-            return DownloadReconciliation.AlreadyCommitted(
-                requireNotNull(objectRef.finalUri ?: finalUri) {
-                    "committed MediaStore object must expose a final URI"
-                },
-            )
+        val staging = stagingDescriptor?.let(::File)
+        val row = provider.find(intent, finalUri)
+        if (row != null && !row.pending && row.size == intent.expectedBytes &&
+            normalizedName(row.displayName) == normalizedName(intent.displayName) && compatibleMime(intent.mimeType, row.mimeType)
+        ) {
+            return DownloadReconciliation.AlreadyCommitted(row.uri.toString())
         }
-        if (objectRef.committed) provider.delete(objectRef)
+        if (staging != null && staging.isFile && staging.length() == intent.expectedBytes) {
+            return DownloadReconciliation.ResumeLocal(staging.path, row?.uri?.toString())
+        }
         return DownloadReconciliation.Allocate
     }
 
-    override suspend fun discard(
-        externalAllocationKey: String,
-        stagingDescriptor: String?,
-        finalUri: String?,
-    ) {
-        val objectRef = provider.findForDiscard(externalAllocationKey, stagingDescriptor ?: finalUri) ?: return
-        if (!objectRef.committed) provider.delete(objectRef)
-    }
-}
-
-private class MediaStoreDocumentProvider(
-    private val context: Context,
-) {
-    private val resolver get() = context.contentResolver
-
-    suspend fun find(
-        intent: DownloadSinkIntent,
-        allocationKey: String,
-        stagingDescriptor: String?,
-    ): ProviderDownloadObject? {
-        if (stagingDescriptor != null) {
-            val uri = Uri.parse(stagingDescriptor)
-            readObject(uri, allocationKey)?.let { return it }
-        }
-        val target = MediaStoreCollectionPolicy.target(intent.displayName, intent.mimeType)
-        return findInCollection(collectionUri(target.collection), allocationKey)
+    override suspend fun discard(externalAllocationKey: String, stagingDescriptor: String?, finalUri: String?) {
+        if (stagingDescriptor != null) File(stagingDescriptor).delete()
+        provider.deleteIfPending(finalUri ?: provider.findUri(externalAllocationKey))
     }
 
-    suspend fun findForDiscard(
-        allocationKey: String,
-        descriptor: String?,
-    ): ProviderDownloadObject? {
-        if (descriptor != null) {
-            val uri = Uri.parse(descriptor)
-            readObject(uri, allocationKey)?.let { return it }
+    private class Allocation(
+        private val intent: DownloadSinkIntent,
+        private val staging: File,
+        private val provider: MediaStoreProvider,
+        private var providerUri: String?,
+    ) : DownloadAllocation {
+        override val stagingDescriptor: String get() = staging.path
+
+        override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T {
+            staging.parentFile?.mkdirs()
+            val output = FileOutputStream(staging, false)
+            return try {
+                block(output)
+            } finally {
+                output.close()
+            }
         }
-        return MediaStoreCollectionKind.entries.firstNotNullOfOrNull { kind ->
-            findInCollection(collectionUri(kind), allocationKey)
+
+        override suspend fun prepareProvider(): String {
+            if (providerUri != null) return providerUri!!
+            providerUri = try {
+                provider.find(intent, null)?.uri?.toString() ?: provider.insert(intent).toString()
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.COMMIT_STARTED, null, null,
+                    intent.expectedBytes, staging.length(), "MediaStore insert failed", error,
+                )
+            }
+            return providerUri!!
         }
+
+        override suspend fun copyToProvider() {
+            val uri = requireNotNull(providerUri) { "provider URI must be persisted before copy" }
+            try {
+                FileInputStream(staging).use { input ->
+                    provider.openOutput(uri).use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                        }
+                        output.flush()
+                    }
+                }
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.COMMIT_STARTED, uri, null,
+                    intent.expectedBytes, staging.length(), "MediaStore copy failed", error,
+                )
+            }
+        }
+
+        override suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult {
+            val uri = requireNotNull(providerUri)
+            val updateCount = try {
+                provider.publish(uri, intent.displayName)
+            } catch (error: Throwable) {
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.COMMIT_PUBLISHED, uri, null,
+                    expectedBytes, null, "MediaStore publish failed", error,
+                )
+            }
+            if (updateCount != 1) {
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.COMMIT_PUBLISHED, uri, updateCount,
+                    expectedBytes, provider.read(uri)?.size, "MediaStore publish update count was $updateCount",
+                )
+            }
+            val row = try {
+                provider.read(uri)
+            } catch (error: Throwable) {
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.READBACK_VERIFIED, uri, updateCount,
+                    expectedBytes, null, "MediaStore readback query failed", error,
+                )
+            }
+            if (row == null || row.pending || row.size != expectedBytes ||
+                normalizedName(row.displayName) != normalizedName(intent.displayName) || !compatibleMime(intent.mimeType, row.mimeType)
+            ) {
+                throw DownloadCommitException(
+                    DownloadCommitJournalPhase.READBACK_VERIFIED, uri, updateCount,
+                    expectedBytes, row?.size, "MediaStore readback verification failed",
+                )
+            }
+            return DownloadCommitResult(uri, row.size, null)
+        }
+
+        override suspend fun cleanupVerified() {
+            staging.delete()
+        }
+
+        override suspend fun commit(expectedBytes: Long): DownloadCommitResult {
+            prepareProvider()
+            copyToProvider()
+            return publishAndReadback(expectedBytes)
+        }
+
+        override suspend fun abort() = Unit
     }
 
-    suspend fun allocate(intent: DownloadSinkIntent): ProviderDownloadObject {
-        val target = MediaStoreCollectionPolicy.target(intent.displayName, intent.mimeType)
-        val stagingName = "${stagingNamePrefix(intent.externalAllocationKey)}${intent.displayName}.part"
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, stagingName)
-            put(MediaStore.MediaColumns.MIME_TYPE, intent.mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, target.relativePath)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+    private class MediaStoreDocumentProvider(private val context: Context) : MediaStoreProvider {
+        private val resolver: ContentResolver get() = context.contentResolver
+
+        override fun insert(intent: DownloadSinkIntent): Uri {
+            val target = MediaStoreCollectionPolicy.target(intent.displayName, intent.mimeType)
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, stagingName(intent.externalAllocationKey, intent.displayName))
+                put(MediaStore.MediaColumns.MIME_TYPE, intent.mimeType.trim().lowercase())
+                put(MediaStore.MediaColumns.RELATIVE_PATH, target.relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            return requireNotNull(resolver.insert(collectionUri(target.collection), values))
         }
-        val uri = requireNotNull(resolver.insert(collectionUri(target.collection), values)) {
-            "MediaStore failed to allocate pending download"
+
+        override fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow? {
+            if (descriptor != null) read(Uri.parse(descriptor))?.let { return it }
+            val target = MediaStoreCollectionPolicy.target(intent.displayName, intent.mimeType)
+            return queryCollection(collectionUri(target.collection), intent.externalAllocationKey)
         }
-        return ProviderDownloadObject(
-            allocationKey = intent.externalAllocationKey,
-            stagingDescriptor = uri.toString(),
-            finalUri = null,
-            committed = false,
-            finalDisplayName = intent.displayName,
+
+        override fun findUri(key: String): String? = MediaStoreCollectionKind.entries.firstNotNullOfOrNull { kind ->
+            queryCollection(collectionUri(kind), key)?.uri?.toString()
+        }
+
+        override fun openOutput(uri: String): OutputStream = requireNotNull(resolver.openOutputStream(Uri.parse(uri), "w"))
+
+        override fun publish(uri: String, displayName: String): Int = resolver.update(
+            Uri.parse(uri), ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null,
         )
-    }
 
-    suspend fun <T> write(
-        objectRef: ProviderDownloadObject,
-        block: suspend (OutputStream) -> T,
-    ): T {
-        val output = requireNotNull(resolver.openOutputStream(Uri.parse(objectRef.stagingDescriptor), "w")) {
-            "MediaStore failed to open pending download"
-        }
-        return output.use { block(it) }
-    }
+        override fun read(uri: String): MediaStoreRow? = read(Uri.parse(uri))
 
-    suspend fun commit(objectRef: ProviderDownloadObject, expectedBytes: Long): DownloadCommitResult {
-        val uri = Uri.parse(objectRef.stagingDescriptor)
-        val verifiedSize = resolver.query(
-            uri,
-            arrayOf(MediaStore.MediaColumns.SIZE),
-            null,
-            null,
-            null,
-        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null } ?: 0L
-        check(verifiedSize == expectedBytes) {
-            "MediaStore pending size mismatch: expected=$expectedBytes actual=$verifiedSize"
+        override fun deleteIfPending(uri: String?) {
+            if (uri == null) return
+            read(uri)?.takeIf { it.pending }?.let { resolver.delete(it.uri, null, null) }
         }
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, objectRef.finalDisplayName)
-            put(MediaStore.MediaColumns.IS_PENDING, 0)
-        }
-        check(resolver.update(uri, values, null, null) == 1) {
-            "MediaStore failed to commit pending download"
-        }
-        return DownloadCommitResult(uri.toString(), verifiedSize, null)
-    }
 
-    suspend fun delete(objectRef: ProviderDownloadObject) {
-        resolver.delete(Uri.parse(objectRef.stagingDescriptor), null, null)
-    }
+        private fun read(uri: Uri): MediaStoreRow? = resolver.query(uri, PROJECTION, null, null, null)?.use { c ->
+            if (!c.moveToFirst()) null else MediaStoreRow(
+                uri,
+                c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)),
+                c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)),
+                c.getInt(c.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)) != 0,
+                c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)),
+            )
+        }
 
-    private fun findInCollection(
-        collection: Uri,
-        allocationKey: String,
-    ): ProviderDownloadObject? {
-        val prefix = stagingNamePrefix(allocationKey)
-        return resolver.query(
+        private fun queryCollection(collection: Uri, key: String): MediaStoreRow? = resolver.query(
             collection,
             PROJECTION,
             "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
-            arrayOf("$prefix%"),
+            arrayOf("${prefix(key)}%"),
             null,
-        )?.use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
-            val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-            cursorObject(ContentUris.withAppendedId(collection, id), allocationKey, cursor)
-        }
-    }
-
-    private fun readObject(uri: Uri, allocationKey: String): ProviderDownloadObject? =
-        resolver.query(uri, PROJECTION, null, null, null)?.use { cursor ->
-            if (!cursor.moveToFirst()) null else cursorObject(uri, allocationKey, cursor)
+        )?.use { c ->
+            if (!c.moveToFirst()) null else {
+                val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+                read(ContentUris.withAppendedId(collection, id))
+            }
         }
 
-    private fun cursorObject(
-        uri: Uri,
-        allocationKey: String,
-        cursor: android.database.Cursor,
-    ): ProviderDownloadObject {
-        val displayName = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME))
-        val pending = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_PENDING)) != 0
-        val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
-        return ProviderDownloadObject(
-            allocationKey = allocationKey,
-            stagingDescriptor = uri.toString(),
-            finalUri = if (pending) null else uri.toString(),
-            committed = !pending,
-            finalDisplayName = displayName.removePrefix(stagingNamePrefix(allocationKey)).removeSuffix(".part"),
-            observedSize = sizeIndex.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getLong),
-        )
-    }
+        private fun collectionUri(kind: MediaStoreCollectionKind): Uri = when (kind) {
+            MediaStoreCollectionKind.IMAGES -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            MediaStoreCollectionKind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            MediaStoreCollectionKind.DOWNLOADS -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
 
-    private fun collectionUri(kind: MediaStoreCollectionKind): Uri = when (kind) {
-        MediaStoreCollectionKind.IMAGES ->
-            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        MediaStoreCollectionKind.VIDEO ->
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        MediaStoreCollectionKind.DOWNLOADS ->
-            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-    }
+        private fun stagingName(key: String, name: String) = "${prefix(key)}$name.part"
+        private fun prefix(key: String) = ".camtransfer-$key-"
 
-    private fun stagingNamePrefix(allocationKey: String) = ".camtransfer-$allocationKey-"
+        private companion object { val PROJECTION = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.SIZE) }
+    }
 
     private companion object {
-        val PROJECTION = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.IS_PENDING,
-            MediaStore.MediaColumns.SIZE,
-        )
+        fun compatibleMime(expected: String, actual: String): Boolean = expected.trim().lowercase() == actual.trim().lowercase()
+        fun normalizedName(value: String): String = value.trim()
     }
+}
+
+internal data class MediaStoreRow(
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+    val pending: Boolean,
+    val size: Long,
+)
+
+internal interface MediaStoreProvider {
+    fun insert(intent: DownloadSinkIntent): Uri
+    fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow?
+    fun findUri(key: String): String?
+    fun openOutput(uri: String): OutputStream
+    fun publish(uri: String, displayName: String): Int
+    fun read(uri: String): MediaStoreRow?
+    fun deleteIfPending(uri: String?)
 }
