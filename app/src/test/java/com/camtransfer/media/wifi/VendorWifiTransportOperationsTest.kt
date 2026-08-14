@@ -43,13 +43,13 @@ class VendorWifiTransportOperationsTest {
             identity = identity,
             port = FakeVendorWifiMediaPort(emptyList()),
             telemetry = sink,
-            telemetryContext = context,
+            telemetryContextProvider = { context },
         ) as CameraTransportTelemetrySource
 
         assertSame(sink, source.telemetry)
-        assertSame(context, source.telemetryContext)
-        assertEquals(identity.sessionID.toString(), source.telemetryContext.sessionID.value)
-        assertEquals(identity.generation, source.telemetryContext.generation)
+        assertSame(context, source.telemetryContextProvider())
+        assertEquals(identity.sessionID.toString(), source.telemetryContextProvider().sessionID.value)
+        assertEquals(identity.generation, source.telemetryContextProvider().generation)
     }
 
     @Test

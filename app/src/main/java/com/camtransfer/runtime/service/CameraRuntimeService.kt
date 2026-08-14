@@ -58,6 +58,7 @@ class CameraRuntimeService : LifecycleService() {
         val sessionFactory = VendorWifiCameraSessionFactory.production(
             cameraService.productionConnectionPrimitives(),
             telemetry = telemetry,
+            telemetryContextProvider = ::runtimeTelemetryContextFor,
         )
         database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
         val journal = RoomRuntimeJournal(database)
@@ -181,6 +182,25 @@ class CameraRuntimeService : LifecycleService() {
                 is com.camtransfer.runtime.CameraExecutionState.Terminating -> CameraRuntimeExecutionState.TERMINATING
                 is com.camtransfer.runtime.CameraExecutionState.Failed -> CameraRuntimeExecutionState.FAILED
             },
+        )
+    }
+
+    private fun runtimeTelemetryContextFor(
+        identity: com.camtransfer.runtime.CameraSessionIdentity,
+        fallbackExecutionState: CameraRuntimeExecutionState,
+    ): CameraRuntimeTelemetryContext {
+        if (::runtime.isInitialized) {
+            val authoritative = runtimeTelemetryContext()
+            if (authoritative.sessionID.value == identity.sessionID.toString() &&
+                authoritative.generation == identity.generation
+            ) {
+                return authoritative
+            }
+        }
+        return CameraRuntimeTelemetryContext(
+            sessionID = com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+            generation = identity.generation,
+            executionState = fallbackExecutionState,
         )
     }
 

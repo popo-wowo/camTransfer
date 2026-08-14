@@ -41,10 +41,9 @@ class CameraRuntimeClient(
     private val _navigationEffect = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
     val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?> = _navigationEffect.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
-    private var bound = false
+    private val bindingLifecycle = CameraRuntimeClientBindingLifecycle()
     @Volatile
     private var appForeground = false
-    private var pendingBind: CompletableDeferred<Unit>? = null
     private var snapshotCollector: Job? = null
     private var galleryPresentationCollector: Job? = null
     private var galleryIntentCollector: Job? = null
@@ -53,9 +52,9 @@ class CameraRuntimeClient(
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (!bindingLifecycle.serviceConnected()) return
             val runtimeBinder = service as CameraRuntimeService.RuntimeBinder
             binder = runtimeBinder
-            bound = true
             val generation = ++collectorGeneration
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector
@@ -96,13 +95,11 @@ class CameraRuntimeClient(
                     }
                 }
             }
-            pendingBind?.complete(Unit)
-            pendingBind = null
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             binder = null
-            bound = false
+            bindingLifecycle.serviceDisconnected()
             collectorGeneration += 1
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector
@@ -130,13 +127,17 @@ class CameraRuntimeClient(
     }
 
     suspend fun bind() {
-        if (bound) return
-        pendingBind?.let { it.await(); return }
-        val ready = CompletableDeferred<Unit>()
-        pendingBind = ready
-        check(
-            binding.bind(connection),
-        ) { "failed to bind CameraRuntimeService" }
+        if (bindingLifecycle.isBound()) return
+        val ready = bindingLifecycle.beginBind()
+        if (bindingLifecycle.markBindCallIssued()) {
+            if (binding.bind(connection)) {
+                bindingLifecycle.bindAccepted()
+            } else {
+                val failure = IllegalStateException("failed to bind CameraRuntimeService")
+                bindingLifecycle.bindRejected(failure)
+                throw failure
+            }
+        }
         ready.await()
     }
 
@@ -149,7 +150,7 @@ class CameraRuntimeClient(
         appForeground = isForeground
         if (isForeground) {
             bindForForegroundLocalRecovery()
-        } else if (bound) {
+        } else if (bindingLifecycle.isBound()) {
             requireNotNull(binder).runtime.setAppForeground(false)
         }
     }
@@ -186,8 +187,7 @@ class CameraRuntimeClient(
     }
 
     override fun close() {
-        if (bound) appContext.unbindService(connection)
-        bound = false
+        if (bindingLifecycle.close()) appContext.unbindService(connection)
         binder = null
         collectorGeneration += 1
         snapshotCollector?.cancel()
@@ -201,6 +201,70 @@ class CameraRuntimeClient(
         scope.cancel()
         controller.stopIfIdle()
     }
+}
+
+internal class CameraRuntimeClientClosedException : IllegalStateException("CameraRuntimeClient is closed")
+
+internal class CameraRuntimeClientBindingLifecycle {
+    private var pending: CompletableDeferred<Unit>? = null
+    private var bindCallIssued = false
+    private var bindAccepted = false
+    private var bound = false
+    private var closed = false
+
+    fun beginBind(): CompletableDeferred<Unit> {
+        check(!closed) { "CameraRuntimeClient is closed" }
+        pending?.let { return it }
+        return CompletableDeferred<Unit>().also {
+            pending = it
+            bindCallIssued = false
+            bindAccepted = false
+        }
+    }
+
+    fun markBindCallIssued(): Boolean {
+        if (closed || pending == null || bindCallIssued) return false
+        bindCallIssued = true
+        return true
+    }
+
+    fun bindAccepted() {
+        if (!closed && bindCallIssued) bindAccepted = true
+    }
+
+    fun bindRejected(failure: Throwable) {
+        pending?.completeExceptionally(failure)
+        pending = null
+        bindCallIssued = false
+        bindAccepted = false
+        bound = false
+    }
+
+    fun serviceConnected(): Boolean {
+        if (closed || !bindCallIssued) return false
+        bound = true
+        pending?.complete(Unit)
+        pending = null
+        return true
+    }
+
+    fun serviceDisconnected() {
+        bound = false
+    }
+
+    fun close(): Boolean {
+        if (closed) return false
+        val shouldUnbind = bindAccepted || bound
+        closed = true
+        bound = false
+        pending?.completeExceptionally(CameraRuntimeClientClosedException())
+        pending = null
+        return shouldUnbind
+    }
+
+    fun pendingBind(): CompletableDeferred<Unit>? = pending
+
+    fun isBound(): Boolean = bound && !closed
 }
 
 internal class CameraRuntimeServiceBinding(context: Context) {

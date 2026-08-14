@@ -28,11 +28,13 @@ internal class VendorWifiTransportOperations(
     private val port: VendorWifiMediaPort,
     private val initialCatalogStrategy: InitialCatalogStrategyID = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
     override val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
-    override val telemetryContext: CameraRuntimeTelemetryContext = CameraRuntimeTelemetryContext(
-        sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
-        generation = identity.generation,
-        executionState = CameraRuntimeExecutionState.GALLERY_READY,
-    ),
+    override val telemetryContextProvider: () -> CameraRuntimeTelemetryContext = {
+        CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+            generation = identity.generation,
+            executionState = CameraRuntimeExecutionState.GALLERY_READY,
+        )
+    },
 ) : CameraTransportOperations, CameraTransportTelemetrySource {
     override suspend fun queryCatalog(
         context: CameraCommandContext,

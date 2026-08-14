@@ -77,11 +77,20 @@ internal class VendorWifiCameraSessionFactory(
         fun production(
             primitives: VendorWifiProductionConnectionPrimitives,
             telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+            telemetryContextProvider: (
+                CameraSessionIdentity,
+                CameraRuntimeExecutionState,
+            ) -> CameraRuntimeTelemetryContext = { identity, executionState ->
+                CameraRuntimeTelemetryContext(
+                    sessionID = CameraRuntimeCorrelationID.of(identity.sessionID.toString()),
+                    generation = identity.generation,
+                    executionState = executionState,
+                )
+            },
         ): VendorWifiCameraSessionFactory = VendorWifiCameraSessionFactory { context ->
-            val telemetryContext = CameraRuntimeTelemetryContext(
-                sessionID = CameraRuntimeCorrelationID.of(context.identity.sessionID.toString()),
-                generation = context.identity.generation,
-                executionState = CameraRuntimeExecutionState.CONNECTING,
+            val telemetryContext = telemetryContextProvider(
+                context.identity,
+                CameraRuntimeExecutionState.CONNECTING,
             )
             val handshakeLease = primitives.handshakeLease(context.expectedCameraID)
             val handshake = handshakeLease.handshake
@@ -117,9 +126,9 @@ internal class VendorWifiCameraSessionFactory(
                                 port = port,
                                 initialCatalogStrategy = initialCatalogStrategy,
                                 telemetry = telemetry,
-                                telemetryContext = telemetryContext.copy(
-                                    executionState = CameraRuntimeExecutionState.GALLERY_READY,
-                                ),
+                                telemetryContextProvider = {
+                                    telemetryContextProvider(identity, CameraRuntimeExecutionState.GALLERY_READY)
+                                },
                             ),
                             resource = LogicalGallerySessionResource(identity.sessionID.toString()).also(acquired),
                         )

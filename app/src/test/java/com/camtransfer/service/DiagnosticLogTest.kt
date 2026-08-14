@@ -121,6 +121,37 @@ class DiagnosticLogTest {
     }
 
     @Test
+    fun redactsEveryCameraIdKeyVariantAndEmbeddedSerialWifiIdentity() {
+        val raw = """
+            cameraId=221019F1932011003B_X-T5
+            cameraID: SERIAL-ABC_FUJIFILM-X100VI
+            camera_id=AA:BB:CC:DD:EE:FF_FUJIFILM-X-T5-1234
+        """.trimIndent()
+
+        val redacted = DiagnosticLogRedactor.redacted(raw)
+
+        assertFalse(redacted.contains("221019F1932011003B"))
+        assertFalse(redacted.contains("SERIAL-ABC"))
+        assertFalse(redacted.contains("AA:BB:CC:DD:EE:FF"))
+        assertFalse(redacted.contains("FUJIFILM-X-T5-1234"))
+        assertTrue(redacted.contains("cameraId=[redacted]"))
+        assertTrue(redacted.contains("cameraID: [redacted]"))
+        assertTrue(redacted.contains("camera_id=[redacted]"))
+    }
+
+    @Test
+    fun cameraServiceDiagnosticMessagesUseOpaqueCameraDiagnosticIdOnly() {
+        val source = java.io.File("src/main/java/com/camtransfer/service/CameraService.kt").readText()
+
+        assertTrue(source.contains("CameraDiagnosticIdentityStore"))
+        assertTrue(source.contains("cameraDiagnosticID="))
+        assertFalse(source.contains("cameraId=${'$'}cameraID"))
+        assertFalse(source.contains("cameraId=${'$'}{record.cameraId}"))
+        assertFalse(source.contains("cameraId=${'$'}{savedRegistration?.cameraId.orEmpty()}"))
+        assertFalse(source.contains("Remembered BLE endpoint candidates for ${'$'}{remembered.cameraId}"))
+    }
+
+    @Test
     fun redactsRuntimeBillingProofingAndCustomerSecrets() {
         val raw = """
             purchaseToken=play-token-123
