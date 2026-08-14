@@ -52,6 +52,7 @@ import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.ArrayDeque
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
@@ -2773,7 +2774,7 @@ class DefaultCameraSessionRuntimeTest {
         override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
             if (shouldFail) {
                 shouldFail = false
-                error("first allocation failed")
+                throw IOException("first allocation failed")
             }
             return object : DownloadAllocation {
                 override val stagingDescriptor = "content://pending/${intent.itemID}"

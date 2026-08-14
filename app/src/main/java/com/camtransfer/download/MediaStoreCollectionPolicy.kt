@@ -36,6 +36,6 @@ internal object MediaStoreCollectionPolicy {
         else -> "application/octet-stream"
     }
 
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "heif", "heic", "hif", "png", "webp")
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "heif", "heic", "hif", "raf", "png", "webp")
     private val VIDEO_EXTENSIONS = setOf("mov", "mp4", "m4v")
 }
