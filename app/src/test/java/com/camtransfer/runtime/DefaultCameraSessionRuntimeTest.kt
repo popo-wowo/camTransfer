@@ -44,6 +44,9 @@ import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionExecutionSnapshot
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent as DiagnosticRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState as DiagnosticExecutionState
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
@@ -98,6 +101,50 @@ class DefaultCameraSessionRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun actualRuntimeOwnerPathEmitsExecutionTransitionsAndPositiveZeroGalleryRequestEvidence() = runBlocking {
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply { this.downloadGate = downloadGate }
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+            telemetry = telemetry,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "telemetry-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "telemetry-gallery", "all"))
+        val batchID = UUID.randomUUID()
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    batchID,
+                    listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                    DownloadTransferMode.ORIGINAL,
+                ),
+                "telemetry-download",
+                batchID.toString(),
+            ),
+        )
+        downloadGate.complete(Unit)
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+
+        val transitions = telemetry.events(DiagnosticRuntimeEvent.RUNTIME_EXECUTION_TRANSITION)
+        val connecting = transitions.first { it.context.executionState == DiagnosticExecutionState.CONNECTING }
+        val prepared = transitions.first { it.context.executionState == DiagnosticExecutionState.SESSION_PREPARED }
+        assertEquals(prepared.context.sessionID, connecting.context.sessionID)
+        assertEquals(prepared.context.generation, connecting.context.generation)
+        assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.SESSION_PREPARED })
+        assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.GALLERY_READY })
+        assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.DOWNLOADING })
+        val summary = telemetry.events(DiagnosticRuntimeEvent.DOWNLOAD_GALLERY_REQUEST_SUMMARY).single()
+        assertEquals(0, summary.evidence.requestedCount)
+        assertEquals(0, summary.evidence.acceptedCount)
+        assertEquals(0, summary.evidence.rejectedCount)
+        assertEquals(batchID.toString(), summary.correlations.batchID?.value)
+        runtime.close()
+    }
 
     @Test
     fun foregroundColdStartReconcilesLocalFirstAndOnlyOffersCameraRecoveryWhenBytesAreMissing() = runBlocking {
@@ -1443,12 +1490,14 @@ class DefaultCameraSessionRuntimeTest {
     fun cancellingQuickDownloadOverridesDisconnectPolicyAndReturnsToGallery() = runBlocking {
         val downloadGate = CompletableDeferred<Unit>()
         val operations = FakeOperations().apply { this.downloadGate = downloadGate }
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
         val runtime = DefaultCameraSessionRuntime(
             journal,
             SessionMutationCoordinator(CameraSessionFactory { context ->
                 preparedOrchestrator(context, operations)
             }),
             sink = NoOpSink,
+            telemetry = telemetry,
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "cancel-quick-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "cancel-quick-gallery", "all"))
@@ -1474,6 +1523,61 @@ class DefaultCameraSessionRuntimeTest {
         assertTrue(runtime.snapshot.value.session is CameraSessionState.TransportReady)
         assertTrue(runtime.snapshot.value.galleryReady)
         assertTrue(runtime.snapshot.value.download is CameraDownloadState.Cancelled)
+        val cancelled = telemetry.events(DiagnosticRuntimeEvent.USER_CANCELLED).single()
+        assertEquals(batchID.toString(), cancelled.correlations.batchID?.value)
+        assertEquals(DiagnosticExecutionState.GALLERY_READY, cancelled.context.executionState)
+        runtime.close()
+    }
+
+    @Test
+    fun serviceDestructionEmitsSystemStopWithoutChangingCleanupControlFlow() = runBlocking {
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { error("camera must not open") }),
+            sink = NoOpSink,
+            telemetry = telemetry,
+        )
+
+        runtime.prepareForServiceDestruction("SERVICE_DESTROYED")
+
+        val stopped = telemetry.events(DiagnosticRuntimeEvent.SYSTEM_STOPPED).single()
+        assertEquals("none", stopped.context.sessionID.value)
+        assertEquals(DiagnosticExecutionState.IDLE, stopped.context.executionState)
+        runtime.close()
+    }
+
+    @Test
+    fun serviceDestructionCorrelatesSystemStopToActiveDownloadBatch() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply { downloadGate = gate }
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+            telemetry = telemetry,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "stop-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "stop-gallery", "all"))
+        val batchID = UUID.randomUUID()
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(
+                    batchID,
+                    listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                    DownloadTransferMode.ORIGINAL,
+                ),
+                "stop-download",
+                batchID.toString(),
+            ),
+        )
+        awaitDownloadState(runtime) { it is CameraDownloadState.Active }
+
+        runtime.prepareForServiceDestruction("SERVICE_DESTROYED")
+
+        val stopped = telemetry.events(DiagnosticRuntimeEvent.SYSTEM_STOPPED).single()
+        assertEquals(batchID.toString(), stopped.correlations.batchID?.value)
         runtime.close()
     }
 
@@ -1958,12 +2062,14 @@ class DefaultCameraSessionRuntimeTest {
     fun newManualDownloadIsRejectedWithoutDeletingOlderFailedRecoverableBatch() = runBlocking {
         val operations = FakeOperations()
         val sink = FailFirstAcquireSink()
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
         val runtime = DefaultCameraSessionRuntime(
             journal,
             SessionMutationCoordinator(CameraSessionFactory { context ->
                 preparedOrchestrator(context, operations)
             }),
             sink = sink,
+            telemetry = telemetry,
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "replace-failed-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "replace-failed-gallery", "all"))
@@ -2001,6 +2107,8 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(firstBatchID, journal.findRecoverableBatch()?.batchID)
         assertNull(journal.downloadBatch(secondBatchID))
         assertTrue(runtime.snapshot.value.download is CameraDownloadState.Failed)
+        val rejected = telemetry.events(DiagnosticRuntimeEvent.DOWNLOAD_SUBMISSION_REJECTED).single()
+        assertEquals(secondBatchID.toString(), rejected.correlations.submissionID?.value)
         runtime.close()
     }
 
@@ -2093,12 +2201,14 @@ class DefaultCameraSessionRuntimeTest {
         val operations = FakeOperations().apply {
             closeFailure = IllegalStateException("secondary cleanup failure")
         }
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
         val runtime = DefaultCameraSessionRuntime(
             journal = journal,
             mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
                 preparedOrchestrator(context, operations)
             }),
             sink = NoOpSink,
+            telemetry = telemetry,
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "concurrent-loss-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "concurrent-loss-gallery", "all"))
@@ -2135,6 +2245,13 @@ class DefaultCameraSessionRuntimeTest {
         assertFalse(failure.detail.contains("secondary cleanup failure"))
         assertEquals(listOf("secondary cleanup failure"), original.suppressed.map { it.message })
         assertEquals(1, operations.closeCount)
+        val transportLost = telemetry.events(DiagnosticRuntimeEvent.TRANSPORT_LOST).single()
+        assertEquals(CameraTransportKind.WIFI_PTP.name, transportLost.evidence.transport?.value)
+        assertEquals("READ_PREVIEW", transportLost.evidence.commandType?.value)
+        assertEquals(commandID.toString(), transportLost.correlations.commandID?.value)
+        assertEquals(identity.sessionID.toString(), transportLost.context.sessionID.value)
+        assertEquals(identity.generation, transportLost.context.generation)
+        assertEquals(DiagnosticExecutionState.FAILED, transportLost.context.executionState)
         runtime.close()
     }
 
@@ -2247,10 +2364,12 @@ class DefaultCameraSessionRuntimeTest {
 
         val resumedOperations = FakeOperations()
         factoryOperations += resumedOperations
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
         val reconstructed = DefaultCameraSessionRuntime(
             journal,
             SessionMutationCoordinator(factory),
             sink = NoOpSink,
+            telemetry = telemetry,
         )
         awaitRecoveryState(reconstructed) { it is CameraRecoveryState.OfferAvailable }
         reconstructed.setAppForeground(true)
@@ -2266,6 +2385,11 @@ class DefaultCameraSessionRuntimeTest {
         assertFalse(firstSessionID == newSessionID)
         assertEquals(CameraRecoveryState.None, reconstructed.snapshot.value.recovery)
         assertNull(journal.findRecoverableBatch())
+        assertTrue(telemetry.events(DiagnosticRuntimeEvent.RECOVERY_STARTED).isNotEmpty())
+        val recovered = telemetry.events(DiagnosticRuntimeEvent.RECOVERY_COMPLETED).single()
+        assertEquals(newSessionID.toString(), recovered.context.sessionID.value)
+        assertEquals(DiagnosticExecutionState.SESSION_PREPARED, recovered.context.executionState)
+        assertEquals(batchID.toString(), recovered.correlations.batchID?.value)
         reconstructed.close()
     }
 

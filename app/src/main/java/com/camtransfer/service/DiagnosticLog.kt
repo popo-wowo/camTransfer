@@ -9,6 +9,7 @@ import com.camtransfer.BuildConfig
 import com.camtransfer.model.CameraFile
 import com.camtransfer.protocol.PtpObjectFormat
 import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -129,6 +130,14 @@ object DiagnosticLog {
         if (!file.exists() || file.length() <= MaxBytes) return
         val text = file.readText()
         file.writeText(text.takeLast(MaxBytes / 2))
+    }
+}
+
+class DiagnosticCameraRuntimeTelemetrySink(context: Context) : CameraRuntimeTelemetrySink {
+    private val applicationContext = context.applicationContext
+
+    override fun emit(event: CameraRuntimeLogEvent) {
+        runCatching { DiagnosticLog.appendRuntime(applicationContext, event) }
     }
 }
 

@@ -43,6 +43,18 @@ import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.runtime.connection.CameraTransportFailureContext
 import com.camtransfer.service.CameraPairingIssueException
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent as DiagnosticRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState as DiagnosticExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -162,6 +174,7 @@ class DefaultCameraSessionRuntime(
     private val journal: RuntimeJournal,
     private val mutation: SessionMutationCoordinator,
     private val sink: DownloadSink,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
     private val pairNewCamera: suspend () -> String = {
         error("camera pairing is not configured")
     },
@@ -171,9 +184,9 @@ class DefaultCameraSessionRuntime(
     private val cancelPairing: () -> Unit = {},
     private val connectionPreflight: suspend (String) -> Unit = {},
     private val resetPairingAction: suspend () -> Unit = {},
-    private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(),
-    private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal),
-    private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal),
+    private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(telemetry = telemetry),
+    private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal, telemetry = telemetry),
+    private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal, telemetry = telemetry),
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : CameraSessionRuntime, ActiveSessionChildren {
@@ -336,6 +349,9 @@ class DefaultCameraSessionRuntime(
     private var connectionAttemptCameraID: String? = null
     private var connectionAttemptIdentity: CameraSessionIdentity? = null
     private var catalogAttemptPrevious: CameraCatalogIdentity? = null
+    private var downloadGalleryRequestedCount = 0
+    private var downloadGalleryAcceptedCount = 0
+    private var downloadGalleryRejectedCount = 0
     @Volatile
     private var activeConnectionTask: Deferred<String>? = null
 
@@ -419,6 +435,15 @@ class DefaultCameraSessionRuntime(
     override suspend fun prepareForServiceDestruction(stopCause: String) {
         mutation.invalidateFence()
         val stopped = snapshot.value
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.create(
+                event = DiagnosticRuntimeEvent.SYSTEM_STOPPED,
+                context = telemetryContext(stopped),
+                owner = CameraRuntimeOwner.RUNTIME,
+                evidence = CameraRuntimeLogEvidence(outcome = CameraRuntimeOutcome.CANCELLED),
+                correlations = telemetryCorrelations(stopped.execution),
+            ),
+        )
         val identity = when (val session = stopped.session) {
             is CameraSessionState.TransportReady -> session.identity
             is CameraSessionState.Disconnecting -> session.identity
@@ -574,15 +599,21 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun handleGalleryIntent(message: Message.GalleryIntent) {
+        val countsTowardDownloadSummary = activeDownloadBatchID != null
+        if (countsTowardDownloadSummary) downloadGalleryRequestedCount += 1
         try {
             val accepted = when (val operation = message.operation) {
                 is GalleryIntentOperation.SubmitViewport -> submitViewport(message.state, operation)
                 is GalleryIntentOperation.ActivateHd -> activateHd(message.state, operation)
                 GalleryIntentOperation.ExitHd -> exitHd(message.state)
             }
+            if (countsTowardDownloadSummary) {
+                if (accepted) downloadGalleryAcceptedCount += 1 else downloadGalleryRejectedCount += 1
+            }
             if (accepted) awaitGalleryIntentPublication(message.state, message.operation)
             message.result.complete(accepted)
         } catch (error: Throwable) {
+            if (countsTowardDownloadSummary) downloadGalleryRejectedCount += 1
             message.result.completeExceptionally(error)
         }
     }
@@ -702,7 +733,10 @@ class DefaultCameraSessionRuntime(
     private fun handleEvent(message: EventMessage) {
         when (message) {
             is EventMessage.RuntimeEvent -> {
-                _snapshot.value = CameraRuntimeReducer.reduce(_snapshot.value, message.event)
+                val previous = _snapshot.value
+                val reduced = CameraRuntimeReducer.reduce(previous, message.event)
+                _snapshot.value = reduced
+                emitRuntimeDiagnostics(previous, reduced, message.event)
                 message.reduced?.complete(Unit)
             }
             is EventMessage.Fence -> message.completed.complete(Unit)
@@ -941,6 +975,12 @@ class DefaultCameraSessionRuntime(
                 }
             },
             scope = scope,
+            telemetry = telemetry,
+            telemetryContext = CameraRuntimeTelemetryContext(
+                sessionID = CameraRuntimeCorrelationID.of(session.identity.sessionID.toString()),
+                generation = session.identity.generation,
+                executionState = DiagnosticExecutionState.GALLERY_READY,
+            ),
         )
         val preparedMetadata = try {
             prepareMetadataExpansion(newGalleryAccess.gateway, prepared, gallery::publishSnapshot)
@@ -991,12 +1031,18 @@ class DefaultCameraSessionRuntime(
         command: CameraRuntimeCommand.StartManualDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
-        when (val admission = downloadRuntime.preflight(DownloadAttemptKind.NORMAL, null)) {
+        val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
+        when (val admission = downloadRuntime.preflight(
+            DownloadAttemptKind.NORMAL,
+            null,
+            telemetryContext(snapshot.value),
+            command.batchID,
+            command.mediaKeys.size,
+        )) {
             DownloadSubmissionAdmission.Accepted -> Unit
             is DownloadSubmissionAdmission.RecoverableBatchExists -> throw DownloadSubmissionAdmissionException(admission)
         }
         cancelMetadataExpansion()
-        val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
         val gallery = requireNotNull(catalogRuntime.publishedGallery.value) { "Gallery is not published" }
         val mediaByKey = gallery.media.associateBy(CameraRuntimeMediaKey::forMedia)
         val selected = command.mediaKeys.map { key ->
@@ -1048,7 +1094,13 @@ class DefaultCameraSessionRuntime(
         command: CameraRuntimeCommand.StartQuickDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
-        when (val admission = downloadRuntime.preflight(DownloadAttemptKind.NORMAL, null)) {
+        when (val admission = downloadRuntime.preflight(
+            DownloadAttemptKind.NORMAL,
+            null,
+            telemetryContext(snapshot.value),
+            command.batchID,
+            requestedCount = null,
+        )) {
             DownloadSubmissionAdmission.Accepted -> Unit
             is DownloadSubmissionAdmission.RecoverableBatchExists -> throw DownloadSubmissionAdmissionException(admission)
         }
@@ -1267,6 +1319,9 @@ class DefaultCameraSessionRuntime(
         onFinished: suspend () -> Unit = {},
         block: suspend (suspend (UUID) -> Unit) -> UUID,
     ): UUID {
+        downloadGalleryRequestedCount = 0
+        downloadGalleryAcceptedCount = 0
+        downloadGalleryRejectedCount = 0
         val accepted = CompletableDeferred<UUID>()
         activeDownloadBatchID = batchID
         activeDownloadJob = scope.launch {
@@ -1354,6 +1409,7 @@ class DefaultCameraSessionRuntime(
     private suspend fun finishDownload(message: Message.DownloadTerminal) {
         if (activeDownloadBatchID != message.batchID && activeDownloadBatchID != null) return
         publishDownloadRuntimeState(message.batchID, message.state)
+        emitDownloadGalleryRequestSummary(message.batchID)
         activeDownloadJob = null
         activeDownloadBatchID = null
         val outcome = when (val state = message.state) {
@@ -1655,6 +1711,226 @@ class DefaultCameraSessionRuntime(
         _galleryIntents.value = null
         _gallerySession.value = null
         _galleryMode.value = CameraGalleryMode.THUMBNAILS
+    }
+
+    private fun emitRuntimeDiagnostics(
+        previous: CameraRuntimeSnapshot,
+        current: CameraRuntimeSnapshot,
+        source: CameraRuntimeEvent,
+    ) {
+        if (previous.execution != current.execution) {
+            telemetry.emitSafely(
+                CameraRuntimeLogEvent.create(
+                    event = DiagnosticRuntimeEvent.RUNTIME_EXECUTION_TRANSITION,
+                    context = telemetryContext(current),
+                    owner = CameraRuntimeOwner.RUNTIME,
+                    evidence = CameraRuntimeLogEvidence(outcome = CameraRuntimeOutcome.SUCCESS),
+                    correlations = telemetryCorrelations(current.execution),
+                ),
+            )
+        }
+        when (source) {
+            is CameraRuntimeEvent.DownloadAdmissionStarted -> emitRuntimeEvent(
+                DiagnosticRuntimeEvent.MEDIA_ADMISSION_REQUESTED,
+                current,
+                CameraRuntimeOutcome.ACCEPTED,
+                CameraRuntimeCorrelationIDs(
+                    submissionID = CameraRuntimeCorrelationID.of(source.submissionID.toString()),
+                ),
+            )
+            is CameraRuntimeEvent.DownloadChanged -> when (source.state) {
+                is CameraDownloadState.Queued -> emitRuntimeEvent(
+                    DiagnosticRuntimeEvent.MEDIA_ADMISSION_GRANTED,
+                    current,
+                    CameraRuntimeOutcome.ACCEPTED,
+                    CameraRuntimeCorrelationIDs(
+                        batchID = CameraRuntimeCorrelationID.of(source.state.batchID.toString()),
+                    ),
+                )
+                is CameraDownloadState.Completed,
+                is CameraDownloadState.Paused,
+                is CameraDownloadState.Cancelled,
+                is CameraDownloadState.Failed,
+                -> {
+                    if (previous.download == source.state) return
+                    val batchID = when (val state = source.state) {
+                        is CameraDownloadState.Completed -> state.batchID
+                        is CameraDownloadState.Paused -> state.batchID
+                        is CameraDownloadState.Cancelled -> state.batchID
+                        is CameraDownloadState.Failed -> state.batchID
+                        else -> error("unreachable")
+                    }
+                    emitRuntimeEvent(
+                        DiagnosticRuntimeEvent.MEDIA_ADMISSION_RELEASED,
+                        current,
+                        CameraRuntimeOutcome.SUCCESS,
+                        CameraRuntimeCorrelationIDs(batchID = CameraRuntimeCorrelationID.of(batchID.toString())),
+                    )
+                    if (source.state is CameraDownloadState.Cancelled) {
+                        emitRuntimeEvent(
+                            DiagnosticRuntimeEvent.USER_CANCELLED,
+                            current,
+                            CameraRuntimeOutcome.CANCELLED,
+                            CameraRuntimeCorrelationIDs(batchID = CameraRuntimeCorrelationID.of(batchID.toString())),
+                        )
+                    }
+                }
+                else -> Unit
+            }
+            is CameraRuntimeEvent.TransportLost -> {
+                val transport = source.failure.transport
+                telemetry.emitSafely(
+                    CameraRuntimeLogEvent.create(
+                        event = DiagnosticRuntimeEvent.TRANSPORT_LOST,
+                        context = telemetryContext(current),
+                        owner = CameraRuntimeOwner.RUNTIME,
+                        evidence = CameraRuntimeLogEvidence(
+                            outcome = CameraRuntimeOutcome.FAILED,
+                            transport = CameraRuntimeDiagnosticCode.of(source.identity.transport.name),
+                            commandType = transport?.operation?.let(CameraRuntimeDiagnosticCode::of),
+                            errorType = transport?.causeKind?.let(CameraRuntimeDiagnosticCode::of),
+                        ),
+                        correlations = CameraRuntimeCorrelationIDs(
+                            commandID = transport?.commandID?.let {
+                                CameraRuntimeCorrelationID.of(it.toString())
+                            },
+                        ),
+                    ),
+                )
+            }
+            is CameraRuntimeEvent.RecoveryChanged -> when (source.state) {
+                is CameraRecoveryState.LocalCommitRecovering,
+                is CameraRecoveryState.Reconnecting,
+                -> emitRuntimeEvent(
+                    DiagnosticRuntimeEvent.RECOVERY_STARTED,
+                    current,
+                    CameraRuntimeOutcome.ACCEPTED,
+                    telemetryCorrelations(current.execution),
+                )
+                CameraRecoveryState.None -> if (previous.recovery != CameraRecoveryState.None) {
+                    emitRuntimeEvent(
+                        DiagnosticRuntimeEvent.RECOVERY_COMPLETED,
+                        current,
+                        CameraRuntimeOutcome.SUCCESS,
+                        previous.recovery.telemetryCorrelations(),
+                    )
+                }
+                is CameraRecoveryState.Failed -> emitRuntimeEvent(
+                    DiagnosticRuntimeEvent.RECOVERY_FAILED,
+                    current,
+                    CameraRuntimeOutcome.FAILED,
+                    CameraRuntimeCorrelationIDs(
+                        batchID = CameraRuntimeCorrelationID.of(source.state.batchID.toString()),
+                    ),
+                )
+                else -> Unit
+            }
+            else -> Unit
+        }
+    }
+
+    private fun emitDownloadGalleryRequestSummary(batchID: UUID) {
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.create(
+                event = DiagnosticRuntimeEvent.DOWNLOAD_GALLERY_REQUEST_SUMMARY,
+                context = telemetryContext(snapshot.value),
+                owner = CameraRuntimeOwner.RUNTIME,
+                evidence = CameraRuntimeLogEvidence(
+                    outcome = CameraRuntimeOutcome.SUCCESS,
+                    requestedCount = downloadGalleryRequestedCount,
+                    acceptedCount = downloadGalleryAcceptedCount,
+                    rejectedCount = downloadGalleryRejectedCount,
+                ),
+                correlations = CameraRuntimeCorrelationIDs(
+                    batchID = CameraRuntimeCorrelationID.of(batchID.toString()),
+                ),
+            ),
+        )
+    }
+
+    private fun emitRuntimeEvent(
+        event: DiagnosticRuntimeEvent,
+        snapshot: CameraRuntimeSnapshot,
+        outcome: CameraRuntimeOutcome,
+        correlations: CameraRuntimeCorrelationIDs = CameraRuntimeCorrelationIDs(),
+    ) {
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.create(
+                event = event,
+                context = telemetryContext(snapshot),
+                owner = CameraRuntimeOwner.RUNTIME,
+                evidence = CameraRuntimeLogEvidence(outcome = outcome),
+                correlations = correlations,
+            ),
+        )
+    }
+
+    private fun telemetryContext(snapshot: CameraRuntimeSnapshot): CameraRuntimeTelemetryContext {
+        val identity = when (val session = snapshot.session) {
+            is CameraSessionState.TransportReady -> session.identity
+            is CameraSessionState.Disconnecting -> session.identity
+            is CameraSessionState.Failed -> session.identity
+            else -> null
+        }
+        val sessionID = identity?.sessionID?.toString()
+            ?: snapshot.connection?.connectionSessionID?.toString()
+            ?: "none"
+        val generation = identity?.generation ?: snapshot.connection?.generation ?: when (val session = snapshot.session) {
+            is CameraSessionState.Connecting -> session.generation
+            else -> 0L
+        }
+        return CameraRuntimeTelemetryContext(
+            sessionID = CameraRuntimeCorrelationID.of(sessionID),
+            generation = generation,
+            executionState = snapshot.execution.toDiagnosticExecutionState(),
+        )
+    }
+
+    private fun telemetryCorrelations(execution: CameraExecutionState): CameraRuntimeCorrelationIDs = when (execution) {
+        is CameraExecutionState.QuickQuerying -> CameraRuntimeCorrelationIDs(
+            queryID = CameraRuntimeCorrelationID.of(execution.queryID.toString()),
+        )
+        is CameraExecutionState.DownloadAdmitting -> CameraRuntimeCorrelationIDs(
+            submissionID = CameraRuntimeCorrelationID.of(execution.submissionID.toString()),
+        )
+        is CameraExecutionState.Downloading -> CameraRuntimeCorrelationIDs(
+            batchID = CameraRuntimeCorrelationID.of(execution.batchID.toString()),
+        )
+        is CameraExecutionState.Recovering -> CameraRuntimeCorrelationIDs(
+            batchID = execution.batchID?.let { CameraRuntimeCorrelationID.of(it.toString()) },
+        )
+        else -> CameraRuntimeCorrelationIDs()
+    }
+
+    private fun CameraRecoveryState.telemetryCorrelations(): CameraRuntimeCorrelationIDs {
+        val batchID = when (this) {
+            is CameraRecoveryState.OfferAvailable -> batchID
+            is CameraRecoveryState.LocalCommitRecovering -> batchID
+            is CameraRecoveryState.CameraTransferRequired -> batchID
+            is CameraRecoveryState.Reconnecting -> batchID
+            is CameraRecoveryState.ResolvingMedia -> batchID
+            is CameraRecoveryState.Resuming -> batchID
+            is CameraRecoveryState.Discarded -> batchID
+            is CameraRecoveryState.Failed -> batchID
+            CameraRecoveryState.None -> null
+        }
+        return CameraRuntimeCorrelationIDs(
+            batchID = batchID?.let { CameraRuntimeCorrelationID.of(it.toString()) },
+        )
+    }
+
+    private fun CameraExecutionState.toDiagnosticExecutionState(): DiagnosticExecutionState = when (this) {
+        CameraExecutionState.Idle -> DiagnosticExecutionState.IDLE
+        is CameraExecutionState.Connecting -> DiagnosticExecutionState.CONNECTING
+        is CameraExecutionState.SessionPrepared -> DiagnosticExecutionState.SESSION_PREPARED
+        is CameraExecutionState.CatalogLoading -> DiagnosticExecutionState.CATALOG_LOADING
+        is CameraExecutionState.GalleryReady -> DiagnosticExecutionState.GALLERY_READY
+        is CameraExecutionState.QuickQuerying -> DiagnosticExecutionState.QUICK_QUERYING
+        is CameraExecutionState.DownloadAdmitting -> DiagnosticExecutionState.DOWNLOAD_ADMITTING
+        is CameraExecutionState.Downloading -> DiagnosticExecutionState.DOWNLOADING
+        is CameraExecutionState.Recovering -> DiagnosticExecutionState.RECOVERING
+        is CameraExecutionState.Terminating -> DiagnosticExecutionState.TERMINATING
+        is CameraExecutionState.Failed -> DiagnosticExecutionState.FAILED
     }
 
     private suspend fun publish(event: CameraRuntimeEvent) {

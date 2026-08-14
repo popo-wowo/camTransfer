@@ -7,6 +7,18 @@ import org.junit.Test
 
 class CameraRuntimeServiceLifecycleTest {
     @Test
+    fun productionCompositionInjectsOneTelemetrySinkIntoEveryTerminalOwner() {
+        val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
+        val creation = source.substringAfter("override fun onCreate()").substringBefore("override fun onBind")
+
+        assertTrue(creation.contains("val telemetry = DiagnosticCameraRuntimeTelemetrySink(applicationContext)"))
+        assertTrue(creation.contains("VendorWifiCameraSessionFactory.production("))
+        assertTrue(creation.contains("telemetry = telemetry"))
+        assertTrue(creation.contains("MediaStoreDownloadSink(applicationContext, telemetry)"))
+        assertTrue(creation.contains("DefaultCameraSessionRuntime("))
+    }
+
+    @Test
     fun serviceCreationDoesNotBlockOrRestorePhysicalSessionState() {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
 

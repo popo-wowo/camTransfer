@@ -12,11 +12,18 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.DownloadMediaGateway
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.persistence.DownloadBatchJournalRecord
+import com.camtransfer.persistence.DownloadBatchJournalState
 import com.camtransfer.persistence.DownloadItemJournalState
 import com.camtransfer.persistence.RoomRuntimeJournal
+import com.camtransfer.persistence.RuntimeRecoveryJournalRecord
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionFence
 import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.io.OutputStream
 import java.io.File
 import java.util.UUID
@@ -47,6 +54,101 @@ class CameraDownloadRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun actualSubmissionPathEmitsAcceptedAndTransferVerifiedWithSessionCorrelations() = runBlocking {
+        val identity = sessionIdentity()
+        val selected = media(identity, 1)
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val submission = CameraDownloadSubmission(
+            submissionID = UUID.randomUUID(),
+            rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
+        )
+
+        CameraDownloadRuntime(journal, clock = { 100L }, telemetry = telemetry).submit(
+            gateway = RecordingDownloadGateway(identity, mutableListOf()),
+            submission = submission,
+            hydratedMedia = listOf(selected),
+            sink = RecordingDownloadSink(mutableListOf()),
+        )
+
+        val accepted = telemetry.events(CameraRuntimeEvent.DOWNLOAD_SUBMISSION_ACCEPTED).single()
+        assertEquals(identity.sessionID.toString(), accepted.context.sessionID.value)
+        assertEquals(identity.generation, accepted.context.generation)
+        assertEquals(CameraRuntimeExecutionState.DOWNLOAD_ADMITTING, accepted.context.executionState)
+        assertEquals(submission.submissionID.toString(), accepted.correlations.submissionID?.value)
+        assertEquals(CameraRuntimeOutcome.ACCEPTED, accepted.evidence.outcome)
+        val verified = telemetry.events(CameraRuntimeEvent.DOWNLOAD_TRANSFER_VERIFIED).single()
+        assertEquals(CameraRuntimeExecutionState.DOWNLOADING, verified.context.executionState)
+        assertEquals(1L, verified.evidence.handle)
+        assertEquals(3L, verified.evidence.bytes)
+        assertEquals(submission.submissionID.toString(), verified.correlations.batchID?.value)
+        assertEquals(submission.submissionID.toString(), verified.correlations.submissionID?.value)
+    }
+
+    @Test
+    fun rejectedSubmissionEmitsBoundedEvidenceWithoutChangingRecoverableBatch() = runBlocking {
+        val identity = sessionIdentity()
+        val selected = media(identity, 1)
+        val recoverableBatchID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID = recoverableBatchID,
+                cameraID = identity.cameraID,
+                rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL.name,
+                attemptKind = DownloadAttemptKind.NORMAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "old-lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                com.camtransfer.persistence.DownloadItemJournalRecord(
+                    itemID = UUID.randomUUID(),
+                    batchID = recoverableBatchID,
+                    ordinal = 0,
+                    batchMediaKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(selected.identity)),
+                    stableMediaKey = DownloadRecoveryPolicy.stableMediaKey(selected.identity),
+                    identityStrength = selected.identity.strength.name,
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = selected.identity.size,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val submission = CameraDownloadSubmission(
+            submissionID = UUID.randomUUID(),
+            rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
+        )
+
+        val error = runCatching {
+            CameraDownloadRuntime(journal, telemetry = telemetry).submit(
+                RecordingDownloadGateway(identity, mutableListOf()),
+                submission,
+                listOf(selected),
+                RecordingDownloadSink(mutableListOf()),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(error is DownloadSubmissionAdmissionException)
+        val rejected = telemetry.events(CameraRuntimeEvent.DOWNLOAD_SUBMISSION_REJECTED).single()
+        assertEquals(CameraRuntimeOutcome.REJECTED, rejected.evidence.outcome)
+        assertEquals(submission.submissionID.toString(), rejected.correlations.submissionID?.value)
+        assertEquals(recoverableBatchID, journal.findRecoverableBatch()?.batchID)
+    }
 
     @Test
     fun localProviderCopyRemainsCancellableBeforeTheAtomicPublishReadbackWindow() {
@@ -402,12 +504,26 @@ class CameraDownloadRuntimeTest {
         assertEquals(DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, failedCommit.commitStage)
         assertTrue(failedCommit.providerUri?.startsWith("content://media/") == true)
         assertEquals("java.lang.IllegalStateException", failedCommit.errorClass)
+        journal.persistRuntimeRecovery(
+            RuntimeRecoveryJournalRecord(
+                lastStopCause = "PROCESS_DEATH",
+                lastSessionID = identity.sessionID,
+                lastGeneration = identity.generation,
+                cameraRecoveryRequired = false,
+                activeBatchID = batchID,
+                updatedAtEpochMillis = 150L,
+            ),
+        )
 
         assertEquals(
             LocalDownloadReconcileResult.Completed,
             CameraDownloadRuntime(journal, clock = { 200L }).reconcileLocal(batchID, sink),
         )
         assertEquals(1, sink.publishCalls)
+        assertEquals(identity.sessionID.toString(), sink.lastIntent?.telemetryContext?.sessionID?.value)
+        assertEquals(identity.generation, sink.lastIntent?.telemetryContext?.generation)
+        assertEquals(CameraRuntimeExecutionState.RECOVERING, sink.lastIntent?.telemetryContext?.executionState)
+        assertEquals(batchID.toString(), sink.lastIntent?.telemetryCorrelations?.batchID?.value)
         assertEquals(DownloadCommitJournalPhase.COMPLETED, journal.downloadCommit(journal.downloadItems(batchID).single().itemID)?.commitStage)
     }
 
@@ -466,6 +582,7 @@ class CameraDownloadRuntimeTest {
         override val sinkType = DownloadSinkType.MEDIA_STORE
         var published = false
         var publishCalls = 0
+        var lastIntent: DownloadSinkIntent? = null
 
         override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation = object : DownloadAllocation {
             override val stagingDescriptor = "/files/camera-download-staging/${intent.itemID}.staging"
@@ -490,10 +607,13 @@ class CameraDownloadRuntimeTest {
             persistedPhase: DownloadCommitJournalPhase,
             stagingDescriptor: String?,
             finalUri: String?,
-        ): DownloadReconciliation = if (published) {
+        ): DownloadReconciliation {
+            lastIntent = intent
+            return if (published) {
             DownloadReconciliation.AlreadyCommitted(requireNotNull(finalUri))
         } else {
             DownloadReconciliation.Allocate
+        }
         }
     }
 

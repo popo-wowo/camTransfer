@@ -2,6 +2,8 @@ package com.camtransfer.download
 
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
 import java.io.OutputStream
 import java.util.UUID
 
@@ -18,6 +20,8 @@ data class DownloadSinkIntent(
     val mimeType: String,
     val relativePath: String,
     val expectedBytes: Long = 0L,
+    val telemetryContext: CameraRuntimeTelemetryContext? = null,
+    val telemetryCorrelations: CameraRuntimeCorrelationIDs = CameraRuntimeCorrelationIDs(),
 )
 
 data class DownloadCommitResult(

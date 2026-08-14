@@ -7,6 +7,14 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.runtime.telemetry.CameraRuntimeDiagnosticCode
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvidence
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeOwner
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -18,24 +26,29 @@ import kotlinx.coroutines.currentCoroutineContext
 class MediaStoreDownloadSink internal constructor(
     private val stagingStore: AppDownloadStagingStore,
     private val provider: MediaStoreProvider,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
 ) : DownloadSink {
     override val sinkType = DownloadSinkType.MEDIA_STORE
 
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    ) : this(
         AppDownloadStagingStore(context.applicationContext),
         MediaStoreDocumentProvider(context.applicationContext),
+        telemetry,
     )
 
     override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
         val staging = stagingStore.fileFor(intent.externalAllocationKey, intent.displayName)
-        return Allocation(intent, staging, provider, null)
+        return Allocation(intent, staging, provider, null, telemetry)
     }
 
     override suspend fun resumeLocal(
         intent: DownloadSinkIntent,
         stagingDescriptor: String,
         providerUri: String?,
-    ): DownloadAllocation = Allocation(intent, File(stagingDescriptor), provider, providerUri)
+    ): DownloadAllocation = Allocation(intent, File(stagingDescriptor), provider, providerUri, telemetry)
 
     override suspend fun cleanupVerified(stagingDescriptor: String?) {
         if (stagingDescriptor != null) File(stagingDescriptor).delete()
@@ -48,10 +61,37 @@ class MediaStoreDownloadSink internal constructor(
         finalUri: String?,
     ): DownloadReconciliation {
         val staging = stagingDescriptor?.let(::File)
-        val row = provider.find(intent, finalUri)
+        val row = try {
+            provider.find(intent, finalUri)
+        } catch (error: Throwable) {
+            val context = intent.telemetryContext
+            if (context != null) {
+                telemetry.emitSafely(
+                    CameraRuntimeLogEvent.create(
+                        event = CameraRuntimeEvent.MEDIA_STORE_FAILED,
+                        context = context,
+                        owner = CameraRuntimeOwner.MEDIA_STORE,
+                        evidence = CameraRuntimeLogEvidence(
+                            outcome = CameraRuntimeOutcome.FAILED,
+                            bytes = intent.expectedBytes,
+                            errorType = CameraRuntimeDiagnosticCode.of("RECONCILE_QUERY"),
+                        ),
+                        correlations = intent.telemetryCorrelations,
+                    ),
+                )
+            }
+            throw error
+        }
         if (row != null && !row.pending && row.size == intent.expectedBytes &&
             normalizedName(row.displayName) == normalizedName(intent.displayName) && compatibleMime(intent.mimeType, row.mimeType)
         ) {
+            emit(
+                intent,
+                CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED,
+                CameraRuntimeOutcome.SUCCESS,
+                telemetry,
+                row.size,
+            )
             return DownloadReconciliation.AlreadyCommitted(row.uri.toString())
         }
         if (staging != null && staging.isFile && staging.length() == intent.expectedBytes) {
@@ -70,7 +110,9 @@ class MediaStoreDownloadSink internal constructor(
         private val staging: File,
         private val provider: MediaStoreProvider,
         private var providerUri: String?,
+        private val telemetry: CameraRuntimeTelemetrySink,
     ) : DownloadAllocation {
+        private var commitStartedEmitted = false
         override val stagingDescriptor: String get() = staging.path
 
         override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T {
@@ -84,11 +126,13 @@ class MediaStoreDownloadSink internal constructor(
         }
 
         override suspend fun prepareProvider(): String {
+            emitCommitStarted()
             if (providerUri != null) return providerUri!!
             providerUri = try {
                 provider.find(intent, null)?.uri?.toString() ?: provider.insert(intent).toString()
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
+                emitFailure("INSERT")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.COMMIT_STARTED, null, null,
                     intent.expectedBytes, staging.length(), "MediaStore insert failed", error,
@@ -114,6 +158,7 @@ class MediaStoreDownloadSink internal constructor(
                 }
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
+                emitFailure("COPY")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.COMMIT_STARTED, uri, null,
                     intent.expectedBytes, staging.length(), "MediaStore copy failed", error,
@@ -122,24 +167,29 @@ class MediaStoreDownloadSink internal constructor(
         }
 
         override suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult {
+            emitCommitStarted()
             val uri = requireNotNull(providerUri)
             val updateCount = try {
                 provider.publish(uri, intent.displayName)
             } catch (error: Throwable) {
+                emitFailure("PUBLISH")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.COMMIT_PUBLISHED, uri, null,
                     expectedBytes, null, "MediaStore publish failed", error,
                 )
             }
             if (updateCount != 1) {
+                emitFailure("PUBLISH_COUNT")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.COMMIT_PUBLISHED, uri, updateCount,
                     expectedBytes, provider.read(uri)?.size, "MediaStore publish update count was $updateCount",
                 )
             }
+            emit(CameraRuntimeEvent.MEDIA_STORE_PUBLISHED, CameraRuntimeOutcome.SUCCESS, expectedBytes)
             val row = try {
                 provider.read(uri)
             } catch (error: Throwable) {
+                emitFailure("READBACK_QUERY")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.READBACK_VERIFIED, uri, updateCount,
                     expectedBytes, null, "MediaStore readback query failed", error,
@@ -148,11 +198,13 @@ class MediaStoreDownloadSink internal constructor(
             if (row == null || row.pending || row.size != expectedBytes ||
                 normalizedName(row.displayName) != normalizedName(intent.displayName) || !compatibleMime(intent.mimeType, row.mimeType)
             ) {
+                emitFailure("READBACK_MISMATCH")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.READBACK_VERIFIED, uri, updateCount,
                     expectedBytes, row?.size, "MediaStore readback verification failed",
                 )
             }
+            emit(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED, CameraRuntimeOutcome.SUCCESS, row.size)
             return DownloadCommitResult(uri, row.size, null)
         }
 
@@ -167,6 +219,42 @@ class MediaStoreDownloadSink internal constructor(
         }
 
         override suspend fun abort() = Unit
+
+        private fun emitFailure(code: String) {
+            val context = intent.telemetryContext ?: return
+            telemetry.emitSafely(
+                CameraRuntimeLogEvent.create(
+                    event = CameraRuntimeEvent.MEDIA_STORE_FAILED,
+                    context = context,
+                    owner = CameraRuntimeOwner.MEDIA_STORE,
+                    evidence = CameraRuntimeLogEvidence(
+                        outcome = CameraRuntimeOutcome.FAILED,
+                        bytes = intent.expectedBytes,
+                        errorType = CameraRuntimeDiagnosticCode.of(code),
+                    ),
+                    correlations = intent.telemetryCorrelations,
+                ),
+            )
+        }
+
+        private fun emitCommitStarted() {
+            if (commitStartedEmitted) return
+            commitStartedEmitted = true
+            emit(CameraRuntimeEvent.MEDIA_STORE_STARTED, CameraRuntimeOutcome.ACCEPTED, intent.expectedBytes)
+        }
+
+        private fun emit(event: CameraRuntimeEvent, outcome: CameraRuntimeOutcome, bytes: Long) {
+            val context = intent.telemetryContext ?: return
+            telemetry.emitSafely(
+                CameraRuntimeLogEvent.create(
+                    event = event,
+                    context = context,
+                    owner = CameraRuntimeOwner.MEDIA_STORE,
+                    evidence = CameraRuntimeLogEvidence(outcome = outcome, bytes = bytes),
+                    correlations = intent.telemetryCorrelations,
+                ),
+            )
+        }
     }
 
     private class MediaStoreDocumentProvider(private val context: Context) : MediaStoreProvider {
@@ -245,6 +333,24 @@ class MediaStoreDownloadSink internal constructor(
     }
 
     private companion object {
+        fun emit(
+            intent: DownloadSinkIntent,
+            event: CameraRuntimeEvent,
+            outcome: CameraRuntimeOutcome,
+            telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+            bytes: Long = intent.expectedBytes,
+        ) {
+            val context = intent.telemetryContext ?: return
+            telemetry.emitSafely(
+                CameraRuntimeLogEvent.create(
+                    event = event,
+                    context = context,
+                    owner = CameraRuntimeOwner.MEDIA_STORE,
+                    evidence = CameraRuntimeLogEvidence(outcome = outcome, bytes = bytes),
+                    correlations = intent.telemetryCorrelations,
+                ),
+            )
+        }
         fun compatibleMime(expected: String, actual: String): Boolean = expected.trim().lowercase() == actual.trim().lowercase()
         fun normalizedName(value: String): String = value.trim()
     }

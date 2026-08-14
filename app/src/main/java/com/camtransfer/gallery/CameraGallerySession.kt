@@ -6,6 +6,8 @@ import com.camtransfer.media.CameraMediaFailureDisposition
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.media.GalleryMediaGateway
 import com.camtransfer.runtime.CameraCatalogIdentity
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +30,8 @@ internal class CameraGallerySession(
     private val requestDisconnect: suspend (reason: String) -> Unit,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
     decodeRuntime: CameraGalleryDecodeRuntime? = null,
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    private val telemetryContext: CameraRuntimeTelemetryContext? = null,
 ) {
     @Volatile
     private var gateway: GalleryMediaGateway = gateway
@@ -64,6 +68,7 @@ internal class CameraGallerySession(
         },
         onTerminalFailure = { requestDisconnect("gallery-thumbnail-transport-lost") },
         decodeRuntime = ownedDecodeRuntime,
+        telemetry = telemetry,
     )
     private val hdPreviewPipeline = CameraGalleryHDPreviewPipeline(
         catalogIdentity = snapshot.identity,
@@ -78,6 +83,8 @@ internal class CameraGallerySession(
         },
         scope = scope,
         decodeRuntime = ownedDecodeRuntime,
+        telemetry = telemetry,
+        telemetryContext = telemetryContext,
     )
 
     val thumbnailPipelineState = thumbnailPipeline.state

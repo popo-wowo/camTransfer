@@ -23,6 +23,14 @@ import com.camtransfer.runtime.DefaultCameraSessionRuntime
 import com.camtransfer.runtime.SessionMutationCoordinator
 import com.camtransfer.media.wifi.VendorWifiCameraSessionFactory
 import com.camtransfer.service.CameraService
+import com.camtransfer.service.DiagnosticCameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.emitSafely
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -36,6 +44,7 @@ class CameraRuntimeService : LifecycleService() {
     private val binder = RuntimeBinder()
     private lateinit var database: CamTransferDatabase
     private lateinit var runtime: CameraSessionRuntime
+    private lateinit var telemetry: CameraRuntimeTelemetrySink
     private var boundClients = 0
     private var foreground = false
     private var wifiLock: WifiManager.WifiLock? = null
@@ -43,17 +52,21 @@ class CameraRuntimeService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        val telemetry = DiagnosticCameraRuntimeTelemetrySink(applicationContext)
+        this.telemetry = telemetry
         val cameraService = CameraService(applicationContext)
         val sessionFactory = VendorWifiCameraSessionFactory.production(
             cameraService.productionConnectionPrimitives(),
+            telemetry = telemetry,
         )
         database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
         val journal = RoomRuntimeJournal(database)
-        val mediaStoreSink = MediaStoreDownloadSink(applicationContext)
+        val mediaStoreSink = MediaStoreDownloadSink(applicationContext, telemetry)
         runtime = DefaultCameraSessionRuntime(
             journal = journal,
             mutation = SessionMutationCoordinator(sessionFactory),
             sink = mediaStoreSink,
+            telemetry = telemetry,
             pairNewCamera = cameraService::pairNewCameraForRuntime,
             confirmPairing = cameraService::confirmPairingForRuntime,
             cancelPairing = cameraService::cancelPairingForRuntime,
@@ -64,6 +77,13 @@ class CameraRuntimeService : LifecycleService() {
             resetPairingAction = cameraService::resetConnectionForFreshPairing,
         )
         cameraService.setTransportLossListener(runtime::notifyTransportLost)
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.service(
+                CameraRuntimeEvent.SERVICE_CREATED,
+                CameraRuntimeTelemetryContext.noSession(CameraRuntimeExecutionState.IDLE),
+                CameraRuntimeOutcome.SUCCESS,
+            ),
+        )
         lifecycleScope.launch {
             runtime.snapshot.collectLatest(::applySnapshot)
         }
@@ -110,6 +130,15 @@ class CameraRuntimeService : LifecycleService() {
                     runCatching { runtime.prepareForServiceDestruction("SERVICE_DESTROYED") }
                 }
             }
+            if (::telemetry.isInitialized) {
+                telemetry.emitSafely(
+                    CameraRuntimeLogEvent.service(
+                        CameraRuntimeEvent.SERVICE_DESTROYED,
+                        runtimeTelemetryContext(),
+                        CameraRuntimeOutcome.SUCCESS,
+                    ),
+                )
+            }
         } finally {
             CameraRuntimeServiceCleanup.execute(
                 closeRuntime = { if (::runtime.isInitialized) runtime.close() },
@@ -118,6 +147,40 @@ class CameraRuntimeService : LifecycleService() {
             )
             super.onDestroy()
         }
+    }
+
+    private fun runtimeTelemetryContext(): CameraRuntimeTelemetryContext {
+        if (!::runtime.isInitialized) {
+            return CameraRuntimeTelemetryContext.noSession(CameraRuntimeExecutionState.IDLE)
+        }
+        val snapshot = runtime.snapshot.value
+        val identity = when (val session = snapshot.session) {
+            is com.camtransfer.runtime.CameraSessionState.TransportReady -> session.identity
+            is com.camtransfer.runtime.CameraSessionState.Disconnecting -> session.identity
+            is com.camtransfer.runtime.CameraSessionState.Failed -> session.identity
+            else -> null
+        }
+        return CameraRuntimeTelemetryContext(
+            sessionID = com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID.of(
+                identity?.sessionID?.toString()
+                    ?: snapshot.connection?.connectionSessionID?.toString()
+                    ?: "none",
+            ),
+            generation = identity?.generation ?: snapshot.connection?.generation ?: 0L,
+            executionState = when (snapshot.execution) {
+                com.camtransfer.runtime.CameraExecutionState.Idle -> CameraRuntimeExecutionState.IDLE
+                is com.camtransfer.runtime.CameraExecutionState.Connecting -> CameraRuntimeExecutionState.CONNECTING
+                is com.camtransfer.runtime.CameraExecutionState.SessionPrepared -> CameraRuntimeExecutionState.SESSION_PREPARED
+                is com.camtransfer.runtime.CameraExecutionState.CatalogLoading -> CameraRuntimeExecutionState.CATALOG_LOADING
+                is com.camtransfer.runtime.CameraExecutionState.GalleryReady -> CameraRuntimeExecutionState.GALLERY_READY
+                is com.camtransfer.runtime.CameraExecutionState.QuickQuerying -> CameraRuntimeExecutionState.QUICK_QUERYING
+                is com.camtransfer.runtime.CameraExecutionState.DownloadAdmitting -> CameraRuntimeExecutionState.DOWNLOAD_ADMITTING
+                is com.camtransfer.runtime.CameraExecutionState.Downloading -> CameraRuntimeExecutionState.DOWNLOADING
+                is com.camtransfer.runtime.CameraExecutionState.Recovering -> CameraRuntimeExecutionState.RECOVERING
+                is com.camtransfer.runtime.CameraExecutionState.Terminating -> CameraRuntimeExecutionState.TERMINATING
+                is com.camtransfer.runtime.CameraExecutionState.Failed -> CameraRuntimeExecutionState.FAILED
+            },
+        )
     }
 
     private fun applySnapshot(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot) {

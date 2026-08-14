@@ -4,6 +4,12 @@ import android.content.Context
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
@@ -20,6 +26,71 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class MediaStoreDownloadSinkTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    @Test
+    fun actualMediaStoreAllocationEmitsStartedPublishedAndReadbackWithDownloadContext() = runBlocking {
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val provider = FakeMediaStoreProvider()
+        val allocation = sink(provider, telemetry).acquire(intent(withTelemetry = true))
+        allocation.withOutputStream { it.write(BYTES) }
+        assertTrue(telemetry.events.isEmpty())
+
+        allocation.commit(3)
+
+        assertEquals(
+            listOf(
+                CameraRuntimeEvent.MEDIA_STORE_STARTED,
+                CameraRuntimeEvent.MEDIA_STORE_PUBLISHED,
+                CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED,
+            ),
+            telemetry.events.map { it.event },
+        )
+        telemetry.events.forEach { event ->
+            assertEquals("session-a", event.context.sessionID.value)
+            assertEquals(7L, event.context.generation)
+            assertEquals("submission-a", event.correlations.submissionID?.value)
+            assertEquals(3L, event.evidence.bytes)
+        }
+    }
+
+    @Test
+    fun mediaStoreFailureIsObservedButTelemetrySinkFailureNeverChangesCommitControlFlow() = runBlocking {
+        val provider = FakeMediaStoreProvider(updateCount = 0)
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val allocation = sink(provider, telemetry).acquire(intent(withTelemetry = true))
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        allocation.copyToProvider()
+
+        assertTrue(runCatching { allocation.publishAndReadback(3) }.isFailure)
+        assertEquals(1, telemetry.events(CameraRuntimeEvent.MEDIA_STORE_FAILED).size)
+
+        val successful = sink(
+            FakeMediaStoreProvider(),
+            com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink { error("telemetry unavailable") },
+        ).acquire(intent(withTelemetry = true))
+        successful.withOutputStream { it.write(BYTES) }
+        assertEquals(3L, successful.commit(3).verifiedSize)
+    }
+
+    @Test
+    fun reconcileQueryFailureEmitsTypedFailureAndPreservesOriginalException() = runBlocking {
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val original = IllegalStateException("query unavailable")
+
+        val failure = runCatching {
+            sink(FakeMediaStoreProvider(findFailure = original), telemetry).reconcile(
+                intent(withTelemetry = true),
+                DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+                stagingDescriptor = null,
+                finalUri = PROVIDER_URI,
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure === original)
+        val event = telemetry.events(CameraRuntimeEvent.MEDIA_STORE_FAILED).single()
+        assertEquals("RECONCILE_QUERY", event.evidence.errorType?.value)
+    }
 
     @Test
     fun insertExceptionPreservesCompleteAppStagingAndEvidence() = runBlocking {
@@ -122,7 +193,11 @@ class MediaStoreDownloadSinkTest {
         assertEquals(PROVIDER_URI, provider.insertedUri)
     }
 
-    private fun sink(provider: MediaStoreProvider) = MediaStoreDownloadSink(AppDownloadStagingStore(context), provider)
+    private fun sink(
+        provider: MediaStoreProvider,
+        telemetry: com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink =
+            com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink.NONE,
+    ) = MediaStoreDownloadSink(AppDownloadStagingStore(context), provider, telemetry)
 
     private suspend fun preparedAllocation(provider: MediaStoreProvider): DownloadAllocation =
         sink(provider).acquire(intent()).also { allocation ->
@@ -131,9 +206,17 @@ class MediaStoreDownloadSinkTest {
             allocation.copyToProvider()
         }
 
-    private fun intent() = DownloadSinkIntent(
+    private fun intent(withTelemetry: Boolean = false) = DownloadSinkIntent(
         UUID.randomUUID(), 0, "batch-a-0", "DSCF0001.RAF", "image/x-fuji-raf",
         "Pictures/CamTransfer", expectedBytes = 3,
+        telemetryContext = if (withTelemetry) CameraRuntimeTelemetryContext(
+            CameraRuntimeCorrelationID.of("session-a"),
+            generation = 7,
+            executionState = CameraRuntimeExecutionState.DOWNLOADING,
+        ) else null,
+        telemetryCorrelations = if (withTelemetry) CameraRuntimeCorrelationIDs(
+            submissionID = CameraRuntimeCorrelationID.of("submission-a"),
+        ) else CameraRuntimeCorrelationIDs(),
     )
 
     private class FakeMediaStoreProvider(
@@ -145,6 +228,7 @@ class MediaStoreDownloadSinkTest {
         private val copyFailure: Throwable? = null,
         private val publishFailure: Throwable? = null,
         private val readFailure: Throwable? = null,
+        private val findFailure: Throwable? = null,
     ) : MediaStoreProvider {
         val output = ByteArrayOutputStream()
         var insertedUri: String? = null
@@ -153,7 +237,10 @@ class MediaStoreDownloadSinkTest {
             insertedUri = PROVIDER_URI
             return Uri.parse(PROVIDER_URI)
         }
-        override fun find(intent: DownloadSinkIntent, descriptor: String?) = descriptor?.let { readback.copy(uri = Uri.parse(it), pending = true) }
+        override fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow? {
+            findFailure?.let { throw it }
+            return descriptor?.let { readback.copy(uri = Uri.parse(it), pending = true) }
+        }
         override fun findUri(key: String): String? = insertedUri
         override fun openOutput(uri: String): OutputStream = object : OutputStream() {
             override fun write(b: Int) {

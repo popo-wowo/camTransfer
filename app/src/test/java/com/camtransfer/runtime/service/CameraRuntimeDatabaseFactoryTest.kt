@@ -76,7 +76,7 @@ class CameraRuntimeDatabaseFactoryTest {
         ).first { it.exists() }.readText()
 
         assertTrue(source.contains("RoomRuntimeJournal(database)"))
-        assertTrue(source.contains("MediaStoreDownloadSink(applicationContext)"))
+        assertTrue(source.contains("MediaStoreDownloadSink(applicationContext, telemetry)"))
         assertTrue(!source.contains("reconcileLocal(it.batchID, mediaStoreSink)"))
         val runtime = File("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt").readText()
         assertTrue(runtime.contains("downloadRuntime.reconcileLocal(batch.batchID, sink)"))
