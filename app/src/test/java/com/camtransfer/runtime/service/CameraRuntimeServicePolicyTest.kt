@@ -17,10 +17,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraRuntimeServicePolicyTest {
+
+    @Test
+    fun defaultGalleryFlowsAreStableAcrossRepeatedAccess() {
+        val runtime = RecordingRuntime()
+
+        assertSame(runtime.galleryPresentation, runtime.galleryPresentation)
+        assertSame(runtime.galleryIntents, runtime.galleryIntents)
+    }
 
     @Test
     fun idleBoundServiceNeedsNoForegroundOrLocks() {

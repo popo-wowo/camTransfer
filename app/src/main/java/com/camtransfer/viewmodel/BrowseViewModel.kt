@@ -99,6 +99,9 @@ class BrowseViewModel : ViewModel() {
         val nextRevision = ++viewportRevision
         viewModelScope.launch {
             runCatching { current.submitViewport(handles.distinct().map(Int::toLong), nextRevision) }
+                .onSuccess { accepted ->
+                    if (!accepted) _error.value = "Gallery viewport request was rejected"
+                }
                 .onFailure { _error.value = it.message }
         }
     }
@@ -111,16 +114,42 @@ class BrowseViewModel : ViewModel() {
         previewStore.markLoading(file.info.handle)
         viewModelScope.launch {
             runCatching { current.activateHd(file.info.handle.toLong(), CameraGalleryHDPreviewMode.LIST) }
-                .onFailure { previewStore.markFailed(file.info.handle); _error.value = it.message }
+                .onSuccess { accepted ->
+                    if (!accepted) {
+                        previewStore.clearLoading(file.info.handle)
+                        previewStore.markFailed(file.info.handle)
+                        _error.value = "HD preview request was rejected"
+                    }
+                }
+                .onFailure {
+                    previewStore.clearLoading(file.info.handle)
+                    previewStore.markFailed(file.info.handle)
+                    _error.value = it.message
+                }
         }
     }
 
     fun setBrowseMode(mode: GalleryBrowseMode) {
+        val previousMode = browseMode.state.value.mode
         browseMode.setMode(mode)
         if (mode == GalleryBrowseMode.HD_PREVIEW) {
             syncHighDefinitionSession()
         } else {
-            galleryIntents?.let { intents -> viewModelScope.launch { intents.exitHd() } }
+            galleryIntents?.let { intents ->
+                viewModelScope.launch {
+                    runCatching { intents.exitHd() }
+                        .onSuccess { accepted ->
+                            if (!accepted && browseMode.state.value.mode == mode) {
+                                browseMode.setMode(previousMode)
+                                _error.value = "HD preview exit was rejected"
+                            }
+                        }
+                        .onFailure { error ->
+                            if (browseMode.state.value.mode == mode) browseMode.setMode(previousMode)
+                            _error.value = error.message
+                        }
+                }
+            }
         }
     }
 
@@ -139,6 +168,12 @@ class BrowseViewModel : ViewModel() {
         val currentHandle = handles.distinct().firstOrNull { it in mediaByHandle } ?: return
         viewModelScope.launch {
             runCatching { current.activateHd(currentHandle.toLong(), CameraGalleryHDPreviewMode.FULLSCREEN) }
+                .onSuccess { accepted ->
+                    if (!accepted) {
+                        previewStore.clearLoading(currentHandle)
+                        previewStore.markFailed(currentHandle)
+                    }
+                }
                 .onFailure { previewStore.markFailed(currentHandle) }
         }
     }

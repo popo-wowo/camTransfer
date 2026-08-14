@@ -23,6 +23,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -60,18 +61,79 @@ class BrowseViewModelSnapshotTest {
         assertTrue(intents.viewportRevision > 0)
     }
 
-    private class RecordingGalleryIntents : CameraGalleryIntentGateway {
+    @Test
+    fun rejectedViewportPublishesDeterministicError() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents(viewportAccepted = false)
+        val viewModel = BrowseViewModel()
+        viewModel.attach(presentation, intents)
+
+        viewModel.loadVisibleThumbnails(listOf(1))
+        advanceUntilIdle()
+
+        assertEquals("Gallery viewport request was rejected", viewModel.error.value)
+    }
+
+    @Test
+    fun rejectedHdActivationClearsLoadingAndMarksHandleFailed() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents(hdAccepted = false)
+        val viewModel = BrowseViewModel()
+        viewModel.attach(presentation, intents)
+        val file = viewModel.files.value.single()
+
+        viewModel.loadPreviewImage(file)
+        advanceUntilIdle()
+
+        assertFalse(file.info.handle in viewModel.loadingPreviewHandles.value)
+        assertTrue(file.info.handle in viewModel.failedPreviewHandles.value)
+    }
+
+    @Test
+    fun rejectedHdExitRestoresPreviousBrowseMode() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val intents = RecordingGalleryIntents(exitAccepted = false)
+        val viewModel = BrowseViewModel()
+        viewModel.attach(presentation, intents)
+        viewModel.setBrowseMode(com.camtransfer.viewmodel.gallery.GalleryBrowseMode.HD_PREVIEW)
+
+        viewModel.setBrowseMode(com.camtransfer.viewmodel.gallery.GalleryBrowseMode.THUMBNAIL)
+        advanceUntilIdle()
+
+        assertEquals(
+            com.camtransfer.viewmodel.gallery.GalleryBrowseMode.HD_PREVIEW,
+            viewModel.browseModeState.value.mode,
+        )
+    }
+
+    private class RecordingGalleryIntents(
+        private val viewportAccepted: Boolean = true,
+        private val hdAccepted: Boolean = true,
+        private val exitAccepted: Boolean = true,
+    ) : CameraGalleryIntentGateway {
         var viewportHandles = emptyList<Long>()
         var viewportRevision = 0L
 
         override suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean {
             viewportHandles = handles
             viewportRevision = revision
-            return true
+            return viewportAccepted
         }
 
-        override suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode): Boolean = true
-        override suspend fun exitHd(): Boolean = true
+        override suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode): Boolean = hdAccepted
+        override suspend fun exitHd(): Boolean = exitAccepted
+    }
+
+    private fun presentation(): Pair<CameraGalleryPresentation, CameraMediaReference> {
+        val session = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 1)
+        val media = media(session, 1, "DSCF0001.JPG")
+        val identity = CameraCatalogIdentity(session.cameraID, session.sessionID, 1, UUID.randomUUID(), "all")
+        return CameraGalleryPresentation(
+            catalog = CameraGallerySnapshot(identity, listOf(media)),
+            thumbnails = CameraGalleryThumbnailPipelineState(),
+            hd = null,
+            mode = CameraGalleryMode.THUMBNAILS,
+        ) to media
     }
 
     private fun media(session: CameraSessionIdentity, handle: Long, filename: String) =

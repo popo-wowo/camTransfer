@@ -33,7 +33,6 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.service.CameraPairingIssueException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -57,6 +56,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 object CameraRuntimeMediaKey {
@@ -105,6 +106,36 @@ class DefaultCameraSessionRuntime(
             val identity: CameraSessionIdentity?,
             val detail: String,
         ) : Message
+
+        data class GalleryIntent(
+            val state: GalleryIntentState,
+            val operation: GalleryIntentOperation,
+            val result: CompletableDeferred<Boolean>,
+        ) : Message
+    }
+
+    private class GalleryIntentState(
+        val fence: CameraSessionFence,
+        val catalog: CameraCatalogIdentity,
+        val gallery: CameraGallerySession,
+    ) {
+        val viewportRevisionMutex = Mutex()
+        var latestRequestedViewportRevision = 0L
+        var lastSubmittedViewportRevision = 0L
+    }
+
+    private sealed interface GalleryIntentOperation {
+        data class SubmitViewport(
+            val handles: List<Long>,
+            val revision: Long,
+        ) : GalleryIntentOperation
+
+        data class ActivateHd(
+            val currentHandle: Long,
+            val mode: CameraGalleryHDPreviewMode,
+        ) : GalleryIntentOperation
+
+        data object ExitHd : GalleryIntentOperation
     }
 
     private sealed interface EventMessage {
@@ -241,7 +272,58 @@ class DefaultCameraSessionRuntime(
                 }
             }
             is Message.TransportLost -> handleTransportLost(message.identity, message.detail)
+            is Message.GalleryIntent -> handleGalleryIntent(message)
         }
+    }
+
+    private suspend fun handleGalleryIntent(message: Message.GalleryIntent) {
+        try {
+            val accepted = when (val operation = message.operation) {
+                is GalleryIntentOperation.SubmitViewport -> submitViewport(message.state, operation)
+                is GalleryIntentOperation.ActivateHd -> activateHd(message.state, operation)
+                GalleryIntentOperation.ExitHd -> exitHd(message.state)
+            }
+            message.result.complete(accepted)
+        } catch (error: Throwable) {
+            message.result.completeExceptionally(error)
+        }
+    }
+
+    private suspend fun submitViewport(
+        state: GalleryIntentState,
+        operation: GalleryIntentOperation.SubmitViewport,
+    ): Boolean = state.viewportRevisionMutex.withLock {
+        if (!acceptsGalleryIntent(state) || !acceptsViewportRevision(state, operation.revision)) return@withLock false
+        val mediaByHandle = state.gallery.snapshot.media.associateBy { it.locator.objectHandle }
+        val media = operation.handles.distinct().map { handle ->
+            mediaByHandle[handle] ?: return@withLock false
+        }
+        if (!acceptsGalleryIntent(state) || !acceptsViewportRevision(state, operation.revision)) return@withLock false
+        state.gallery.submitThumbnailViewport(media)
+        state.lastSubmittedViewportRevision = operation.revision
+        true
+    }
+
+    private suspend fun activateHd(
+        state: GalleryIntentState,
+        operation: GalleryIntentOperation.ActivateHd,
+    ): Boolean {
+        if (!acceptsGalleryIntent(state)) return false
+        val media = state.gallery.snapshot.media.firstOrNull {
+            it.locator.objectHandle == operation.currentHandle
+        } ?: return false
+        if (!acceptsGalleryIntent(state)) return false
+        _galleryMode.value = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
+        state.gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
+        state.gallery.activateHighDefinitionFocus(CameraGalleryHDPreviewFocus(operation.mode, media))
+        return true
+    }
+
+    private fun exitHd(state: GalleryIntentState): Boolean {
+        if (!acceptsGalleryIntent(state)) return false
+        _galleryMode.value = CameraGalleryMode.THUMBNAILS
+        state.gallery.setMode(CameraGalleryMode.THUMBNAILS)
+        return true
     }
 
     private suspend fun handleTransportLost(reportedIdentity: CameraSessionIdentity?, detail: String) {
@@ -945,57 +1027,54 @@ class DefaultCameraSessionRuntime(
         catalog: CameraCatalogIdentity,
         gallery: CameraGallerySession,
     ): CameraGalleryIntentGateway {
-        val fence = CameraSessionFence.from(session)
-        val latestViewportRevision = AtomicLong(0L)
+        val state = GalleryIntentState(CameraSessionFence.from(session), catalog, gallery)
         return object : CameraGalleryIntentGateway {
             override suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean {
-                if (revision <= 0L || !acceptsGalleryIntent(fence, catalog, gallery)) return false
-                while (true) {
-                    val previous = latestViewportRevision.get()
-                    if (revision < previous) return false
-                    if (latestViewportRevision.compareAndSet(previous, revision)) break
+                state.viewportRevisionMutex.withLock {
+                    state.latestRequestedViewportRevision = maxOf(
+                        state.latestRequestedViewportRevision,
+                        revision,
+                    )
                 }
-                val mediaByHandle = gallery.snapshot.media.associateBy { it.locator.objectHandle }
-                val media = handles.distinct().map { handle -> mediaByHandle[handle] ?: return false }
-                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
-                gallery.submitThumbnailViewport(media)
-                return acceptsGalleryIntent(fence, catalog, gallery)
+                return dispatchGalleryIntent(
+                    state,
+                    GalleryIntentOperation.SubmitViewport(handles, revision),
+                )
             }
 
             override suspend fun activateHd(
                 currentHandle: Long,
                 mode: CameraGalleryHDPreviewMode,
             ): Boolean {
-                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
-                val media = gallery.snapshot.media.firstOrNull {
-                    it.locator.objectHandle == currentHandle
-                } ?: return false
-                _galleryMode.value = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
-                gallery.setMode(CameraGalleryMode.HIGH_DEFINITION_PREVIEW)
-                gallery.activateHighDefinitionFocus(CameraGalleryHDPreviewFocus(mode, media))
-                return acceptsGalleryIntent(fence, catalog, gallery)
+                return dispatchGalleryIntent(state, GalleryIntentOperation.ActivateHd(currentHandle, mode))
             }
 
             override suspend fun exitHd(): Boolean {
-                if (!acceptsGalleryIntent(fence, catalog, gallery)) return false
-                _galleryMode.value = CameraGalleryMode.THUMBNAILS
-                gallery.setMode(CameraGalleryMode.THUMBNAILS)
-                return true
+                return dispatchGalleryIntent(state, GalleryIntentOperation.ExitHd)
             }
         }
     }
 
-    private fun acceptsGalleryIntent(
-        fence: CameraSessionFence,
-        catalog: CameraCatalogIdentity,
-        gallery: CameraGallerySession,
+    private suspend fun dispatchGalleryIntent(
+        state: GalleryIntentState,
+        operation: GalleryIntentOperation,
     ): Boolean {
-        val phase = _snapshot.value.execution as? CameraExecutionState.GalleryReady ?: return false
-        return CameraSessionFence.from(phase.session) == fence &&
-            phase.catalog == catalog &&
-            _gallerySession.value === gallery &&
-            catalogRuntime.isCurrentPublished(catalog)
+        val result = CompletableDeferred<Boolean>()
+        mailbox.send(Message.GalleryIntent(state, operation, result))
+        return result.await()
     }
+
+    private fun acceptsGalleryIntent(state: GalleryIntentState): Boolean {
+        val phase = _snapshot.value.execution as? CameraExecutionState.GalleryReady ?: return false
+        return CameraSessionFence.from(phase.session) == state.fence &&
+            phase.catalog == state.catalog &&
+            _gallerySession.value === state.gallery &&
+            catalogRuntime.isCurrentPublished(state.catalog)
+    }
+
+    private fun acceptsViewportRevision(state: GalleryIntentState, revision: Long): Boolean =
+        revision > state.lastSubmittedViewportRevision &&
+            revision == state.latestRequestedViewportRevision
 
     private fun clearGalleryPublication() {
         _galleryIntents.value = null

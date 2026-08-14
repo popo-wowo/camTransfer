@@ -11,9 +11,15 @@ class CameraRuntimeClientTest {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
         assertTrue(source.contains("private var snapshotCollector: Job?"))
         assertTrue(source.contains("previousSnapshotCollector?.cancelAndJoin"))
-        assertTrue(source.contains("previousGalleryCollector?.cancelAndJoin"))
+        assertTrue(source.contains("private var galleryPresentationCollector: Job?"))
+        assertTrue(source.contains("private var galleryIntentCollector: Job?"))
+        assertTrue(source.contains("previousGalleryPresentationCollector?.cancelAndJoin"))
+        assertTrue(source.contains("previousGalleryIntentCollector?.cancelAndJoin"))
         assertTrue(source.contains("collectorGeneration"))
+        assertTrue(source.contains("generation == collectorGeneration"))
         assertFalse(Regex("runtimeBinder\\.runtime\\.snapshot\\.collect").findAll(source).count() > 1)
+        assertFalse(Regex("runtimeBinder\\.runtime\\.galleryPresentation\\.collect").findAll(source).count() > 1)
+        assertFalse(Regex("runtimeBinder\\.runtime\\.galleryIntents\\.collect").findAll(source).count() > 1)
     }
 
     @Test

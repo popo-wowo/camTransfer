@@ -50,6 +50,12 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1145,6 +1151,98 @@ class DefaultCameraSessionRuntimeTest {
         )
         assertFalse(gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 2L))
         downloadGate.complete(Unit)
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+        runtime.close()
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun viewportIntentUsesLatestRevisionAtSerializedDispatchAndRejectsEqualRevision() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+        )
+        suspend fun send(command: CameraRuntimeCommand, key: String) =
+            async(start = CoroutineStart.UNDISPATCHED) { runtime.send(envelope(command, key, key)) }
+                .also { advanceUntilIdle() }
+                .await()
+
+        send(CameraRuntimeCommand.Connect("camera-a"), "revision-connect")
+        send(CameraRuntimeCommand.LoadGallery("all"), "revision-gallery")
+        val gateway = requireNotNull(runtime.galleryIntents.value)
+
+        val old = async(start = CoroutineStart.UNDISPATCHED) {
+            gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 2L)
+        }
+        val newest = async(start = CoroutineStart.UNDISPATCHED) {
+            gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 3L)
+        }
+        advanceUntilIdle()
+
+        assertFalse(old.await())
+        assertTrue(newest.await())
+        val equal = async(start = CoroutineStart.UNDISPATCHED) {
+            gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 3L)
+        }
+        advanceUntilIdle()
+        assertFalse(equal.await())
+        runtime.close()
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun queuedDownloadAdmissionWinsBeforeLaterGalleryIntentDispatch() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply { this.downloadGate = downloadGate }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+        )
+        suspend fun send(command: CameraRuntimeCommand, key: String) =
+            async(start = CoroutineStart.UNDISPATCHED) { runtime.send(envelope(command, key, key)) }
+                .also { advanceUntilIdle() }
+                .await()
+
+        send(CameraRuntimeCommand.Connect("camera-a"), "atomic-connect")
+        send(CameraRuntimeCommand.LoadGallery("all"), "atomic-gallery")
+        val gateway = requireNotNull(runtime.galleryIntents.value)
+        val batchID = UUID.randomUUID()
+        val download = async(start = CoroutineStart.UNDISPATCHED) {
+            runtime.send(
+                envelope(
+                    CameraRuntimeCommand.StartManualDownload(
+                        batchID,
+                        listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                        DownloadTransferMode.ORIGINAL,
+                    ),
+                    "atomic-download",
+                    batchID.toString(),
+                ),
+            )
+        }
+        val viewport = async(start = CoroutineStart.UNDISPATCHED) {
+            gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 1L)
+        }
+
+        advanceUntilIdle()
+
+        assertTrue(download.await() is CameraRuntimeCommandResult.Completed)
+        assertFalse(viewport.await())
+        assertTrue(runtime.snapshot.value.execution is CameraExecutionState.Downloading)
+        downloadGate.complete(Unit)
+        advanceUntilIdle()
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
         runtime.close()
     }
 

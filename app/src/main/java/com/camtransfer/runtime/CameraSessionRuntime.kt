@@ -7,6 +7,9 @@ import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+private val EmptyGalleryPresentationFlow = MutableStateFlow(CameraGalleryPresentation.empty())
+private val EmptyGalleryIntentFlow = MutableStateFlow<CameraGalleryIntentGateway?>(null)
+
 sealed interface CameraRuntimeCommandResult {
     data class Completed(
         val commandID: UUID,
@@ -32,9 +35,9 @@ sealed interface CameraRuntimeCommandResult {
 interface CameraSessionRuntime : Closeable {
     val snapshot: StateFlow<CameraRuntimeSnapshot>
     val galleryPresentation: StateFlow<CameraGalleryPresentation>
-        get() = MutableStateFlow(CameraGalleryPresentation.empty())
+        get() = EmptyGalleryPresentationFlow
     val galleryIntents: StateFlow<CameraGalleryIntentGateway?>
-        get() = MutableStateFlow(null)
+        get() = EmptyGalleryIntentFlow
     fun requestConnectionCancellation()
     fun notifyTransportLost(networkHandle: Long)
     suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult
