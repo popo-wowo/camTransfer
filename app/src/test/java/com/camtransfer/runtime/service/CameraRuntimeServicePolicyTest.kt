@@ -11,6 +11,9 @@ import com.camtransfer.runtime.CameraPairingState
 import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
+import com.camtransfer.runtime.CameraExecutionState
+import com.camtransfer.runtime.CameraRecoveryKind
+import com.camtransfer.runtime.CameraRecoveryState
 import com.camtransfer.runtime.CameraSessionRuntime
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,7 +109,64 @@ class CameraRuntimeServicePolicyTest {
         assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.PairAndConnect))
         assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.ConfirmPairingAndConnect))
         assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.Connect("camera-a")))
-        assertFalse(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.LoadGallery("all")))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresStartedService(CameraRuntimeCommand.LoadGallery("all")))
+    }
+
+    @Test
+    fun allCommandsThatMayCreateOrUseACameraSessionStartTheCameraForegroundService() {
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(CameraRuntimeCommand.PairAndConnect))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(CameraRuntimeCommand.ConfirmPairingAndConnect))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(CameraRuntimeCommand.Connect("camera-a")))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(CameraRuntimeCommand.LoadGallery("all")))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(
+            CameraRuntimeCommand.StartManualDownload(UUID.randomUUID(), listOf("media"), com.camtransfer.download.DownloadTransferMode.ORIGINAL),
+        ))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(
+            CameraRuntimeCommand.StartQuickDownload(
+                UUID.randomUUID(),
+                "camera-a",
+                com.camtransfer.catalog.CameraMediaFilterRule(),
+                com.camtransfer.download.DownloadTransferMode.ORIGINAL,
+                com.camtransfer.download.DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
+            ),
+        ))
+        assertTrue(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(
+            CameraRuntimeCommand.ConfirmRecovery(UUID.randomUUID()),
+        ))
+        assertFalse(CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(
+            CameraRuntimeCommand.DiscardRecovery(UUID.randomUUID()),
+        ))
+    }
+
+    @Test
+    fun recoveryOfferAndLocalCommitRecoveryNeverClaimConnectedDeviceForeground() {
+        val batchID = UUID.randomUUID()
+        val offer = CameraRuntimeSnapshot.initial().copy(
+            recovery = CameraRecoveryState.OfferAvailable(batchID),
+        )
+        val local = offer.copy(
+            execution = CameraExecutionState.Recovering(batchID, CameraRecoveryKind.LOCAL_COMMIT),
+            download = CameraDownloadState.Recovering(batchID),
+        )
+
+        assertFalse(CameraRuntimeServicePolicy.decide(offer, hasBoundClients = true).foregroundRequired)
+        assertFalse(CameraRuntimeServicePolicy.decide(local, hasBoundClients = true).foregroundRequired)
+        assertFalse(CameraRuntimeServicePolicy.decide(local, hasBoundClients = true).holdWifiLock)
+    }
+
+    @Test
+    fun onlyConfirmedCameraTransferRecoveryClaimsConnectedDeviceForeground() {
+        val batchID = UUID.randomUUID()
+        val unconfirmed = CameraRuntimeSnapshot.initial().copy(
+            recovery = CameraRecoveryState.OfferAvailable(batchID),
+        )
+        val confirmed = unconfirmed.copy(
+            execution = CameraExecutionState.Recovering(batchID, CameraRecoveryKind.CAMERA_TRANSFER),
+            recovery = CameraRecoveryState.Reconnecting(batchID),
+        )
+
+        assertFalse(CameraRuntimeServicePolicy.decide(unconfirmed, hasBoundClients = false).foregroundRequired)
+        assertTrue(CameraRuntimeServicePolicy.decide(confirmed, hasBoundClients = false).foregroundRequired)
     }
 
     @Test

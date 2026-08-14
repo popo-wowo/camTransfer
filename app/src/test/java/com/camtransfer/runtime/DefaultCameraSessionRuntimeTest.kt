@@ -33,6 +33,11 @@ import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.PhysicalCleanupOutcome
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.persistence.DownloadBatchJournalRecord
+import com.camtransfer.persistence.DownloadBatchJournalState
+import com.camtransfer.persistence.DownloadCommitJournalRecord
+import com.camtransfer.persistence.DownloadItemJournalRecord
+import com.camtransfer.persistence.DownloadItemJournalState
 import com.camtransfer.persistence.RoomRuntimeJournal
 import com.camtransfer.runtime.connection.PreparedCameraSession
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
@@ -93,6 +98,300 @@ class DefaultCameraSessionRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun foregroundColdStartReconcilesLocalFirstAndOnlyOffersCameraRecoveryWhenBytesAreMissing() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val itemID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID,
+                "camera-a",
+                DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                DownloadItemJournalRecord(
+                    itemID,
+                    batchID,
+                    0,
+                    "stable-media",
+                    "stable-media",
+                    "STORAGE_PATH_EXACT",
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = 3,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        var cameraFactoryCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory {
+                cameraFactoryCalls += 1
+                error("cold start must not create a camera session")
+            }),
+            NoOpSink,
+        )
+
+        runtime.setAppForeground(true)
+        awaitRecoveryState(runtime) { it is CameraRecoveryState.CameraTransferRequired }
+
+        assertEquals(0, cameraFactoryCalls)
+        assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
+        assertEquals(CameraDownloadState.Paused(batchID), runtime.snapshot.value.download)
+        runtime.close()
+    }
+
+    @Test
+    fun recoveryCannotCreateACameraSessionBeforeLocalReconcileRequiresMissingBytes() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val itemID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID,
+                "camera-a",
+                DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                DownloadItemJournalRecord(
+                    itemID,
+                    batchID,
+                    0,
+                    "stable-media",
+                    "stable-media",
+                    "STORAGE_PATH_EXACT",
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = 3,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        var cameraFactoryCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory {
+                cameraFactoryCalls += 1
+                error("unconfirmed recovery must not connect")
+            }),
+            NoOpSink,
+        )
+        awaitRecoveryState(runtime) { it is CameraRecoveryState.OfferAvailable }
+
+        val result = runtime.send(
+            envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "premature-confirm", batchID.toString()),
+        )
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(0, cameraFactoryCalls)
+        assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
+        assertEquals(CameraRecoveryState.OfferAvailable(batchID), runtime.snapshot.value.recovery)
+        val second = runtime.send(
+            envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "premature-confirm-2", batchID.toString()),
+        )
+        assertTrue(second is CameraRuntimeCommandResult.Failed)
+        assertEquals(0, cameraFactoryCalls)
+        runtime.close()
+    }
+
+    @Test
+    fun confirmedCameraRecoveryFailureReturnsToUnconfirmedRequiredStateWithoutHoldingASession() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val itemID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID,
+                "camera-a",
+                DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                DownloadItemJournalRecord(
+                    itemID,
+                    batchID,
+                    0,
+                    "stable-media",
+                    "stable-media",
+                    "STORAGE_PATH_EXACT",
+                    state = DownloadItemJournalState.FAILED_RECOVERABLE,
+                    stateVersion = 0,
+                    bytesTransferred = 0,
+                    expectedBytes = 3,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { error("camera reconnect failed") }),
+            NoOpSink,
+        )
+        runtime.setAppForeground(true)
+        awaitRecoveryState(runtime) { it is CameraRecoveryState.CameraTransferRequired }
+
+        val result = runtime.send(
+            envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "confirmed-failure", batchID.toString()),
+        )
+
+        assertTrue(result is CameraRuntimeCommandResult.Failed)
+        assertEquals(CameraRecoveryState.CameraTransferRequired(batchID), runtime.snapshot.value.recovery)
+        assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
+        assertEquals(ForegroundExecutionState.NONE, runtime.snapshot.value.foregroundExecution)
+        runtime.close()
+    }
+
+    @Test
+    fun backgroundCancelsProviderCopyAndLeavesAResumableLocalCommitStage() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val itemID = UUID.randomUUID()
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID,
+                "camera-a",
+                DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                DownloadItemJournalRecord(
+                    itemID,
+                    batchID,
+                    0,
+                    "stable-media",
+                    "stable-media",
+                    "STORAGE_PATH_EXACT",
+                    state = DownloadItemJournalState.COMMITTING,
+                    stateVersion = 0,
+                    bytesTransferred = 3,
+                    expectedBytes = 3,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        journal.persistDownloadCommit(
+            DownloadCommitJournalRecord(
+                itemID,
+                "batch-0",
+                DownloadSinkType.MEDIA_STORE.name,
+                "Pictures/CamTransfer/DSCF0001.JPG",
+                "/staging/DSCF0001.JPG",
+                null,
+                null,
+                DownloadCommitJournalPhase.INTENT_PERSISTED,
+                0,
+                3,
+                null,
+            ),
+        )
+        assertTrue(
+            journal.compareAndSetDownloadCommitPhase(
+                itemID,
+                0,
+                DownloadCommitJournalPhase.STAGING_ALLOCATED,
+                "/staging/DSCF0001.JPG",
+                null,
+                null,
+                3,
+                null,
+            ),
+        )
+        assertTrue(
+            journal.compareAndSetDownloadCommitPhase(
+                itemID,
+                1,
+                DownloadCommitJournalPhase.TRANSFER_VERIFIED,
+                "/staging/DSCF0001.JPG",
+                null,
+                null,
+                3,
+                null,
+            ),
+        )
+        val copyStarted = CompletableDeferred<Unit>()
+        val sink = BlockingLocalCommitSink(copyStarted)
+        var cameraFactoryCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory {
+                cameraFactoryCalls += 1
+                error("local recovery must not connect")
+            }),
+            sink,
+        )
+
+        runtime.setAppForeground(true)
+        copyStarted.await()
+        val interleavedConnect = runtime.send(
+            envelope(CameraRuntimeCommand.Connect("camera-a"), "connect-during-local", "camera-a"),
+        )
+        assertTrue(interleavedConnect is CameraRuntimeCommandResult.Failed)
+        assertEquals(0, cameraFactoryCalls)
+        assertTrue(runtime.snapshot.value.recovery is CameraRecoveryState.LocalCommitRecovering)
+        runtime.setAppForeground(false)
+
+        assertEquals(
+            DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+            journal.downloadCommit(itemID)?.commitStage,
+        )
+        assertEquals(CameraRecoveryState.OfferAvailable(batchID), runtime.snapshot.value.recovery)
+        assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
+        runtime.setAppForeground(true)
+        awaitRecoveryState(runtime) { it == CameraRecoveryState.None }
+        assertEquals(CameraDownloadState.Completed(batchID), runtime.snapshot.value.download)
+        assertEquals(0, cameraFactoryCalls)
+        runtime.close()
+    }
+
+    @Test
+    fun discardRecoveryCancelsLocalProviderCopyBeforeDeletingTheBatch() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val itemID = UUID.randomUUID()
+        persistRecoverableLocalCommit(batchID, itemID)
+        val copyStarted = CompletableDeferred<Unit>()
+        val copyCancelled = CompletableDeferred<Unit>()
+        val sink = BlockingLocalCommitSink(copyStarted, copyCancelled)
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { error("discard must not connect") }),
+            sink,
+        )
+        runtime.setAppForeground(true)
+        copyStarted.await()
+
+        val discarded = runtime.send(
+            envelope(CameraRuntimeCommand.DiscardRecovery(batchID), "discard-local", batchID.toString()),
+        )
+
+        assertTrue(discarded is CameraRuntimeCommandResult.Completed)
+        withTimeout(2_000) { copyCancelled.await() }
+        assertNull(journal.downloadBatch(batchID))
+        assertEquals(CameraRecoveryState.Discarded(batchID), runtime.snapshot.value.recovery)
+        runtime.close()
+    }
 
     @Test
     fun preparedMetadataOwnsLazyJobCreationUntilStart() = runBlocking {
@@ -1954,6 +2253,8 @@ class DefaultCameraSessionRuntimeTest {
             sink = NoOpSink,
         )
         awaitRecoveryState(reconstructed) { it is CameraRecoveryState.OfferAvailable }
+        reconstructed.setAppForeground(true)
+        awaitRecoveryState(reconstructed) { it is CameraRecoveryState.CameraTransferRequired }
 
         reconstructed.send(
             envelope(CameraRuntimeCommand.ConfirmRecovery(batchID), "confirm-recovery", batchID.toString()),
@@ -2245,6 +2546,100 @@ class DefaultCameraSessionRuntimeTest {
             stagingDescriptor: String?,
             finalUri: String?,
         ) = DownloadReconciliation.Allocate
+    }
+
+    private class BlockingLocalCommitSink(
+        private val copyStarted: CompletableDeferred<Unit>,
+        private val copyCancelled: CompletableDeferred<Unit>? = null,
+    ) : DownloadSink {
+        override val sinkType = DownloadSinkType.MEDIA_STORE
+        private var copyCalls = 0
+
+        override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation =
+            error("local recovery must resume persisted staging")
+
+        override suspend fun reconcile(
+            intent: DownloadSinkIntent,
+            persistedPhase: DownloadCommitJournalPhase,
+            stagingDescriptor: String?,
+            finalUri: String?,
+        ) = DownloadReconciliation.ResumeLocal(requireNotNull(stagingDescriptor), finalUri)
+
+        override suspend fun resumeLocal(
+            intent: DownloadSinkIntent,
+            stagingDescriptor: String,
+            providerUri: String?,
+        ): DownloadAllocation = object : DownloadAllocation {
+            override val stagingDescriptor = stagingDescriptor
+            override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T =
+                error("camera transfer must not run")
+            override suspend fun prepareProvider() = "content://media/${intent.itemID}"
+            override suspend fun copyToProvider() {
+                copyCalls += 1
+                if (copyCalls == 1) {
+                    copyStarted.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        copyCancelled?.complete(Unit)
+                    }
+                }
+            }
+            override suspend fun publishAndReadback(expectedBytes: Long) =
+                DownloadCommitResult("content://media/${intent.itemID}", expectedBytes, null)
+            override suspend fun cleanupVerified() = Unit
+            override suspend fun commit(expectedBytes: Long): DownloadCommitResult =
+                error("split commit is required")
+            override suspend fun abort() = Unit
+        }
+    }
+
+    private suspend fun persistRecoverableLocalCommit(batchID: UUID, itemID: UUID) {
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID,
+                "camera-a",
+                DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease",
+                state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0,
+                createdAtEpochMillis = 1,
+                updatedAtEpochMillis = 1,
+            ),
+            listOf(
+                DownloadItemJournalRecord(
+                    itemID,
+                    batchID,
+                    0,
+                    "stable-media",
+                    "stable-media",
+                    "STORAGE_PATH_EXACT",
+                    state = DownloadItemJournalState.COMMITTING,
+                    stateVersion = 0,
+                    bytesTransferred = 3,
+                    expectedBytes = 3,
+                    updatedAtEpochMillis = 1,
+                ),
+            ),
+        )
+        journal.persistDownloadCommit(
+            DownloadCommitJournalRecord(
+                itemID,
+                "batch-0",
+                DownloadSinkType.MEDIA_STORE.name,
+                "Pictures/CamTransfer/DSCF0001.JPG",
+                "/staging/DSCF0001.JPG",
+                null,
+                null,
+                DownloadCommitJournalPhase.INTENT_PERSISTED,
+                0,
+                3,
+                null,
+            ),
+        )
+        assertTrue(journal.compareAndSetDownloadCommitPhase(itemID, 0, DownloadCommitJournalPhase.STAGING_ALLOCATED, "/staging/DSCF0001.JPG", null, null, 3, null))
+        assertTrue(journal.compareAndSetDownloadCommitPhase(itemID, 1, DownloadCommitJournalPhase.TRANSFER_VERIFIED, "/staging/DSCF0001.JPG", null, null, 3, null))
     }
 
     private class FailFirstAcquireSink : DownloadSink {

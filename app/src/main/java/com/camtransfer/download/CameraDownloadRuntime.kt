@@ -285,13 +285,13 @@ class CameraDownloadRuntime(
         return true
     }
 
-    suspend fun discard(batchID: UUID, sink: DownloadSink): Boolean {
+    suspend fun discard(batchID: UUID, sink: DownloadSink): Boolean = executionMutex.withLock {
         journal.downloadItems(batchID).forEach { item ->
             journal.downloadCommit(item.itemID)?.let { commit ->
                 sink.discard(commit.externalAllocationKey, commit.appStagingPath, commit.providerUri ?: commit.finalUri)
             }
         }
-        return journal.discardRecoverableBatch(batchID)
+        journal.discardRecoverableBatch(batchID)
     }
 
     private suspend fun runBatch(

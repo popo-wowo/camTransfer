@@ -54,6 +54,10 @@ class SessionMutationCoordinator private constructor(
     fun isCurrent(identity: CameraSessionIdentity): Boolean =
         generation.get() == identity.generation && activeSession?.identity == identity
 
+    fun invalidateFence() {
+        generation.incrementAndGet()
+    }
+
     suspend fun connect(
         expectedCameraID: String,
         transport: CameraTransportKind,

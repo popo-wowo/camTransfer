@@ -95,6 +95,8 @@ sealed interface LocalProofingState {
 sealed interface CameraRecoveryState {
     data object None : CameraRecoveryState
     data class OfferAvailable(val batchID: UUID) : CameraRecoveryState
+    data class LocalCommitRecovering(val batchID: UUID) : CameraRecoveryState
+    data class CameraTransferRequired(val batchID: UUID) : CameraRecoveryState
     data class Reconnecting(val batchID: UUID) : CameraRecoveryState
     data class ResolvingMedia(val batchID: UUID) : CameraRecoveryState
     data class Resuming(val batchID: UUID) : CameraRecoveryState

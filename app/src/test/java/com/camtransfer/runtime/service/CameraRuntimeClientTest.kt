@@ -45,5 +45,33 @@ class CameraRuntimeClientTest {
         assertTrue(viewModel.contains("idempotencyKey = disconnectIntentKeys.take(\"disconnect-reset\")"))
         assertFalse(viewModel.contains("\"disconnect-user\", \"user-disconnect\""))
         assertFalse(viewModel.contains("\"disconnect-reset\", \"reset-pairing\""))
+        assertTrue(source.contains("finally"))
+        assertTrue(source.contains("runCatching { controller.stopIfIdle() }"))
+    }
+
+    @Test
+    fun cameraCommandsAndForegroundLocalRecoveryUseDistinctAndroidServiceEntryPaths() {
+        val client = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
+        val controller = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeServiceController.kt").readText()
+
+        assertTrue(client.contains("controller.ensureCameraForegroundStarted()"))
+        assertTrue(client.contains("suspend fun bindForForegroundLocalRecovery()"))
+        assertTrue(client.contains("Intent(appContext, CameraRuntimeService::class.java)"))
+        assertTrue(client.contains("Context.BIND_AUTO_CREATE"))
+        assertFalse(client.substringAfter("suspend fun bindForForegroundLocalRecovery()")
+            .substringBefore("suspend fun send(").contains("ensureCameraForegroundStarted"))
+        assertTrue(controller.contains("fun ensureCameraForegroundStarted()"))
+        assertTrue(controller.contains("ACTION_ENSURE_CAMERA_FOREGROUND"))
+    }
+
+    @Test
+    fun clientForwardsForegroundTruthThroughTheRuntimeInterfaceWithoutImplementationCasts() {
+        val client = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
+        val runtime = File("src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt").readText()
+
+        assertTrue(runtime.contains("suspend fun setAppForeground(isForeground: Boolean)"))
+        assertTrue(client.contains(".runtime.setAppForeground(false)"))
+        assertTrue(client.contains(".runtime.setAppForeground(true)"))
+        assertFalse(client.contains("DefaultCameraSessionRuntime"))
     }
 }

@@ -69,7 +69,7 @@ class CameraRuntimeDatabaseFactoryTest {
     }
 
     @Test
-    fun productionServiceWiresRoomJournalMediaStoreAndLocalReconcile() {
+    fun productionServiceWiresRoomJournalAndSinkWhileRuntimeOwnsForegroundLocalReconcile() {
         val source = listOf(
             File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt"),
             File("app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt"),
@@ -77,6 +77,9 @@ class CameraRuntimeDatabaseFactoryTest {
 
         assertTrue(source.contains("RoomRuntimeJournal(database)"))
         assertTrue(source.contains("MediaStoreDownloadSink(applicationContext)"))
-        assertTrue(source.contains("reconcileLocal(it.batchID, mediaStoreSink)"))
+        assertTrue(!source.contains("reconcileLocal(it.batchID, mediaStoreSink)"))
+        val runtime = File("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt").readText()
+        assertTrue(runtime.contains("downloadRuntime.reconcileLocal(batch.batchID, sink)"))
+        assertTrue(runtime.contains("CameraRecoveryState.LocalCommitRecovering"))
     }
 }

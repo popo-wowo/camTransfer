@@ -18,6 +18,7 @@ import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionFence
 import com.camtransfer.runtime.CameraTransportKind
 import java.io.OutputStream
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -46,6 +47,16 @@ class CameraDownloadRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun localProviderCopyRemainsCancellableBeforeTheAtomicPublishReadbackWindow() {
+        val source = File("src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt").readText()
+        val localCommit = source.substringAfter("private suspend fun completeLocalCommit(")
+            .substringBefore("private suspend fun finishStoppedBatch")
+
+        assertTrue(localCommit.indexOf("allocation.copyToProvider()") < localCommit.indexOf("withContext(NonCancellable)"))
+        assertTrue(localCommit.substringAfter("withContext(NonCancellable)").contains("allocation.publishAndReadback"))
+    }
 
     @Test
     fun persistsBatchBeforeQueueAndCommitsItemsSequentially() = runBlocking {

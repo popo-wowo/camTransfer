@@ -466,6 +466,10 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { client.acknowledgeNavigationEffect(effectID) }
     }
 
+    fun setAppForeground(isForeground: Boolean) {
+        viewModelScope.launch { client.setAppForeground(isForeground) }
+    }
+
     private fun startQuickDownload(cameraID: String, rule: QuickDownloadRule) {
         viewModelScope.launch {
             quickDownloadSubmissionAdapter.submit(QuickDownloadStartRequest(cameraID, rule))

@@ -30,6 +30,7 @@ class CameraRuntimeClient(
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val controller = CameraRuntimeServiceController(appContext)
+    private val binding = CameraRuntimeServiceBinding(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
@@ -41,6 +42,8 @@ class CameraRuntimeClient(
     val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?> = _navigationEffect.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private var bound = false
+    @Volatile
+    private var appForeground = false
     private var pendingBind: CompletableDeferred<Unit>? = null
     private var snapshotCollector: Job? = null
     private var galleryPresentationCollector: Job? = null
@@ -132,13 +135,23 @@ class CameraRuntimeClient(
         val ready = CompletableDeferred<Unit>()
         pendingBind = ready
         check(
-            appContext.bindService(
-                Intent(appContext, CameraRuntimeService::class.java),
-                connection,
-                Context.BIND_AUTO_CREATE,
-            ),
+            binding.bind(connection),
         ) { "failed to bind CameraRuntimeService" }
         ready.await()
+    }
+
+    suspend fun bindForForegroundLocalRecovery() {
+        bind()
+        if (appForeground) requireNotNull(binder).runtime.setAppForeground(true)
+    }
+
+    suspend fun setAppForeground(isForeground: Boolean) {
+        appForeground = isForeground
+        if (isForeground) {
+            bindForForegroundLocalRecovery()
+        } else if (bound) {
+            requireNotNull(binder).runtime.setAppForeground(false)
+        }
     }
 
     suspend fun send(
@@ -146,18 +159,24 @@ class CameraRuntimeClient(
         idempotencyKey: String,
         payloadFingerprint: String,
     ): CameraRuntimeCommandResult {
-        if (CameraRuntimeServiceStartPolicy.requiresStartedService(command)) controller.ensureStarted()
+        if (CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(command)) {
+            controller.ensureCameraForegroundStarted()
+        }
         bind()
         val runtime = requireNotNull(binder).runtime
-        if (command is CameraRuntimeCommand.Disconnect) runtime.requestConnectionCancellation()
-        return runtime.send(
-            CameraRuntimeCommandEnvelope(
-                commandID = UUID.randomUUID(),
-                idempotencyKey = idempotencyKey,
-                payloadFingerprint = payloadFingerprint,
-                command = command,
-            ),
-        )
+        return try {
+            if (command is CameraRuntimeCommand.Disconnect) runtime.requestConnectionCancellation()
+            runtime.send(
+                CameraRuntimeCommandEnvelope(
+                    commandID = UUID.randomUUID(),
+                    idempotencyKey = idempotencyKey,
+                    payloadFingerprint = payloadFingerprint,
+                    command = command,
+                ),
+            )
+        } finally {
+            runCatching { controller.stopIfIdle() }
+        }
     }
 
     suspend fun acknowledgeNavigationEffect(effectID: Long) {
@@ -182,4 +201,14 @@ class CameraRuntimeClient(
         scope.cancel()
         controller.stopIfIdle()
     }
+}
+
+internal class CameraRuntimeServiceBinding(context: Context) {
+    private val appContext = context.applicationContext
+
+    fun bind(connection: ServiceConnection): Boolean = appContext.bindService(
+        Intent(appContext, CameraRuntimeService::class.java),
+        connection,
+        Context.BIND_AUTO_CREATE,
+    )
 }

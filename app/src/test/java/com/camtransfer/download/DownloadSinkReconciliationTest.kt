@@ -2,6 +2,7 @@ package com.camtransfer.download
 
 import com.camtransfer.persistence.DownloadCommitJournalPhase
 import java.io.OutputStream
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -9,6 +10,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadSinkReconciliationTest {
+
+    @Test
+    fun mediaStoreProviderCopyChecksCancellationAtEveryChunkBoundary() {
+        val source = File("src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt").readText()
+        val copy = source.substringAfter("override suspend fun copyToProvider()")
+            .substringBefore("override suspend fun publishAndReadback")
+
+        assertTrue(copy.contains("currentCoroutineContext().ensureActive()"))
+        assertTrue(copy.indexOf("ensureActive()") < copy.indexOf("output.write"))
+    }
 
     @Test
     fun providerAllocationIsAdoptedByDeterministicKeyInsteadOfDuplicated() = runBlocking {

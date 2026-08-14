@@ -16,10 +16,8 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.camtransfer.R
 import com.camtransfer.download.MediaStoreDownloadSink
-import com.camtransfer.download.CameraDownloadRuntime
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.RoomRuntimeJournal
-import com.camtransfer.persistence.RuntimeRecoveryJournalRecord
 import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.DefaultCameraSessionRuntime
 import com.camtransfer.runtime.SessionMutationCoordinator
@@ -52,11 +50,6 @@ class CameraRuntimeService : LifecycleService() {
         database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
         val journal = RoomRuntimeJournal(database)
         val mediaStoreSink = MediaStoreDownloadSink(applicationContext)
-        runBlocking(Dispatchers.IO) {
-            runCatching {
-                journal.findRecoverableBatch()?.let { CameraDownloadRuntime(journal).reconcileLocal(it.batchID, mediaStoreSink) }
-            }
-        }
         runtime = DefaultCameraSessionRuntime(
             journal = journal,
             mutation = SessionMutationCoordinator(sessionFactory),
@@ -96,7 +89,7 @@ class CameraRuntimeService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_ENSURE_STARTED -> showForegroundNotification("正在准备相机会话")
+            ACTION_ENSURE_CAMERA_FOREGROUND -> showForegroundNotification("正在准备相机会话")
             ACTION_DISCONNECT -> lifecycleScope.launch {
                 CameraRuntimeServiceDisconnect.execute(
                     runtime = runtime,
@@ -111,55 +104,20 @@ class CameraRuntimeService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        releaseLocks()
-        if (::runtime.isInitialized) {
-            val stoppedSnapshot = runtime.snapshot.value
-            runBlocking(Dispatchers.IO) {
-                if (::database.isInitialized) {
-                    val journal = RoomRuntimeJournal(database)
-                    val identity = when (val session = stoppedSnapshot.session) {
-                        is com.camtransfer.runtime.CameraSessionState.TransportReady -> session.identity
-                        is com.camtransfer.runtime.CameraSessionState.Disconnecting -> session.identity
-                        is com.camtransfer.runtime.CameraSessionState.Failed -> session.identity
-                        else -> null
-                    }
-                    val generation = identity?.generation ?: (stoppedSnapshot.session as? com.camtransfer.runtime.CameraSessionState.Connecting)?.generation ?: 0L
-                    val activeBatchID = when (val download = stoppedSnapshot.download) {
-                        is com.camtransfer.runtime.CameraDownloadState.Queued -> download.batchID
-                        is com.camtransfer.runtime.CameraDownloadState.Active -> download.batchID
-                        is com.camtransfer.runtime.CameraDownloadState.Stopping -> download.batchID
-                        is com.camtransfer.runtime.CameraDownloadState.Paused -> download.batchID
-                        is com.camtransfer.runtime.CameraDownloadState.Recovering -> download.batchID
-                        is com.camtransfer.runtime.CameraDownloadState.Failed -> download.batchID
-                        else -> null
-                    }
-                    journal.persistRuntimeRecovery(
-                        RuntimeRecoveryJournalRecord(
-                            lastStopCause = "SERVICE_DESTROYED",
-                            lastSessionID = identity?.sessionID,
-                            lastGeneration = generation,
-                            cameraRecoveryRequired = journal.findRecoverableBatch() != null,
-                            activeBatchID = activeBatchID,
-                            updatedAtEpochMillis = System.currentTimeMillis(),
-                        ),
-                    )
-                }
-                runCatching {
-                    if (runtime.snapshot.value.session !is com.camtransfer.runtime.CameraSessionState.Idle ||
-                        runtime.snapshot.value.pairing != com.camtransfer.runtime.CameraPairingState.IDLE
-                    ) {
-                        CameraRuntimeServiceDisconnect.execute(
-                            runtime = runtime,
-                            source = "service-destroy",
-                            reason = "service-destroy",
-                        )
-                    }
+        try {
+            if (::runtime.isInitialized) {
+                runBlocking(Dispatchers.IO) {
+                    runCatching { runtime.prepareForServiceDestruction("SERVICE_DESTROYED") }
                 }
             }
-            runtime.close()
+        } finally {
+            CameraRuntimeServiceCleanup.execute(
+                closeRuntime = { if (::runtime.isInitialized) runtime.close() },
+                releaseLocks = ::releaseLocks,
+                closeDatabase = { if (::database.isInitialized) database.close() },
+            )
+            super.onDestroy()
         }
-        if (::database.isInitialized) database.close()
-        super.onDestroy()
     }
 
     private fun applySnapshot(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot) {
@@ -228,12 +186,24 @@ class CameraRuntimeService : LifecycleService() {
     }
 
     companion object {
-        const val ACTION_ENSURE_STARTED = "com.camtransfer.runtime.ENSURE_STARTED"
+        const val ACTION_ENSURE_CAMERA_FOREGROUND = "com.camtransfer.runtime.ENSURE_CAMERA_FOREGROUND"
         const val ACTION_DISCONNECT = "com.camtransfer.runtime.DISCONNECT"
         const val ACTION_STOP_IF_IDLE = "com.camtransfer.runtime.STOP_IF_IDLE"
         private const val TAG = "CameraRuntimeService"
         private const val DATABASE_NAME = "camtransfer-runtime.db"
         private const val CHANNEL_ID = "camera_runtime"
         private const val NOTIFICATION_ID = 4301
+    }
+}
+
+internal object CameraRuntimeServiceCleanup {
+    fun execute(
+        closeRuntime: () -> Unit,
+        releaseLocks: () -> Unit,
+        closeDatabase: () -> Unit,
+    ) {
+        runCatching(closeRuntime)
+        runCatching(releaseLocks)
+        runCatching(closeDatabase)
     }
 }
