@@ -1,356 +1,580 @@
-# Android Gallery Media Terminal Closure Design
+# Android Gallery、Preview、Download 与 Quick Download 终态优化设计
 
 日期：2026-08-14
 
-状态：设计已获用户批准，等待文档 review 后进入 implementation plan
+状态：等待用户 review；批准前不得继续修改生产代码，不得执行旧 implementation plan
 
-## 1. 目标与不可违反约束
+## 1. 设计结论
 
-本设计把 Android 的 Catalog、筛选、缩略图、高清预览、普通下载、Quick Download 和恢复下载收口到同一个动态 CameraSessionRuntime 终态。
+本次优化不是把 iOS Swift 文件翻译成 Kotlin，也不是重新发明一套 Android 媒体架构。目标是理解并继承 iOS 已验证的架构思想，再根据 Kotlin coroutine、Compose、Android Service 和 MediaStore 的平台约束实现更严格的状态与恢复语义。
 
-本设计不按 X-T5 或其他单一机型写死主链，也不复制 iOS 文件结构。iOS live code 用作 owner、状态机、admission 和 fence 的参考；XApp 只作为 BLE/Wi-Fi/PTP/Catalog/media wire 行为事实；Android 平台能力通过动态 Strategy 和现有系统 API 复用。
+最终结构遵循以下原则：
 
-不可违反约束：
+1. 全局只有一个 App-level `CameraSessionRuntime`，它是相机会话生命周期、authoritative `ExecutionState`、session/generation fence 和下载 admission 的唯一 owner。
+2. 每个领域只有一个 owner：一个 Catalog owner、一个 GallerySession、一个 Thumbnail pipeline、一个 HD Preview pipeline、一个 Download runtime、一个物理 CommandLane。
+3. “全局唯一”不等于巨型类。Runtime 决定状态和 admission；领域模块只处理自己的任务、缓存和状态，不复制其他模块的规则。
+4. 所有相机物理 I/O 最终进入同一 CommandLane。同一时刻只能执行一个物理命令；HD、Thumbnail、Catalog 和 Download 不存在旁路 gateway。
+5. Manual、Quick、Recovery 下载统一转换为 `CameraDownloadSubmission`，进入同一个 Download owner。
+6. Quick Download 复用 Catalog Query、Filter、admission 和 Download runtime，但使用 ephemeral 查询结果，不安装、不覆盖 Gallery Catalog。
+7. Catalog membership identity、metadata revision、encoded payload 和 decoded image 是四种不同事实，禁止互相替代。
+8. 所有连接和媒体能力保持动态，由 session-local compatibility facts 和 Plan Resolver 决定，禁止在 Gallery/Download 主链写死 X-T5 或任何单机型路径。
+9. 自动化测试、APK 构建和手机安装不能冒充真实相机证明。Catalog、筛选、Thumbnail、HD、Quick 和 Download 必须分别保留真机日志证据。
 
-1. 一个 App-level CameraSessionRuntime。
-2. 一个 Catalog owner 和一个共享 Query/Filter engine。
-3. 一个全局 CameraMediaOperationArbiter。
-4. 一个物理 PTP command lane；任何相机 I/O 同时只能有一个操作。
-5. Thumbnail、HD preview、metadata expansion 是独立逻辑 pipeline，但不拥有独立物理 lane。
-6. Download、Quick Download、Recovery 共用同一 Download owner、admission、journal、transfer mode 和 sink。
-7. Download exclusive admission 期间，不允许新的 thumbnail、HD preview、metadata 或 Catalog camera request。
-8. 所有异步结果必须经过 sessionID、generation、snapshotID、handle 和 media variant fence。
-9. Catalog identity 不完整时，不能把 session-only placeholder 直接作为正常下载身份。
-10. 连接、筛选、预览、下载的真实相机能力必须用真机日志证明；自动化测试不能冒充真机证据。
+## 2. 当前问题与证据边界
 
-## 2. 参考事实
+本轮真机日志已经证明：
 
-### 2.1 iOS live code
+- BLE、Wi-Fi、PTP 和 Catalog 主链能够成功，最新会话读取到 2435 个 handles；
+- Thumbnail 大部分请求成功，但同一热点 handle 被重复读取 3–6 次；
+- HD Preview 能收到 0.5–4.6 MB JPEG，但 Thumbnail 与 HD 逻辑任务仍会交替争抢物理 lane；
+- 原图下载已从相机完整收到 22,662,596 bytes，但失败发生在 MediaStore commit/readback；
+- 完整 pending 文件仍存在，因此不能把该故障归因为相机传输失败；
+- MIUI 后续停止 `CameraRuntimeService`，不是上述 commit 失败的直接原因，但属于长期浏览和恢复下载的生命周期风险。
 
-- `CameraGalleryThumbnailPipeline` 负责 viewport 去重、单 worker、cache/failed 状态、retry、cancel-and-join、ObjectInfo enrichment 和 Catalog identity fence。
-- `CameraGalleryHDPreviewPipeline` 负责 list/fullscreen focus、loaded/loading/failed 去重、优先级窗口、串行读取和 HD cache。
-- `CameraCatalogQueryEngine` 共享 Catalog membership、format query plan、date/download projection 和 snapshot identity。
-- `CameraGalleryCatalogRuntime` 统一暂停 thumbnail/detail child work，并在 download admission 时 cancel-and-join。
-- `CameraSessionRuntime` 统一 Manual/Quick/Recovery download submission 和 exclusive admission。
-- Quick Download 通过 authoritative Catalog query/filter 后调用统一 `submitDownload`。
+尚未证明：
 
-### 2.2 XApp wire/reference facts
+- 所有支持机型上的 JPG/RAW/HEIF/VIDEO 查询语义；
+- Thumbnail、HD Preview、Manual Download、Quick Download 在真实相机上的完整互斥矩阵；
+- MIUI MediaStore commit/readback 修复后的稳定性；
+- Android 前后台切换和进程重建后的下载恢复。
 
-XApp 的参考主干是 BLE discovery/pairing → activation → Wi-Fi → PTP → Catalog/filter-specific query → media reads。具体型号、固件和响应差异必须由 Strategy/Protocol Engine 解释，不能扩散到 Gallery、Download 或 UI 主链。
+因此本文是终态设计基线，不是“真实相机全部验证完成”的声明。
 
-## 3. Owner 图
+## 3. 从 iOS 继承的设计思想
+
+iOS live implementation 提供以下权威原则：
+
+- `CameraSessionRuntime` 是唯一 session/download owner；
+- `CameraCatalogQueryEngine` 为 Gallery 和 Quick Download 提供共享查询能力；
+- `CameraCatalogAccessGate` 用 owner lease 防止两个 Catalog 查询同时占用相机；
+- `CameraGallerySession` 协调 Catalog、Thumbnail 和 HD Preview 子任务；
+- `CameraGalleryCatalogRuntime` 是 Gallery Catalog generation、安装和发布的唯一 owner；
+- Thumbnail 与 HD Preview 拥有独立任务、缓存和失败状态，但共享一个物理 CommandLane；
+- Download admission 在开始下载前 suspend 并 join Gallery child work；
+- Quick Download 通过 ephemeral query 产生 `CameraDownloadSubmission`，不读取或污染 Gallery presentation；
+- Manual、Quick、Recovery 进入同一个下载提交入口。
+
+Android 不复制 iOS 的具体类大小、布尔字段组合或 UIKit 生命周期。Android 在保持上述边界不变的前提下强化：
+
+1. 用 sealed `ExecutionState` 代替互相依赖的布尔字段；
+2. 用带身份的 admission lease 代替容易失配的裸 suspension counter；
+3. 明确区分 Catalog identity 和 metadata revision；
+4. 明确区分 encoded receive 与 decoded ready；
+5. 为 MediaStore 增加可恢复 commit/reconcile 事务。
+
+## 4. Owner 与模块边界
 
 ```text
 CameraSessionRuntime
 ├── CameraConnectionOrchestrator
-├── CameraCatalogRuntime
-│   ├── CameraCatalogQueryEngine
-│   └── CameraFilterEngine
+│   └── BLE / Wi-Fi / PTP Protocol Engine + dynamic Plan Resolver
+├── CameraCatalogQueryEngine
+│   └── shared query plans, membership cache, owner lease
 ├── CameraGallerySession
+│   ├── CameraGalleryCatalogRuntime
 │   ├── CameraGalleryThumbnailPipeline
-│   └── CameraGalleryHDPreviewPipeline
+│   ├── CameraGalleryHDPreviewPipeline
+│   └── CameraGalleryDecodeRuntime
 ├── CameraDownloadRuntime
+│   ├── Download journal / recovery
+│   ├── TransferModeCoordinator
+│   └── MediaStoreDownloadSink
 └── ActiveCameraSession
-    ├── CameraMediaOperationArbiter
     └── CameraMediaScheduler
-        ├── CameraVendorTransferModeCoordinator
-        └── single PTP command lane
+        └── single physical PTP CommandLane
+
+QuickDownloadUseCase
+└── rule -> shared Query/Filter -> CameraDownloadSubmission
 ```
 
-UI 只能提交 intent 和订阅 StateFlow；UI 不直接 launch 相机读取 coroutine，不直接操作 PTP、Catalog gateway 或 Download sink。
+职责约束：
 
-`CameraMediaOperationArbiter` 和 `CameraMediaScheduler` 不得成为两个竞争 owner：
+- `CameraSessionRuntime`：接受用户 intent，维护唯一 `ExecutionState`，决定 admission、路由、session termination 和 generation fence。
+- `CameraCatalogQueryEngine`：根据动态 query plan 读取 membership，缓存 session-local membership，返回不可变 resolution；它不安装 Gallery presentation。
+- `CameraGalleryCatalogRuntime`：唯一安装、替换和发布 Gallery Catalog；metadata enrichment 只能更新 revision。
+- `CameraGalleryThumbnailPipeline`：唯一 Thumbnail task/cache owner。
+- `CameraGalleryHDPreviewPipeline`：唯一 HD task/cache/focus owner。
+- `CameraGalleryDecodeRuntime`：后台 target decode、decode cancellation、decoded cache 和 decode diagnostics。
+- `CameraDownloadRuntime`：唯一 batch/item/progress/recovery owner。
+- `CameraMediaScheduler`：只负责优先级、命令串行和安全取消边界，不拥有业务状态。
+- UI/ViewModel：只提交 intent 和渲染不可变 StateFlow；不得直接持有 PTP gateway、Catalog generation 或下载协程。
 
-- Arbiter 只决定某类逻辑操作是否获得 session-scoped admission lease，以及何时需要 suspend/cancel-and-join 其他 owner；
-- ActiveCameraSession 将 lease 封装成不可伪造的 admitted gateway capability object；业务调用者拿不到裸 gateway，也不需要把 lease 参数扩散到每个方法；
-- Scheduler 只接受 admitted capability object 内部携带的有效 lease，负责优先级、公平性、安全取消边界和唯一 PTP lane；
-- transport implementation 不能绕过 Scheduler 直接执行 PTP；
-- transfer mode coordinator 位于 Scheduler 的串行物理边界内，不能独立持有第二条命令通道。
+禁止新增第二个 Catalog coordinator、Download manager、Quick Download executor、PTP lane 或 UI-owned camera coroutine。
 
-## 4. 全局 Media Admission
+## 5. 唯一 ExecutionState
 
-### 4.1 Lease 和公开状态
+Runtime 必须以一个 sealed state 表达当前权威执行阶段，不能再依赖多个布尔字段推导状态：
 
 ```kotlin
-enum class CameraMediaAdmission {
-    IDLE,
-    GALLERY_SHARED,
-    HD_PREVIEW_EXCLUSIVE,
-    DOWNLOAD_EXCLUSIVE,
-    CATALOG_REPLACEMENT,
-    TERMINATING,
+sealed interface CameraExecutionState {
+    data object Idle : CameraExecutionState
+    data class Connecting(val attempt: ConnectionAttempt) : CameraExecutionState
+    data class SessionPrepared(val session: CameraSessionIdentity) : CameraExecutionState
+    data class CatalogLoading(val context: CatalogExecutionContext) : CameraExecutionState
+    data class GalleryReady(val context: GalleryExecutionContext) : CameraExecutionState
+    data class QuickQuerying(val context: QuickDownloadExecutionContext) : CameraExecutionState
+    data class DownloadAdmitting(val submission: CameraDownloadSubmission) : CameraExecutionState
+    data class Downloading(val batch: CameraDownloadBatchIdentity) : CameraExecutionState
+    data class Recovering(val recovery: CameraRecoveryContext) : CameraExecutionState
+    data class Terminating(val reason: CameraTerminationReason) : CameraExecutionState
+    data class Failed(val failure: CameraRuntimeFailure) : CameraExecutionState
 }
 ```
 
-`CameraMediaAdmission` 只是对 UI/diagnostics 发布的状态投影，不是权限本身。真实权限是由 Arbiter 颁发的不可伪造 `CameraMediaLease`，至少绑定：
+每次状态转换必须由 Runtime reducer/transition API 完成，并同时校验：
 
 ```text
-leaseID
 sessionID
 sessionGeneration
-admissionKind
-ownerID
-issuedRevision
+command origin
+expected current state
+transport health
 ```
 
-Scheduler 在每个命令执行前校验 capability object 内封装的 lease；session/generation 改变、lease 被撤销或 Runtime 进入 terminating 后，旧 capability 立即失效。逻辑 pipeline 可以独立维护状态，但物理相机访问必须由 Arbiter 统一发放。`GALLERY_SHARED` 不是物理并发，而是多个 Gallery intent 持有可调度的 shared capability，最终仍在同一 lane 上串行执行。
+UI 的“已连接”“可进入相册”“取消连接”等展示全部从该状态投影，禁止 ViewModel 另外维护一份连接真相。这直接解决“相机会话已连接但按钮仍显示取消连接”“过一会才跳相册”等状态不一致问题。
 
-推荐边界：
+## 6. Hierarchical admission，而不是第二个总 owner
+
+Android 不新增一个与 Runtime 竞争的万能 `CameraMediaOperationArbiter`。Admission 是 `CameraSessionRuntime` 权威状态转换的一部分，各领域 owner 通过身份化 lease 协作。
 
 ```kotlin
-interface CameraMediaAccess<out G> {
-    val gateway: G
-    val admission: CameraMediaAdmissionKind
-    suspend fun release()
-}
-
-suspend fun acquireGalleryAccess(ownerID: String): CameraMediaAccess<GalleryMediaGateway>
-suspend fun acquireCatalogAccess(ownerID: String): CameraMediaAccess<CatalogMediaGateway>
-suspend fun acquireDownloadExclusiveAccess(
-    ownerID: String,
-    suspendAndJoin: suspend () -> Unit,
-): CameraMediaAccess<DownloadMediaGateway>
+data class CameraMediaAdmissionLease(
+    val leaseID: UUID,
+    val sessionID: UUID,
+    val sessionGeneration: Long,
+    val owner: CameraMediaOwner,
+    val kind: CameraMediaAdmissionKind,
+)
 ```
 
-`CameraMediaAccess.release()` 以 suspend 方式释放 admission，保证释放顺序可等待且不使用阻塞桥接。任何 raw transport gateway 都只能存在于 `ActiveCameraSession/CameraMediaScheduler` 内部，不能暴露给 Runtime、pipeline 或 UI。
+Lease 只代表被 Runtime 接纳的能力，不拥有业务状态。每个 admitted gateway 在入队前和真正执行前都校验 lease。session/generation 改变、Runtime terminating 或 lease 被撤销后，旧请求立即失效。
 
-### 4.2 优先级
+### 6.1 Browse 模式
 
 ```text
-TERMINATING / TransportLost
-> DOWNLOAD_EXCLUSIVE
-> CATALOG_REPLACEMENT
-> targeted metadata hydration
-> current full-screen preview
-> visible HD preview
-> visible thumbnail
-> background metadata
+Thumbnail mode
+  -> Thumbnail camera worker active
+  -> HD camera worker inactive
+  -> metadata 仅在无可见图片请求时使用低优先级空档
+
+HD mode
+  -> suspendAndJoin Thumbnail + metadata
+  -> HD current / next / previous worker active
 ```
 
-### 4.3 Download admission
+### 6.2 Catalog replacement
 
 ```text
-submitDownload
-→ freeze new Gallery camera intents
-→ suspend ThumbnailPipeline
-→ suspend HDPreviewPipeline
-→ suspend MetadataExpansion
-→ cancelAndJoin all cancellable child work
-→ drain current safe PTP boundary
-→ atomically acquire DOWNLOAD_EXCLUSIVE lease
-→ targeted authoritative identity hydration
-→ stable identity validation
-→ create and persist DownloadBatch intent
-→ execute journaled batch
-→ reset transfer mode
-→ release lease
-→ resume latest viewport only
+submit new filter / reload
+  -> fence old catalog generation
+  -> suspendAndJoin Thumbnail / HD / metadata
+  -> acquire Catalog query owner lease
+  -> execute dynamic query plan
+  -> validate and install immutable membership snapshot
+  -> publish GalleryReady
+  -> resume latest viewport only
 ```
 
-从 freeze 开始到 exclusive lease 释放之间属于同一个 admission transaction；任何失败都必须恢复或终止该 transaction，不能让 Gallery child work 在 hydration 和下载之间重新进入。下载期间可以继续展示内存/磁盘缓存和更新本地进度，但不能启动任何新的相机图片读取。
-
-## 5. Catalog、筛选和 metadata
-
-### 5.1 Catalog 数据流
+### 6.3 Download exclusive admission
 
 ```text
-CameraCatalogQueryEngine.resolve(rule)
-→ membership snapshot
-→ format plan
-→ authoritative/hinted/unknown classification
-→ date/download projection
-→ snapshotID + generation
-→ Gallery projection / Quick Download selection
+submit CameraDownloadSubmission
+  -> Runtime enters DownloadAdmitting
+  -> freeze new Gallery camera intents
+  -> GallerySession suspendAndJoin Thumbnail / HD / metadata
+  -> drain current PTP command to safe boundary
+  -> validate current session/generation
+  -> hydrate missing authoritative identity
+  -> persist batch intent
+  -> Runtime enters Downloading
+  -> execute batch through single CommandLane
+  -> finalize or safely cancel
+  -> release admission
+  -> resume latest Gallery mode or follow completion policy
 ```
 
-格式计划由动态 Strategy 根据已解析 capability facts 提供：ALL、exact format、subtract baseline 等。主链只依赖抽象的 `CameraCatalogQueryPlan`，不依赖 Fujifilm/X-T5 分支。若当前相机没有足够事实证明某种 query 语义，Resolver 必须 fail closed 或选择已证明正确的通用查询，不能猜测 wire 行为。
+从 `DownloadAdmitting` 开始到 lease 释放之间，不允许任何新的 Thumbnail、HD、metadata 或 Catalog camera request。内存/磁盘缓存仍可展示，UI 进度仍可更新。
 
-### 5.2 格式三态
+## 7. Catalog identity、metadata revision 与筛选
 
-每个媒体必须区分：
+Catalog identity 只描述成员关系和顺序：
 
-- `RESOLVED`：来自 authoritative ObjectInfo；
-- `HINTED`：来自相机 Catalog format mask 或可靠 wire hint；
-- `UNKNOWN`：placeholder 或冲突信息。
-
-JPG filter 不得把 unknown 伪装成 JPG。严格格式结果只包含 `RESOLVED` 匹配项和语义已证明可靠的 `HINTED` 匹配项；`UNKNOWN` 作为独立的“格式解析中”状态展示，不进入 JPG/RAW/HEIF/VIDEO 的严格结果计数。metadata hydration 后必须重新生成 projection。
-
-必需日志：
-
-```text
-CATALOG_FORMAT_COUNTS generation=... resolved=... hinted=... unknown=...
-FILTER_SUBMITTED formats=... date=... downloadScope=...
-FILTER_RESULT input=... output=... resolved=... hinted=... unknown=...
-CATALOG_SNAPSHOT_PUBLISHED generation=... revision=... snapshot=... total=...
+```kotlin
+data class CameraCatalogIdentity(
+    val cameraID: String,
+    val sessionEpoch: UUID,
+    val generation: Long,
+    val snapshotID: UUID,
+)
 ```
 
-### 5.3 Targeted metadata hydration
+定义：
 
-以下场景必须执行 targeted authoritative ObjectInfo：
+- `sessionEpoch`：建立新的物理相机会话时改变；
+- `generation`：提交新的 Catalog membership query 时改变；
+- `snapshotID`：该 generation 成功安装的不可变 membership snapshot；
+- `metadataRevision`：同一 snapshot 上 filename、format、size、captureDate 等详情补全次数。
 
-- 选中 placeholder 下载；
-- Quick Download 解析出的待下载项目；
-- 文件名、size、format 不完整；
-- recovery 需要重新建立 stable identity。
+metadata expansion 每完成一批对象只能递增 `metadataRevision`，不能生成新 `snapshotID`。只有以下事件可以改变 snapshot identity：
 
-Hydration 成功后才能建立 DownloadItemRequest；失败必须阻止该 item 进入正常传输，并记录可恢复失败原因。
+- 新 session；
+- 用户提交改变 membership 的格式筛选；
+- 显式 reload；
+- 相机目录事实改变并完成新的权威查询；
+- transport loss 后重新建立 Catalog。
 
-下载 metadata 分为两个不同阶段：
-
-1. admission 内的 identity hydration：取得稳定 filename、format、captureDate、storage identity 和可恢复 media key；
-2. 每个 item 在对应 preview/compressed/original transfer mode 准备完成后的 fresh ObjectInfo：取得该物理模式下权威 expected bytes、companion/sidecar 关系和传输参数。
-
-第一阶段不能替代第二阶段，因为相机 transfer property 可能改变可读取对象大小和伴生文件语义。
-
-## 6. Thumbnail Pipeline
-
-`CameraGalleryThumbnailPipeline` 是 Runtime-owned 单 worker，负责：
-
-- visible viewport submission ID；
-- cache hit / pending / failed 分类；
-- session/generation/snapshot fence；
-- retryable/content/terminal failure 区分；
-- single-flight handle 去重；
-- cancel-and-join；
-- thumbnail 与 ObjectInfo enrichment publication；
-- 被 HD preview 和 Download admission suspend。
-
-Compose 的 recomposition 或 lazy list callback 只能提交新 viewport，不得直接发起 camera request。
-
-## 7. HD Preview Pipeline
-
-HD pipeline 是唯一 HD camera read owner，支持两个逻辑 focus：
+Thumbnail/HD encoded cache 的稳定 key 是：
 
 ```text
-list: visible → below → above
-fullscreen: current → next → previous
+cameraID + sessionEpoch + handle + mediaVariant
 ```
 
-每个 identity 维护：
+Catalog publication 仍携带 generation/snapshot fence；metadata revision 不得使相同 handle 的图片字节缓存失效。
+
+### 7.1 动态 Query/Filter
+
+`CameraCatalogQueryEngine` 根据 session-local capability facts 选择：
 
 ```text
-loadedHandles
-loadingHandles
-failedHandles
-previewCache
+AllCatalog
+ExactFormats
+SubtractBaseline
+Unsupported(unresolvedFacts)
+```
+
+主链禁止根据 model name 写死 query。事实不足时必须 fail closed 或使用已证明正确的通用计划。
+
+每个媒体格式必须携带 evidence：
+
+- `RESOLVED`：来自权威 ObjectInfo；
+- `HINTED`：来自该协议族已证明可靠的 Catalog hint；
+- `UNKNOWN`：placeholder、缺失或冲突。
+
+JPG 筛选不能把 `UNKNOWN` 当 JPG。筛选结果必须同时报告 input、resolved、hinted、unknown 和 output 数量。metadata hydration 后在同一 snapshot 上重新投影，不重新读取已经稳定的 Thumbnail。
+
+## 8. Thumbnail 终态
+
+`CameraGalleryThumbnailPipeline` 只接受 viewport intent：
+
+```text
+submitViewport(handles, viewportRevision, expectedCatalogIdentity)
+```
+
+它负责：
+
+- latest viewport wins；
+- handle single-flight；
+- encoded cache hit / pending / failed 分类；
+- retryable content failure 与 terminal transport failure 区分；
+- suspend、cancel-and-join、resume latest viewport；
+- stale catalog/session publication fence；
+- 不因 Compose recomposition 重复请求相同 handle。
+
+Compose `LazyGrid` callback 只能提交 viewport。metadata 更新、列表重组或 recomposition 不能直接 launch camera coroutine。
+
+成功条件必须是：
+
+```text
+PTP payload complete
+-> encoded validator success
+-> background decode success
+-> publication fence success
+-> DecodedReady
+```
+
+仅收到 ByteArray 不能发布 UI `Loaded`。
+
+## 9. HD Preview 与大图入口
+
+HD pipeline 拥有独立的：
+
+```text
 focus
-viewportRevision
+priority plan
+loading handles
+loaded handles
+failed handles
+encoded cache
+decoded cache
+load task
+decode task
 ```
 
-同一个 handle 处于 loaded/loading/failed 时不得重复读取。新的 viewport 只替换 pending priority，不强杀当前已进入安全边界的 PTP 命令。
-
-预览成功必须验证编码完整性和可解码性。不能把缺少 JPEG EOI 的中间字节当作成功图片发布；解析失败属于 content failure，PTP EOF/reset 则回灌 Runtime typed transport loss。
-
-## 8. 预览入口与 cache
-
-### Thumbnail 网格全屏
-
-- 首屏立即显示缩略图；
-- 只请求当前显示页的高清 preview；
-- 相邻页面 controller 创建不等于启动 camera request；
-- 不改变 HD list cache priority。
-
-### HD 列表全屏
-
-- 复用同一个 HD pipeline；
-- current 必须优先；
-- next/previous 只作为可选 prefetch；
-- 返回时按 handle + snapshot identity 恢复列表位置。
-
-encoded preview cache 使用带 identity 的 LRU。cache、loaded state、decoded image state 分离；内存压力只释放 decode，不改变 Catalog membership 和 admission 规则。
-
-## 9. Download、Quick Download 和 Recovery
-
-三条入口统一为：
+优先级：
 
 ```text
-resolve selection
-→ global download admission
-→ targeted identity hydration
-→ CameraDownloadSubmission / persisted batch intent
-→ per-item transfer mode preparation
-→ fresh transfer ObjectInfo
-→ CameraDownloadRuntime journal
-→ transfer mode coordinator
-→ MIME-aware sink
+fullscreen: current -> next -> previous
+list: visible -> below -> above
 ```
 
-Quick Download 只负责 rule resolution，不拥有第二个下载执行器。它的 Catalog query 必须取得同一个 Arbiter 的 Catalog admission；如果 Gallery 已存在，只能复用共享 QueryEngine cache 或执行受仲裁的 Catalog replacement/query，不能绕过正在运行的 Thumbnail/HD/Download owner。
+进入 HD 前必须 `suspendAndJoin` Thumbnail/metadata。退出 HD 后恢复最新 Thumbnail viewport，不重放旧 viewport。
 
-Download sink 路由：
+从 Thumbnail 网格打开大图时：
+
+1. 立即展示已有 Thumbnail；
+2. current handle 获得最高 HD 优先级；
+3. current 解码成功后替换 Thumbnail；
+4. next/previous 只作为有界预取；
+5. metadata 更新不能取消 current focus；
+6. 滑动到相邻项时复用已预取 encoded/decoded cache。
+
+HD encoded receive、decode 和 UI ready 必须是不同状态。decode null、图片不完整、OOM/内存压力和 transport loss 分别记录，不能统一显示 placeholder 后静默失败。
+
+## 10. Quick Download 完整产品与架构流程
+
+Android 交互完全对齐 iOS：
+
+- 相机卡片同时提供“快速下载”和“进入相册”；
+- 首次点击“快速下载”进入参数页；
+- 用户点击“开始下载”时保存并启用规则，然后立即连接和执行；
+- 后续点击直接复用上次规则；
+- 保留独立“快速下载参数”入口，该入口只保存规则，不自动连接或下载。
+
+默认规则：
 
 ```text
-image/jpeg、image/heif → MediaStore.Images
-video/*                → MediaStore.Video
-RAW/未知               → MediaStore.Downloads
+JPG
+全部日期
+未下载
+原图
+完成后断开并返回首页
 ```
 
-禁止 `MediaStore.Files + Pictures/...` 组合。
-
-下载取消不是 Gallery 退出：
+执行链：
 
 ```text
-soft cancel
-→ safe chunk boundary
-→ finalize item journal
-→ reset transfer mode
-→ release exclusive lease
-→ resume originating Gallery mode
+QuickDownloadUseCase
+-> load persisted rule
+-> Runtime establishes or reuses healthy session
+-> Runtime enters QuickQuerying
+-> shared CameraCatalogQueryEngine.resolve(owner = QuickDownload)
+-> shared CameraFilterEngine projection
+-> ephemeral CameraCatalogResolution
+-> targeted identity hydration for matched items
+-> CameraDownloadSubmission(origin = QUICK_DOWNLOAD)
+-> Runtime unified download admission
+-> CameraDownloadRuntime
 ```
 
-只有已证明的 terminal transport/session loss 才能路由 Home 或断开。
+Quick Download 不得：
 
-## 10. Transfer mode 和 transport loss
+- 安装 Gallery Catalog；
+- 读取 Gallery 当前 filter/presentation；
+- 修改 Gallery 保存的筛选和排序；
+- 创建自己的 Download runtime、journal、MediaStore sink 或 CommandLane；
+- 在无匹配或失败时留下半连接、半暂停状态。
 
-所有 D226/压缩模式/原图模式准备和 reset 由唯一 `CameraVendorTransferModeCoordinator` 管理。Preview、compressed download、original download 不能各自直接写物理 transfer property。
+Completion policy：
 
-以下错误必须升级为 Runtime typed transport loss：
+- `DISCONNECT_TO_HOME`：成功、取消、失败或无匹配都安全结束任务、终止 session、回首页；
+- `RETURN_TO_GALLERY`：丢弃 ephemeral result，保持健康 session，加载 Gallery 自己保存的 filter 和 Catalog，再进入相册。
 
-- PTP EOF；
-- socket reset；
-- command lane fatal I/O；
-- transfer mode reset 失败；
-- 已证明 session terminal 的协议错误。
+## 11. Manual、Quick、Recovery 统一下载
 
-单张图片内容损坏不能直接关闭 session；必须区分 content failure 与 transport terminal failure。
+所有入口统一构造：
 
-## 11. 测试和真机验收
+```kotlin
+data class CameraDownloadSubmission(
+    val submissionID: UUID,
+    val origin: DownloadBatchOrigin,
+    val requests: List<CameraDownloadRequest>,
+    val completionPolicy: CameraDownloadCompletionPolicy,
+    val sessionFence: CameraSessionFence,
+)
+```
 
-### 自动化测试
+统一流程：
 
-- single-flight thumbnail；
-- HD loaded/loading/failed 去重；
-- viewport latest-wins；
-- Catalog identity fence；
-- JPG/RAW/HEIF/VIDEO 三态筛选；
-- targeted metadata hydration；
-- download admission suspend/join；
-- MediaStore collection routing；
-- Quick/Manual/Recovery 共用 submission；
-- transfer mode reset；
-- transport loss typed propagation；
-- download cancel return；
-- cache eviction 和 decode fallback。
+```text
+submission
+-> exclusive admission
+-> stable identity validation
+-> persist batch + items
+-> per-item transfer mode preparation
+-> fresh ObjectInfo / expected bytes
+-> sequential transfer
+-> pending-file verification
+-> MediaStore commit
+-> authoritative readback
+-> completed or recoverable failure
+```
 
-### 真机验收证据
+Download owner 持有 batch/item/progress/retry/cancel/recovery。UI 只能发 `SubmitDownload`、`CancelDownload`、`RetryDownload` intent。
 
-必须分别采集：
+取消必须在安全 chunk/command boundary 完成，持久化已传输字节和恢复信息，reset transfer mode，释放 admission，再按 origin 恢复 Gallery 或断开。取消不是 transport loss。
+
+## 12. Android MediaStore commit/reconcile
+
+下载传输成功和系统媒体库保存成功是两个独立阶段。每个 item 必须持久化：
+
+```text
+TRANSFER_STARTED
+TRANSFER_RECEIVING
+TRANSFER_VERIFIED
+COMMIT_STARTED
+COMMIT_PUBLISHED
+READBACK_VERIFIED
+COMPLETED
+FAILED_RECOVERABLE / FAILED_TERMINAL
+```
+
+写入策略：
+
+```text
+image/jpeg, image/heif -> MediaStore.Images
+video/*                -> MediaStore.Video
+RAW / unknown          -> MediaStore.Downloads
+```
+
+流程：
+
+1. 先写 App-owned pending/staging file；
+2. 校验 transferred bytes、expected bytes 和可用的内容完整性；
+3. 创建 MediaStore pending row；
+4. copy/stream 到 provider；
+5. flush/close；
+6. 更新 `IS_PENDING=0`；
+7. 按 URI readback size、MIME、display name；
+8. readback 成功后删除 staging file并标记 `COMPLETED`。
+
+任一步骤失败必须保存：exception class、message、provider URI、update count、expected/actual bytes、staging path 和 commit stage。完整 staging 文件不得因 recoverable commit 失败被删除。
+
+启动或恢复时运行 reconcile：
+
+- MediaStore row 已完整：补记 completed 并清理 staging；
+- row 存在但仍 pending/size 不一致：重试 publish/readback；
+- row 不存在但 staging 完整：重新 commit，不重新从相机下载；
+- staging 不完整且 session 可恢复：进入 camera transfer recovery；
+- 无法证明完整：保留证据并标记 recoverable/terminal，禁止假成功。
+
+## 13. Service、前后台与 transport loss
+
+只要处于 Connecting、CatalogLoading、QuickQuerying、DownloadAdmitting、Downloading 或 Recovering，`CameraRuntimeService` 必须与 Runtime authoritative state 同步，并在 Android 要求的时限内进入 foreground。
+
+Service 被系统停止不能只表现为 UI 卡住。Runtime 必须记录：
+
+```text
+SERVICE_STOP_REQUESTED
+SERVICE_DESTROYED
+PROCESS_RECREATED
+ACTIVE_BATCH_RECOVERED
+SESSION_FENCE_INVALIDATED
+```
+
+Transport loss 只由协议/物理层事实触发：PTP EOF、socket reset、fatal command-lane I/O、transfer mode reset terminal failure 或已证明 session terminal 的协议错误。单张图片内容损坏、decode 失败、MediaStore commit 失败不等于 transport loss。
+
+## 14. 必需诊断事件
+
+每个事件至少包含 `sessionID`、`generation`、`executionState`、`owner`、`handle`（适用时）和 elapsed time：
+
+```text
+EXECUTION_STATE_TRANSITION
+CATALOG_QUERY_STARTED / RESOLVED / INSTALLED
+CATALOG_FORMAT_COUNTS
+CATALOG_METADATA_REVISION
+MEDIA_ADMISSION_REQUESTED / GRANTED / RELEASED / REJECTED
+THUMBNAIL_VIEWPORT_CLASSIFIED
+THUMBNAIL_ENCODED_RECEIVED / DECODED_READY / FAILED
+HD_FOCUS_CHANGED / ENCODED_RECEIVED / DECODED_READY / FAILED
+DOWNLOAD_SUBMISSION_ACCEPTED / REJECTED
+DOWNLOAD_ITEM_TRANSFER_VERIFIED
+MEDIASTORE_COMMIT_STARTED / PUBLISHED / READBACK / FAILED
+QUICK_DOWNLOAD_RULE / MATCHED / NO_MATCH / ROUTED
+TRANSPORT_LOST
+SERVICE_LIFECYCLE
+```
+
+日志必须能回答：谁拥有相机、为什么某请求被允许/拒绝、相机字节是否完整、decode 是否成功、MediaStore 卡在哪一步、迟到结果为何被丢弃。
+
+## 15. TDD 与验收矩阵
+
+### 15.1 自动化测试
+
+必须先写失败测试，再实现：
+
+- sealed ExecutionState 合法/非法转换；
+- UI connection state 只来自 Runtime projection；
+- Catalog snapshot 在 metadata enrichment 时保持稳定；
+- metadata revision 不清空 Thumbnail/HD cache；
+- Thumbnail same-handle single-flight；
+- Compose 重复 viewport latest-wins；
+- HD 激活会 suspend-and-join Thumbnail；
+- Fullscreen current/next/previous priority；
+- Download admission 阻止全部新 Gallery camera request；
+- encoded success 但 decode failure 不发布 Loaded；
+- JPG/RAW/HEIF/VIDEO resolved/hinted/unknown 矩阵；
+- Manual/Quick/Recovery 共用 submission 和 Download owner；
+- Quick ephemeral result 不安装 Gallery Catalog；
+- 首次/后续/设置入口的 Quick Download 交互；
+- cancel 后按 completion policy 路由；
+- MediaStore Images/Video/Downloads collection routing；
+- commit update=0、readback size mismatch、provider exception、重启 reconcile；
+- service/process recreation recovery；
+- session/generation stale-result fence；
+- content failure 与 transport loss 分类。
+
+### 15.2 构建门禁
+
+```text
+targeted unit tests
+-> full Android unit tests
+-> assembleDebug
+-> lintDebug
+-> git diff --check
+-> APK install
+-> app launch + version verification
+```
+
+### 15.3 真实相机门禁
+
+每项必须从新安装版本采集日志：
 
 1. BLE discovery/pairing；
 2. Wi-Fi join；
 3. PTP open；
-4. Catalog total/date/format counts；
-5. JPG filter output；
-6. thumbnail success/decode；
-7. HD current/adjacent request count；
-8. manual original/compressed download；
-9. Quick Download；
-10. download 期间无新的 camera image request；
-11. cancel/recovery；
-12. disconnect/transport loss。
+4. Catalog 总数、日期范围和格式证据；
+5. JPG filter 的 input/output/unknown；
+6. Thumbnail 滚动、回滚和重复 viewport；
+7. Thumbnail 打开大图、current HD 替换和相邻预取；
+8. HD list/fullscreen 切换；
+9. Manual 原图/压缩下载；
+10. Quick Download 首次配置和后续一键执行；
+11. 下载期间相机图片请求为 0；
+12. MediaStore commit/readback；
+13. cancel、断网、恢复和重启 reconcile；
+14. 返回 Gallery/Home 的 completion routing。
 
-任何未通过真实相机日志证明的能力都必须标记为未验证。
+没有对应日志的项目明确标记“未验证”，不能写“已完成”。
 
-## 12. Implementation boundary
+## 16. 实施阶段与现有 WIP 保护
 
-本设计先不修改实现代码。用户 review 本文档并确认后，下一步编写 implementation plan，再按 TDD 实现；实现过程中保留现有 dirty WIP，不修改主工作树，不 reset/clean/stash。
+设计批准后，旧 `docs/superpowers/plans/2026-08-14-android-gallery-media-terminal-closure.md` 必须废弃并重新生成 TDD implementation plan，因为旧计划依赖独立 `CameraMediaOperationArbiter`，与本文 owner 决策冲突。
+
+推荐实施顺序：
+
+1. 保护基线、记录现有 15 个 dirty WIP 文件和测试基线；
+2. ExecutionState 与 UI 单一事实源；
+3. Catalog identity / metadata revision；
+4. GallerySession admission、Thumbnail 和 HD pipeline；
+5. encoded/decode 双阶段；
+6. unified Download submission 和 Quick Download 完整入口；
+7. MediaStore commit/reconcile；
+8. foreground service 与 recovery；
+9. 全量测试/build/lint/diff-check；
+10. 安装小米手机并执行真实相机矩阵。
+
+实施过程中：
+
+- 不得 reset、clean、stash 或覆盖当前 WIP；
+- 不修改主工作树及其 iOS dirty WIP；
+- 不从头重写现有 Android terminal branch；
+- 每项修改必须能追溯到本文目标和失败测试；
+- 未经明确授权不得 merge/push main 或上传商店。
+
+## 17. 明确非目标
+
+- 不修改已验证的动态连接主链，除非测试或日志证明它违反唯一 Runtime/ExecutionState；
+- 不按某个相机型号新增 Gallery/Download 分支；
+- 不让 Quick Download 复用 Gallery UI 状态；
+- 不为未来假设建立第二套 scheduler、manager 或抽象层；
+- 不把单测、构建、安装或模拟数据描述为真实相机成功。
