@@ -34,4 +34,7 @@ object DownloadRecoveryPolicy {
             identity.parentPathFingerprint == parent &&
             identity.captureDate == captureDate
     }
+
+    fun matchesStableIdentity(stableKey: String, identity: CameraMediaIdentity): Boolean =
+        stableMediaKey(identity) == stableKey
 }

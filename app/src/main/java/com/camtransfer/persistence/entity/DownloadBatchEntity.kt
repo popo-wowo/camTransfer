@@ -12,6 +12,7 @@ data class DownloadBatchEntity(
     @PrimaryKey val batchID: String,
     val cameraID: String,
     val origin: String,
+    val attemptKind: String = "NORMAL",
     val completionPolicy: String,
     val entitlementLeaseID: String,
     val state: String,

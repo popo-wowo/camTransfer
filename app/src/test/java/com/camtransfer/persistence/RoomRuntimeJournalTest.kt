@@ -2,7 +2,9 @@ package com.camtransfer.persistence
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.testing.MigrationTestHelper
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import java.util.UUID
@@ -12,12 +14,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class RoomRuntimeJournalTest {
+    @get:Rule
+    val migrationHelper = MigrationTestHelper(
+        InstrumentationRegistry.getInstrumentation(),
+        CamTransferDatabase::class.java,
+    )
     private lateinit var database: CamTransferDatabase
     private lateinit var journal: RuntimeJournal
 
@@ -220,6 +228,54 @@ class RoomRuntimeJournalTest {
     }
 
     @Test
+    fun attemptKindRoundTripsWithoutRenamingOriginColumn() = runBlocking {
+        val fixture = createBatchFixture().let {
+            it.copy(batch = it.batch.copy(attemptKind = "RECOVERY"))
+        }
+
+        journal.createDownloadBatch(fixture.batch, fixture.items)
+
+        val persisted = requireNotNull(journal.downloadBatch(fixture.batch.batchID))
+        assertEquals("GALLERY_MANUAL", persisted.rootOrigin)
+        assertEquals("RECOVERY", persisted.attemptKind)
+        assertEquals("lease-a", persisted.entitlementLeaseID)
+    }
+
+    @Test
+    fun migration2To3PreservesOriginAndDefaultsAttemptKind() {
+        val databaseName = "runtime-journal-migration-${UUID.randomUUID()}"
+        migrationHelper.createDatabase(databaseName, 2).apply {
+            execSQL(
+                """
+                INSERT INTO download_batch(
+                    batchID, cameraID, origin, completionPolicy, entitlementLeaseID,
+                    state, stateVersion, createdAtEpochMillis, updatedAtEpochMillis
+                ) VALUES('batch-old', 'camera-a', 'QUICK_DOWNLOAD',
+                    'DISCONNECT_AFTER_COMPLETION', 'lease-old', 'PAUSED', 0, 1, 1)
+                """.trimIndent(),
+            )
+            close()
+        }
+
+        val migrated = migrationHelper.runMigrationsAndValidate(
+            databaseName,
+            3,
+            true,
+            CamTransferDatabase.MIGRATION_2_3,
+        )
+
+        migrated.query(
+            "SELECT origin, attemptKind, entitlementLeaseID FROM download_batch WHERE batchID='batch-old'",
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("QUICK_DOWNLOAD", cursor.getString(0))
+            assertEquals("NORMAL", cursor.getString(1))
+            assertEquals("lease-old", cursor.getString(2))
+        }
+        migrated.close()
+    }
+
+    @Test
     fun staleCommitPhaseCannotOverwriteNewerExternalSideEffect() = runBlocking {
         val fixture = createBatchFixture()
         val itemID = fixture.items.single().itemID
@@ -314,7 +370,7 @@ class RoomRuntimeJournalTest {
         val batch = DownloadBatchJournalRecord(
             batchID = batchID,
             cameraID = "camera-a",
-            origin = "GALLERY_MANUAL",
+            rootOrigin = "GALLERY_MANUAL",
             completionPolicy = "KEEP_SESSION_AND_RETURN_GALLERY",
             entitlementLeaseID = "lease-a",
             state = DownloadBatchJournalState.QUEUED,

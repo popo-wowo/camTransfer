@@ -31,11 +31,93 @@ class CameraDownloadRuntime(
     private val _state = MutableStateFlow<DownloadRuntimeState>(DownloadRuntimeState.Idle)
     val state: StateFlow<DownloadRuntimeState> = _state.asStateFlow()
 
+    suspend fun preflight(submission: CameraDownloadSubmission): DownloadSubmissionAdmission {
+        val recoverable = journal.findRecoverableBatch()
+        return when (submission.attemptKind) {
+            DownloadAttemptKind.NORMAL -> if (recoverable == null) {
+                DownloadSubmissionAdmission.Accepted
+            } else {
+                DownloadSubmissionAdmission.RecoverableBatchExists(recoverable.batchID)
+            }
+            DownloadAttemptKind.RECOVERY -> {
+                val persistedBatchID = requireNotNull(submission.target.persistedBatchID)
+                require(recoverable?.batchID == persistedBatchID) {
+                    "recovery target does not match the persisted recoverable batch"
+                }
+                DownloadSubmissionAdmission.Accepted
+            }
+        }
+    }
+
+    suspend fun submit(
+        gateway: DownloadMediaGateway,
+        submission: CameraDownloadSubmission,
+        hydratedMedia: List<CameraMediaReference>,
+        sink: DownloadSink,
+        onAccepted: suspend (UUID) -> Unit = {},
+    ): UUID {
+        when (val admission = preflight(submission)) {
+            DownloadSubmissionAdmission.Accepted -> Unit
+            is DownloadSubmissionAdmission.RecoverableBatchExists -> error(
+                "recoverable download batch must be reconciled or explicitly discarded: ${admission.persistedBatchID}",
+            )
+        }
+        val target = submission.target
+        require(target is CameraDownloadTarget.CameraSessionTarget) {
+            "local commit target must use the local reconcile path"
+        }
+        require(target.fence.sessionID == gateway.identity.sessionID) {
+            "download target belongs to a stale camera session"
+        }
+        require(target.fence.generation == gateway.identity.generation) {
+            "download target belongs to a stale camera generation"
+        }
+        val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
+        return when (submission.attemptKind) {
+            DownloadAttemptKind.NORMAL -> executeWithAttempt(
+                gateway = gateway,
+                request = DownloadBatchRequest(
+                    origin = submission.rootOrigin,
+                    completionPolicy = submission.completionPolicy,
+                    entitlementLeaseID = submission.entitlementLeaseID,
+                    items = resolvedItems,
+                ),
+                attemptKind = submission.attemptKind,
+                sink = sink,
+                onAccepted = onAccepted,
+            )
+            DownloadAttemptKind.RECOVERY -> {
+                val batchID = requireNotNull(target.persistedBatchID)
+                val batch = requireNotNull(journal.downloadBatch(batchID)) {
+                    "recovery batch no longer exists: $batchID"
+                }
+                require(batch.rootOrigin == submission.rootOrigin.name) {
+                    "recovery root origin does not match persisted batch"
+                }
+                require(batch.completionPolicy == submission.completionPolicy.name) {
+                    "recovery completion policy does not match persisted batch"
+                }
+                val mediaByStableKey = submission.requests.zip(hydratedMedia).associate { (request, media) ->
+                    requireNotNull(DownloadRecoveryPolicy.stableMediaKey(request.identity)) to media
+                }
+                resume(gateway, batch, mediaByStableKey, sink, onAccepted)
+            }
+        }
+    }
+
     suspend fun execute(
         gateway: DownloadMediaGateway,
         request: DownloadBatchRequest,
         sink: DownloadSink,
         onAccepted: suspend (UUID) -> Unit = {},
+    ): UUID = executeWithAttempt(gateway, request, DownloadAttemptKind.NORMAL, sink, onAccepted)
+
+    private suspend fun executeWithAttempt(
+        gateway: DownloadMediaGateway,
+        request: DownloadBatchRequest,
+        attemptKind: DownloadAttemptKind,
+        sink: DownloadSink,
+        onAccepted: suspend (UUID) -> Unit,
     ): UUID = executionMutex.withLock {
         validateRequest(gateway, request)
         val batchID = request.batchID ?: uuidFactory()
@@ -61,7 +143,8 @@ class CameraDownloadRuntime(
             batch = DownloadBatchJournalRecord(
                 batchID = batchID,
                 cameraID = gateway.identity.cameraID,
-                origin = request.origin.name,
+                rootOrigin = request.origin.name,
+                attemptKind = attemptKind.name,
                 completionPolicy = request.completionPolicy.name,
                 entitlementLeaseID = request.entitlementLeaseID,
                 state = DownloadBatchJournalState.QUEUED,
@@ -101,9 +184,19 @@ class CameraDownloadRuntime(
                 "recoverable media is not present in the current catalog: $stableKey"
             }
             require(media.locator.sessionID == gateway.identity.sessionID) { "recovery media locator is stale" }
+            require(DownloadRecoveryPolicy.matchesStableIdentity(stableKey, media.identity)) {
+                "hydrated recovery media identity does not match persisted item: $stableKey"
+            }
             DownloadItemRequest(media, DownloadTransferMode.valueOf(record.transferMode))
         }
-        transitionBatch(batch.batchID, DownloadBatchJournalState.RECOVERING)
+        val currentBatch = requireNotNull(journal.downloadBatch(batch.batchID))
+        check(
+            journal.beginDownloadBatchRecoveryAttempt(
+                batchID = batch.batchID,
+                expectedStateVersion = currentBatch.stateVersion,
+                updatedAtEpochMillis = clock(),
+            ),
+        ) { "download batch changed while beginning recovery" }
         _state.value = DownloadRuntimeState.Queued(batch.batchID)
         onAccepted(batch.batchID)
         transitionBatch(batch.batchID, DownloadBatchJournalState.ACTIVE)
@@ -385,6 +478,29 @@ class CameraDownloadRuntime(
         }
         require(request.items.all { it.media.locator.sessionID == gateway.identity.sessionID }) {
             "download batch contains stale media locators"
+        }
+    }
+
+    private fun resolveStableRequests(
+        gateway: DownloadMediaGateway,
+        requests: List<StableCameraDownloadRequest>,
+        hydratedMedia: List<CameraMediaReference>,
+    ): List<DownloadItemRequest> {
+        require(requests.size == hydratedMedia.size) {
+            "hydrated media count does not match download submission"
+        }
+        return requests.zip(hydratedMedia).map { (request, media) ->
+            require(media.identity.cameraID == gateway.identity.cameraID) {
+                "hydrated download media belongs to another camera"
+            }
+            require(media.locator.sessionID == gateway.identity.sessionID) {
+                "hydrated download media locator is stale"
+            }
+            val requestedKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(request.identity))
+            require(DownloadRecoveryPolicy.matchesStableIdentity(requestedKey, media.identity)) {
+                "hydrated download media identity does not match submission: $requestedKey"
+            }
+            DownloadItemRequest(media, request.mode)
         }
     }
 
