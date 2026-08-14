@@ -38,6 +38,14 @@ internal object CameraConnectionRetryPolicy {
 }
 
 internal object CameraConnectionEntryPolicy {
+    fun quickDownloadCameraID(
+        clickedCameraID: String,
+        @Suppress("UNUSED_PARAMETER") selectedCameraID: String?,
+    ): String {
+        require(clickedCameraID.isNotBlank()) { "clickedCameraID must not be blank" }
+        return clickedCameraID
+    }
+
     fun shouldProbeExistingPtpBeforeBle(
         state: ConnectionState,
         hasRememberedPairing: Boolean,

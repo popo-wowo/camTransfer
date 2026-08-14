@@ -1,10 +1,22 @@
 package com.camtransfer.viewmodel
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraConnectionEntryPolicyTest {
+    @Test
+    fun quickDownloadEntryUsesClickedCameraInsteadOfCurrentSelection() {
+        assertEquals(
+            "camera-clicked",
+            CameraConnectionEntryPolicy.quickDownloadCameraID(
+                clickedCameraID = "camera-clicked",
+                selectedCameraID = "camera-selected",
+            ),
+        )
+    }
+
     @Test
     fun neverAutoProbesExistingPtpBeforeBleOnNormalConnectionEntry() {
         assertFalse(
