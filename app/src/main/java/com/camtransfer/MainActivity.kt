@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,8 @@ import androidx.lifecycle.lifecycleScope
 
 class MainActivity : ComponentActivity() {
 
+    private val runtimeViewModel by viewModels<CameraRuntimeViewModel>()
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {}
@@ -101,13 +104,23 @@ class MainActivity : ComponentActivity() {
                             onDismiss = {},
                         )
                     } else if (trialAccess.canUse) {
-                        CamTransferApp(trialDays = trialDays())
+                        CamTransferApp(runtimeVM = runtimeViewModel, trialDays = trialDays())
                     } else {
                         TrialExpiredScreen(trialAccess, trialDays = trialDays())
                     }
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runtimeViewModel.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        runtimeViewModel.setAppForeground(false)
+        super.onStop()
     }
 
     private fun requestMissingPermissions() {
@@ -150,9 +163,11 @@ class MainActivity : ComponentActivity() {
 enum class Screen { CONNECT, BROWSE, TRANSFER, QUICK_SETTINGS }
 
 @Composable
-fun CamTransferApp(trialDays: Long) {
+fun CamTransferApp(
+    runtimeVM: CameraRuntimeViewModel,
+    trialDays: Long,
+) {
     val context = LocalContext.current
-    val runtimeVM: CameraRuntimeViewModel = viewModel()
     val browseVM: BrowseViewModel = viewModel()
     val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
     val runtimeGalleryIntents by runtimeVM.galleryIntents.collectAsState()

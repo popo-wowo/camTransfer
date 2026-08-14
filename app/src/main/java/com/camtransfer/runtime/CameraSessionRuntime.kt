@@ -43,6 +43,8 @@ interface CameraSessionRuntime : Closeable {
         get() = EmptyNavigationEffectFlow
     fun requestConnectionCancellation()
     fun notifyTransportLost(networkHandle: Long)
+    suspend fun setAppForeground(isForeground: Boolean) = Unit
+    suspend fun prepareForServiceDestruction(stopCause: String) = Unit
     suspend fun acknowledgeNavigationEffect(effectID: Long) = Unit
     suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult
 }

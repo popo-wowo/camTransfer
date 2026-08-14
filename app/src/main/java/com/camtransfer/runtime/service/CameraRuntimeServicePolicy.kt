@@ -7,6 +7,8 @@ import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraSessionRuntime
 import com.camtransfer.runtime.CameraSessionState
+import com.camtransfer.runtime.CameraExecutionState
+import com.camtransfer.runtime.CameraRecoveryKind
 import java.util.UUID
 
 enum class CameraRuntimeNullIntentAction {
@@ -26,10 +28,13 @@ object CameraRuntimeServicePolicy {
         hasBoundClients: Boolean,
     ): CameraRuntimeServiceDecision {
         val connected = snapshot.session is CameraSessionState.TransportReady
+        val cameraRecovery = (snapshot.execution as? CameraExecutionState.Recovering)?.kind ==
+            CameraRecoveryKind.CAMERA_TRANSFER
         val active = snapshot.session is CameraSessionState.Connecting ||
             snapshot.session is CameraSessionState.TransportReady ||
             snapshot.session is CameraSessionState.Disconnecting ||
-            snapshot.pairing != CameraPairingState.IDLE
+            snapshot.pairing != CameraPairingState.IDLE ||
+            cameraRecovery
         return CameraRuntimeServiceDecision(
             foregroundRequired = active,
             holdWifiLock = connected,
@@ -43,10 +48,17 @@ object CameraRuntimeServicePolicy {
 }
 
 object CameraRuntimeServiceStartPolicy {
-    fun requiresStartedService(command: CameraRuntimeCommand): Boolean =
+    fun requiresCameraForegroundService(command: CameraRuntimeCommand): Boolean =
         command == CameraRuntimeCommand.PairAndConnect ||
             command == CameraRuntimeCommand.ConfirmPairingAndConnect ||
-            command is CameraRuntimeCommand.Connect
+            command is CameraRuntimeCommand.Connect ||
+            command is CameraRuntimeCommand.LoadGallery ||
+            command is CameraRuntimeCommand.StartManualDownload ||
+            command is CameraRuntimeCommand.StartQuickDownload ||
+            command is CameraRuntimeCommand.ConfirmRecovery
+
+    fun requiresStartedService(command: CameraRuntimeCommand): Boolean =
+        requiresCameraForegroundService(command)
 }
 
 object CameraRuntimeNotificationPolicy {

@@ -31,6 +31,7 @@ sealed interface CameraRuntimeEvent {
         val failure: CameraConnectionFailure,
     ) : CameraRuntimeEvent
     data class RecoveryChanged(val state: CameraRecoveryState) : CameraRuntimeEvent
+    data object RecoverySessionCleared : CameraRuntimeEvent
     data class Failed(
         val identity: CameraSessionIdentity?,
         val issueID: UUID,
@@ -143,14 +144,28 @@ object CameraRuntimeReducer {
                     firstFailure = event.failure,
                 ),
             ) else current
+        CameraRuntimeEvent.RecoverySessionCleared -> CameraRuntimeSnapshot.initial().copy(
+            recovery = current.recovery,
+            download = current.download,
+        )
         is CameraRuntimeEvent.RecoveryChanged -> current.copy(
             execution = when (val state = event.state) {
+                is CameraRecoveryState.LocalCommitRecovering ->
+                    CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.LOCAL_COMMIT)
                 is CameraRecoveryState.Reconnecting ->
                     CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
                 is CameraRecoveryState.ResolvingMedia ->
                     CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
                 is CameraRecoveryState.Resuming ->
                     CameraExecutionState.Recovering(state.batchID, CameraRecoveryKind.CAMERA_TRANSFER)
+                CameraRecoveryState.None,
+                is CameraRecoveryState.OfferAvailable,
+                is CameraRecoveryState.CameraTransferRequired,
+                is CameraRecoveryState.Discarded,
+                is CameraRecoveryState.Failed,
+                -> if (current.execution is CameraExecutionState.Recovering && current.session == CameraSessionState.Idle) {
+                    CameraExecutionState.Idle
+                } else current.execution
                 else -> current.execution
             },
             recovery = event.state,
@@ -193,7 +208,11 @@ private fun CameraRuntimeSnapshot.executionFor(state: CameraDownloadState): Came
     is CameraDownloadState.Stopping -> CameraExecutionState.Downloading(state.batchID)
     is CameraDownloadState.Recovering -> CameraExecutionState.Recovering(
         state.batchID,
-        CameraRecoveryKind.CAMERA_TRANSFER,
+        if (recovery is CameraRecoveryState.LocalCommitRecovering) {
+            CameraRecoveryKind.LOCAL_COMMIT
+        } else {
+            CameraRecoveryKind.CAMERA_TRANSFER
+        },
     )
     CameraDownloadState.Idle,
     is CameraDownloadState.Paused,

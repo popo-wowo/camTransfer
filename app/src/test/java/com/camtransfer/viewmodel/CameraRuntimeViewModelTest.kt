@@ -128,6 +128,23 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
+    fun mainActivityOwnsOneActivityScopedRuntimeViewModelAndForwardsLifecycle() {
+        val main = File("src/main/java/com/camtransfer/MainActivity.kt").readText()
+        val viewModel = File("src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt").readText()
+
+        assertTrue(main.contains("private val runtimeViewModel by viewModels<CameraRuntimeViewModel>()"))
+        assertTrue(main.contains("CamTransferApp(runtimeVM = runtimeViewModel"))
+        assertTrue(main.contains("override fun onStart()"))
+        assertTrue(main.contains("runtimeViewModel.setAppForeground(true)"))
+        assertTrue(main.contains("override fun onStop()"))
+        assertTrue(main.contains("runtimeViewModel.setAppForeground(false)"))
+        assertFalse(main.contains("val runtimeVM: CameraRuntimeViewModel = viewModel()"))
+        assertTrue(viewModel.contains("fun setAppForeground(isForeground: Boolean)"))
+        assertTrue(viewModel.contains("client.setAppForeground(isForeground)"))
+        assertFalse(viewModel.contains("DefaultCameraSessionRuntime"))
+    }
+
+    @Test
     fun quickDownloadIntegrationUsesPersistedRuleEntryPolicyAndUnifiedRuntimeCommand() {
         val source = File("src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt").readText()
 

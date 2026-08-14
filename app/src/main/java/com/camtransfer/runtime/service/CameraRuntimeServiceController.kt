@@ -9,11 +9,11 @@ class CameraRuntimeServiceController(
 ) {
     private val appContext = context.applicationContext
 
-    fun ensureStarted() {
+    fun ensureCameraForegroundStarted() {
         ContextCompat.startForegroundService(
             appContext,
             Intent(appContext, CameraRuntimeService::class.java)
-                .setAction(CameraRuntimeService.ACTION_ENSURE_STARTED),
+                .setAction(CameraRuntimeService.ACTION_ENSURE_CAMERA_FOREGROUND),
         )
     }
 
