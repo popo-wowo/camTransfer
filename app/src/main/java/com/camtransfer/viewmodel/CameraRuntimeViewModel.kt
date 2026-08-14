@@ -19,6 +19,13 @@ import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionFailure
 import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.runtime.service.CameraRuntimeClient
+import com.camtransfer.quickdownload.QuickDownloadEntryIntent
+import com.camtransfer.quickdownload.QuickDownloadEntryPolicy
+import com.camtransfer.quickdownload.QuickDownloadRule
+import com.camtransfer.quickdownload.QuickDownloadRuleState
+import com.camtransfer.quickdownload.QuickDownloadRuleStore
+import com.camtransfer.quickdownload.QuickDownloadStartRequest
+import com.camtransfer.quickdownload.QuickDownloadSubmissionAdapter
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraConnectionAction
 import com.camtransfer.service.CameraConnectionStep
@@ -320,12 +327,30 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     private val client = CameraRuntimeClient(app)
     private val pairingStore = CameraVendorPairedCameraStore(app)
     private val transferPrefs = app.getSharedPreferences("camtransfer.transfer", 0)
+    private val quickDownloadRuleStore = QuickDownloadRuleStore(app)
     private val connectionIntentAdmission = CameraConnectionIntentAdmission()
     private val disconnectIntentKeys = CameraDisconnectIntentKeys()
+    private val quickDownloadSubmissionAdapter = QuickDownloadSubmissionAdapter { request ->
+        val batchID = UUID.randomUUID()
+        client.send(
+            CameraRuntimeCommand.StartQuickDownload(
+                batchID = batchID,
+                cameraID = request.cameraID,
+                rule = request.rule.filter,
+                mode = request.rule.transferMode,
+                completionPolicy = request.rule.completionPolicy,
+            ),
+            idempotencyKey = "quick-download:$batchID",
+            payloadFingerprint = "${request.cameraID}:${request.rule}",
+        )
+    }
 
     val snapshot = client.snapshot
     val galleryPresentation = client.galleryPresentation
     val galleryIntents = client.galleryIntents
+    val navigationEffect = client.navigationEffect
+    private val _quickDownloadRuleState = MutableStateFlow(quickDownloadRuleStore.load())
+    val quickDownloadRuleState: StateFlow<QuickDownloadRuleState> = _quickDownloadRuleState.asStateFlow()
 
     private val _pairedCameras = MutableStateFlow<List<CameraVendorPairedCameraRecord>>(emptyList())
     val pairedCameras: StateFlow<List<CameraVendorPairedCameraRecord>> = _pairedCameras.asStateFlow()
@@ -408,6 +433,43 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun enterCameraAlbum() {
         submitConnect(pairWhenMissing = false)
+    }
+
+    fun quickDownloadEntry(clickedCameraID: String): QuickDownloadEntryIntent =
+        QuickDownloadEntryPolicy.action(
+            configured = quickDownloadRuleStore.load().configured,
+            clickedCameraID = CameraConnectionEntryPolicy.quickDownloadCameraID(
+                clickedCameraID = clickedCameraID,
+                selectedCameraID = _selectedCameraId.value,
+            ),
+        )
+
+    fun startSavedQuickDownload(intent: QuickDownloadEntryIntent.StartSaved) {
+        val saved = quickDownloadRuleStore.load()
+        if (!saved.configured) return
+        startQuickDownload(intent.cameraID, saved.rule)
+    }
+
+    fun saveQuickDownload(
+        intent: QuickDownloadEntryIntent,
+        rule: QuickDownloadRule,
+    ): Boolean {
+        if (!quickDownloadRuleStore.save(rule)) return false
+        _quickDownloadRuleState.value = quickDownloadRuleStore.load()
+        if (intent is QuickDownloadEntryIntent.ConfigureAndStart) {
+            startQuickDownload(intent.cameraID, rule)
+        }
+        return true
+    }
+
+    fun acknowledgeNavigationEffect(effectID: Long) {
+        viewModelScope.launch { client.acknowledgeNavigationEffect(effectID) }
+    }
+
+    private fun startQuickDownload(cameraID: String, rule: QuickDownloadRule) {
+        viewModelScope.launch {
+            quickDownloadSubmissionAdapter.submit(QuickDownloadStartRequest(cameraID, rule))
+        }
     }
 
     fun confirmCameraPairingSucceeded() {

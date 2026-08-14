@@ -20,8 +20,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class CameraRuntimeServicePolicyTest {
+    @Test
+    fun connectionPreflightUsesClickedCameraRecordInsteadOfChangedSelection() {
+        val service = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
+        val cameraService = File("src/main/java/com/camtransfer/service/CameraService.kt").readText()
+
+        assertTrue(service.contains("registrationConsistencyIssue(cameraID)"))
+        assertFalse(service.contains("selected?.cameraId != cameraID"))
+        assertTrue(cameraService.contains("pairingStore.load(cameraID)"))
+    }
 
     @Test
     fun defaultGalleryFlowsAreStableAcrossRepeatedAccess() {

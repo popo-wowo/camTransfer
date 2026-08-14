@@ -23,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.ContentScale
@@ -40,6 +41,13 @@ import com.camtransfer.ui.CamTransferTheme
 import com.camtransfer.ui.ConnectScreen
 import com.camtransfer.ui.GalleryTransferModeUiPolicy
 import com.camtransfer.ui.TransferScreen
+import com.camtransfer.ui.QuickDownloadSettingsMode
+import com.camtransfer.ui.QuickDownloadSettingsSaveAction
+import com.camtransfer.ui.QuickDownloadSettingsScreen
+import com.camtransfer.ui.MainActivityDestination
+import com.camtransfer.ui.MainActivityNavigationPolicy
+import com.camtransfer.quickdownload.QuickDownloadEntryIntent
+import com.camtransfer.runtime.CameraRuntimeNavigationEffect
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.viewmodel.BrowseViewModel
@@ -139,16 +147,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { CONNECT, BROWSE, TRANSFER }
+enum class Screen { CONNECT, BROWSE, TRANSFER, QUICK_SETTINGS }
 
 @Composable
 fun CamTransferApp(trialDays: Long) {
     val context = LocalContext.current
     val runtimeVM: CameraRuntimeViewModel = viewModel()
     val browseVM: BrowseViewModel = viewModel()
-    val runtimeSnapshot by runtimeVM.snapshot.collectAsState()
     val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
     val runtimeGalleryIntents by runtimeVM.galleryIntents.collectAsState()
+    val navigationEffect by runtimeVM.navigationEffect.collectAsState()
+    val quickDownloadRuleState by runtimeVM.quickDownloadRuleState.collectAsState()
     val pairedCameras by runtimeVM.pairedCameras.collectAsState()
     val selectedCameraID by runtimeVM.selectedCameraId.collectAsState()
     val transferItems by runtimeVM.items.collectAsState()
@@ -156,19 +165,22 @@ fun CamTransferApp(trialDays: Long) {
     val isTransferring by runtimeVM.isTransferring.collectAsState()
     val preferCompressedDownloads by runtimeVM.preferCompressedDownloads.collectAsState()
 
-    var currentScreen by remember { mutableStateOf(Screen.CONNECT) }
+    var currentScreen by rememberSaveable { mutableStateOf(Screen.CONNECT) }
+    var quickSettingsCameraID by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickSettingsSaveOnly by rememberSaveable { mutableStateOf(false) }
     var showsDisclaimer by remember { mutableStateOf(false) }
     var wiredError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(runtimeGallery, runtimeGalleryIntents) {
         browseVM.attach(runtimeGallery, runtimeGalleryIntents)
     }
-    LaunchedEffect(runtimeSnapshot.execution) {
-        currentScreen = when {
-            runtimeSnapshot.galleryReady && currentScreen == Screen.CONNECT -> Screen.BROWSE
-            runtimeSnapshot.execution is com.camtransfer.runtime.CameraExecutionState.Idle -> Screen.CONNECT
-            else -> currentScreen
+    LaunchedEffect(navigationEffect?.effectID) {
+        val effect: CameraRuntimeNavigationEffect = navigationEffect ?: return@LaunchedEffect
+        currentScreen = when (MainActivityNavigationPolicy.destinationFor(effect.destination)) {
+            MainActivityDestination.CONNECT -> Screen.CONNECT
+            MainActivityDestination.GALLERY -> Screen.BROWSE
         }
+        runtimeVM.acknowledgeNavigationEffect(effect.effectID)
     }
 
     val cameraDisplayName = pairedCameras
@@ -179,6 +191,22 @@ fun CamTransferApp(trialDays: Long) {
     when (currentScreen) {
         Screen.CONNECT -> ConnectScreen(
             viewModel = runtimeVM,
+            onQuickDownload = { cameraID ->
+                when (val intent = runtimeVM.quickDownloadEntry(cameraID)) {
+                    is QuickDownloadEntryIntent.ConfigureAndStart -> {
+                        quickSettingsCameraID = intent.cameraID
+                        quickSettingsSaveOnly = false
+                        currentScreen = Screen.QUICK_SETTINGS
+                    }
+                    is QuickDownloadEntryIntent.StartSaved -> runtimeVM.startSavedQuickDownload(intent)
+                    is QuickDownloadEntryIntent.SaveOnly -> Unit
+                }
+            },
+            onOpenQuickDownloadSettings = {
+                quickSettingsCameraID = null
+                quickSettingsSaveOnly = true
+                currentScreen = Screen.QUICK_SETTINGS
+            },
             onOpenWiredImport = {
                 wiredError = "有线导入正在迁移到统一 Runtime，当前构建不会启动旧的独立 USB Owner。"
             },
@@ -229,6 +257,28 @@ fun CamTransferApp(trialDays: Long) {
             onPauseDownloads = {
                 runtimeVM.pauseTransfers { currentScreen = Screen.BROWSE }
             },
+        )
+        Screen.QUICK_SETTINGS -> QuickDownloadSettingsScreen(
+            initialRule = quickDownloadRuleState.rule,
+            mode = if (quickSettingsSaveOnly) {
+                QuickDownloadSettingsMode.SaveOnly
+            } else {
+                QuickDownloadSettingsMode.ConfigureAndStart(requireNotNull(quickSettingsCameraID))
+            },
+            onSave = { action ->
+                val saved = when (action) {
+                    is QuickDownloadSettingsSaveAction.ConfigureAndStart -> runtimeVM.saveQuickDownload(
+                        QuickDownloadEntryIntent.ConfigureAndStart(action.cameraID),
+                        action.rule,
+                    )
+                    is QuickDownloadSettingsSaveAction.SaveOnly -> runtimeVM.saveQuickDownload(
+                        QuickDownloadEntryIntent.SaveOnly(action.rule),
+                        action.rule,
+                    )
+                }
+                if (saved) currentScreen = Screen.CONNECT
+            },
+            onCancel = { currentScreen = Screen.CONNECT },
         )
     }
 

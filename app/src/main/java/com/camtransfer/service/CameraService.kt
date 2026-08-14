@@ -66,7 +66,12 @@ class CameraService(private val context: Context) {
         pairingStore.renameLocalDisplayName(cameraId, localDisplayName)
     }
 
-    fun registrationConsistencyIssue(): CameraConnectionIssue? {
+    fun registrationConsistencyIssue(): CameraConnectionIssue? =
+        registrationConsistencyIssue(requireNotNull(pairingStore.selectedCameraId()) {
+            "selected paired camera record disappeared during connection preflight"
+        })
+
+    fun registrationConsistencyIssue(cameraID: String): CameraConnectionIssue? {
         val systemBondRead = systemBluetoothBondRead()
         val systemBonds = when (systemBondRead) {
             is CameraBluetoothRead.Available -> systemBondRead.value
@@ -80,7 +85,7 @@ class CameraService(private val context: Context) {
             }
         }
         val canReadSystemBonds = systemBondRead is CameraBluetoothRead.Available
-        val savedRegistration = pairingStore.load()
+        val savedRegistration = pairingStore.load(cameraID)
         DiagnosticLog.append(
             context,
             TAG,

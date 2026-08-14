@@ -128,6 +128,19 @@ class CameraRuntimeViewModelTest {
     }
 
     @Test
+    fun quickDownloadIntegrationUsesPersistedRuleEntryPolicyAndUnifiedRuntimeCommand() {
+        val source = File("src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt").readText()
+
+        assertTrue(source.contains("QuickDownloadRuleStore"))
+        assertTrue(source.contains("QuickDownloadEntryPolicy.action"))
+        assertTrue(source.contains("QuickDownloadSubmissionAdapter"))
+        assertTrue(source.contains("quickDownloadSubmissionAdapter.submit"))
+        assertTrue(source.contains("if (!quickDownloadRuleStore.save(rule)) return false"))
+        assertTrue(source.contains("CameraRuntimeCommand.StartQuickDownload"))
+        assertFalse(source.contains("DownloadBatchRequest"))
+    }
+
+    @Test
     fun typedFirstFailureMapsToUserFacingIssueInsteadOfNull() {
         val failure = CameraConnectionFailure(
             CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED,

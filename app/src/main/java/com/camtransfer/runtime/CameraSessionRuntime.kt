@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 private val EmptyGalleryPresentationFlow = MutableStateFlow(CameraGalleryPresentation.empty())
 private val EmptyGalleryIntentFlow = MutableStateFlow<CameraGalleryIntentGateway?>(null)
+private val EmptyNavigationEffectFlow = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
 
 sealed interface CameraRuntimeCommandResult {
     data class Completed(
@@ -38,7 +39,10 @@ interface CameraSessionRuntime : Closeable {
         get() = EmptyGalleryPresentationFlow
     val galleryIntents: StateFlow<CameraGalleryIntentGateway?>
         get() = EmptyGalleryIntentFlow
+    val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?>
+        get() = EmptyNavigationEffectFlow
     fun requestConnectionCancellation()
     fun notifyTransportLost(networkHandle: Long)
+    suspend fun acknowledgeNavigationEffect(effectID: Long) = Unit
     suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult
 }

@@ -11,6 +11,7 @@ import com.camtransfer.download.DownloadReconciliation
 import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadSinkIntent
 import com.camtransfer.download.DownloadSinkType
+import com.camtransfer.download.DownloadTerminalOutcome
 import com.camtransfer.download.DownloadTransferMode
 import com.camtransfer.gallery.CameraGalleryMode
 import com.camtransfer.download.DownloadCompletionPolicy
@@ -1139,6 +1140,44 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun cancellingQuickDownloadOverridesDisconnectPolicyAndReturnsToGallery() = runBlocking {
+        val downloadGate = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply { this.downloadGate = downloadGate }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "cancel-quick-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "cancel-quick-gallery", "all"))
+        val batchID = UUID.randomUUID()
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartQuickDownload(
+                    batchID = batchID,
+                    cameraID = "camera-a",
+                    rule = CameraMediaFilterRule(formats = setOf(CameraMediaFormat.JPG)),
+                    mode = DownloadTransferMode.ORIGINAL,
+                    completionPolicy = DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
+                ),
+                "cancel-quick-start",
+                batchID.toString(),
+            ),
+        )
+        awaitDownloadState(runtime) { it is CameraDownloadState.Active }
+
+        runtime.send(envelope(CameraRuntimeCommand.CancelDownload(batchID), "cancel-quick-stop", batchID.toString()))
+        withTimeout(2_000) { while (!runtime.snapshot.value.galleryReady) delay(1) }
+
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.TransportReady)
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertTrue(runtime.snapshot.value.download is CameraDownloadState.Cancelled)
+        runtime.close()
+    }
+
+    @Test
     fun cancelledQuickQueryRestoresPreviousGalleryAndMailboxAcceptsNextCommand() = runBlocking {
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
@@ -1324,6 +1363,30 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
         assertNull(runtime.gallerySession.value)
         assertEquals(1, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
+    fun runtimeNavigationEffectIsAcknowledgedOnceAndPublishesNextDestination() = runBlocking {
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, FakeOperations())
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "nav-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "nav-gallery", "all"))
+        val galleryEffect = requireNotNull(runtime.navigationEffect.value)
+
+        assertEquals(CameraRuntimeNavigationDestination.Gallery, galleryEffect.destination)
+        runtime.acknowledgeNavigationEffect(galleryEffect.effectID)
+        assertNull(runtime.navigationEffect.value)
+
+        runtime.send(envelope(CameraRuntimeCommand.Disconnect("nav-home"), "nav-home", "nav-home"))
+        val homeEffect = requireNotNull(runtime.navigationEffect.value)
+        assertTrue(homeEffect.effectID > galleryEffect.effectID)
+        assertEquals(CameraRuntimeNavigationDestination.Home, homeEffect.destination)
         runtime.close()
     }
 
@@ -1592,7 +1655,7 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun newManualDownloadReplacesAnOlderFailedRecoverableBatch() = runBlocking {
+    fun newManualDownloadIsRejectedWithoutDeletingOlderFailedRecoverableBatch() = runBlocking {
         val operations = FakeOperations()
         val sink = FailFirstAcquireSink()
         val runtime = DefaultCameraSessionRuntime(
@@ -1634,11 +1697,26 @@ class DefaultCameraSessionRuntimeTest {
             ),
         )
 
-        assertTrue(second is CameraRuntimeCommandResult.Completed)
-        awaitDownloadState(runtime) { it == CameraDownloadState.Completed(secondBatchID) }
-        assertNull(journal.downloadBatch(firstBatchID))
-        assertEquals(CameraDownloadState.Completed(secondBatchID), runtime.snapshot.value.download)
+        assertTrue(second is CameraRuntimeCommandResult.Failed)
+        assertEquals(firstBatchID, journal.findRecoverableBatch()?.batchID)
+        assertNull(journal.downloadBatch(secondBatchID))
+        assertTrue(runtime.snapshot.value.download is CameraDownloadState.Failed)
         runtime.close()
+    }
+
+    @Test
+    fun manualQuickAndRecoveryUseOnlyUnifiedDownloadSubmissionEntry() {
+        val source = File("src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt").readText()
+
+        assertFalse(source.contains("discardFailedRecoverableDownloadIfPresent"))
+        assertFalse(source.contains("DownloadBatchRequest("))
+        assertFalse(source.contains("downloadRuntime.execute("))
+        assertFalse(source.contains("downloadRuntime.resume("))
+        assertEquals(3, Regex("downloadRuntime\\.submit\\(").findAll(source).count())
+        assertTrue(source.contains("DownloadTerminalOutcomeRouter.route"))
+        DownloadTerminalOutcome.entries.forEach { outcome ->
+            assertTrue("missing Runtime route for $outcome", source.contains("DownloadTerminalOutcome.${outcome.name}"))
+        }
     }
 
     @Test
@@ -2046,14 +2124,14 @@ class DefaultCameraSessionRuntimeTest {
     private fun unresolvedMedia(handle: Long): CameraMediaReference = CameraMediaReference(
         identity = CameraMediaIdentity(
             cameraID = "camera-a",
-            storageIdentity = null,
+            storageIdentity = "storage-a",
             persistentObjectUID = null,
-            parentPathFingerprint = null,
+            parentPathFingerprint = "dcim/100_fuji",
             format = 0x3000,
             size = 0,
             captureDate = "20260813",
             filename = "0x%08X".format(handle),
-            strength = CameraMediaIdentityStrength.SESSION_ONLY,
+            strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
         ),
         locator = CameraMediaLocator(UUID(0, 0), 0, handle),
         metadataResolved = false,

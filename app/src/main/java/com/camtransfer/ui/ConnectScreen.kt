@@ -76,6 +76,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun ConnectScreen(
     viewModel: CameraRuntimeViewModel,
+    onQuickDownload: (String) -> Unit,
+    onOpenQuickDownloadSettings: () -> Unit,
     onOpenWiredImport: () -> Unit,
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
@@ -125,6 +127,12 @@ fun ConnectScreen(
                     showLiveGuidance = showLiveGuidance,
                     onRename = viewModel::renamePairedCamera,
                     onRemove = viewModel::forgetPairing,
+                )
+                QuickDownloadEntryPanel(
+                    cameraID = selectedCamera.cameraId,
+                    quickDownloadEnabled = state == ConnectionState.PAIRED || state == ConnectionState.CONNECTED,
+                    onQuickDownload = onQuickDownload,
+                    onOpenSettings = onOpenQuickDownloadSettings,
                 )
             }
             if (actionsBeforeGuidance) {
@@ -186,6 +194,33 @@ fun ConnectScreen(
                     onShowDisclaimer = onShowDisclaimer,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun QuickDownloadEntryPanel(
+    cameraID: String,
+    quickDownloadEnabled: Boolean,
+    onQuickDownload: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Button(
+            onClick = { onQuickDownload(cameraID) },
+            enabled = quickDownloadEnabled,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("快速下载", fontWeight = FontWeight.Black)
+        }
+        OutlinedButton(
+            onClick = onOpenSettings,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("快速下载参数", fontWeight = FontWeight.Bold)
         }
     }
 }

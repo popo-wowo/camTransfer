@@ -32,16 +32,23 @@ class CameraDownloadRuntime(
     val state: StateFlow<DownloadRuntimeState> = _state.asStateFlow()
 
     suspend fun preflight(submission: CameraDownloadSubmission): DownloadSubmissionAdmission {
+        return preflight(submission.attemptKind, submission.target.persistedBatchID)
+    }
+
+    suspend fun preflight(
+        attemptKind: DownloadAttemptKind,
+        persistedBatchID: UUID?,
+    ): DownloadSubmissionAdmission {
         val recoverable = journal.findRecoverableBatch()
-        return when (submission.attemptKind) {
+        return when (attemptKind) {
             DownloadAttemptKind.NORMAL -> if (recoverable == null) {
                 DownloadSubmissionAdmission.Accepted
             } else {
                 DownloadSubmissionAdmission.RecoverableBatchExists(recoverable.batchID)
             }
             DownloadAttemptKind.RECOVERY -> {
-                val persistedBatchID = requireNotNull(submission.target.persistedBatchID)
-                require(recoverable?.batchID == persistedBatchID) {
+                val requiredBatchID = requireNotNull(persistedBatchID)
+                require(recoverable?.batchID == requiredBatchID) {
                     "recovery target does not match the persisted recoverable batch"
                 }
                 DownloadSubmissionAdmission.Accepted
@@ -58,9 +65,8 @@ class CameraDownloadRuntime(
     ): UUID {
         when (val admission = preflight(submission)) {
             DownloadSubmissionAdmission.Accepted -> Unit
-            is DownloadSubmissionAdmission.RecoverableBatchExists -> error(
-                "recoverable download batch must be reconciled or explicitly discarded: ${admission.persistedBatchID}",
-            )
+            is DownloadSubmissionAdmission.RecoverableBatchExists ->
+                throw DownloadSubmissionAdmissionException(admission)
         }
         val target = submission.target
         require(target is CameraDownloadTarget.CameraSessionTarget) {
@@ -72,21 +78,25 @@ class CameraDownloadRuntime(
         require(target.fence.generation == gateway.identity.generation) {
             "download target belongs to a stale camera generation"
         }
-        val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
         return when (submission.attemptKind) {
-            DownloadAttemptKind.NORMAL -> executeWithAttempt(
-                gateway = gateway,
-                request = DownloadBatchRequest(
-                    origin = submission.rootOrigin,
-                    completionPolicy = submission.completionPolicy,
-                    entitlementLeaseID = submission.entitlementLeaseID,
-                    items = resolvedItems,
-                ),
-                attemptKind = submission.attemptKind,
-                sink = sink,
-                onAccepted = onAccepted,
-            )
+            DownloadAttemptKind.NORMAL -> {
+                val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
+                executeWithAttempt(
+                    gateway = gateway,
+                    request = DownloadBatchRequest(
+                        batchID = submission.submissionID,
+                        origin = submission.rootOrigin,
+                        completionPolicy = submission.completionPolicy,
+                        entitlementLeaseID = submission.entitlementLeaseID,
+                        items = resolvedItems,
+                    ),
+                    attemptKind = submission.attemptKind,
+                    sink = sink,
+                    onAccepted = onAccepted,
+                )
+            }
             DownloadAttemptKind.RECOVERY -> {
+                val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
                 val batchID = requireNotNull(target.persistedBatchID)
                 val batch = requireNotNull(journal.downloadBatch(batchID)) {
                     "recovery batch no longer exists: $batchID"
@@ -97,8 +107,15 @@ class CameraDownloadRuntime(
                 require(batch.completionPolicy == submission.completionPolicy.name) {
                     "recovery completion policy does not match persisted batch"
                 }
-                val mediaByStableKey = submission.requests.zip(hydratedMedia).associate { (request, media) ->
-                    requireNotNull(DownloadRecoveryPolicy.stableMediaKey(request.identity)) to media
+                val mediaByStableKey = journal.downloadItems(batchID).associate { record ->
+                    val stableKey = requireNotNull(record.stableMediaKey) {
+                        "session-only media cannot be recovered automatically"
+                    }
+                    val media = resolvedItems.map { it.media }.singleOrNull {
+                        DownloadRecoveryPolicy.matchesStableIdentity(stableKey, it.identity) ||
+                            DownloadRecoveryPolicy.matchesPathCandidate(stableKey, it.identity)
+                    } ?: error("recoverable media is not present in the current catalog: $stableKey")
+                    stableKey to media
                 }
                 resume(gateway, batch, mediaByStableKey, sink, onAccepted)
             }

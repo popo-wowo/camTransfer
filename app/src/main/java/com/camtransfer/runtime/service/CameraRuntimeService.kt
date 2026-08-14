@@ -56,11 +56,7 @@ class CameraRuntimeService : LifecycleService() {
             confirmPairing = cameraService::confirmPairingForRuntime,
             cancelPairing = cameraService::cancelPairingForRuntime,
             connectionPreflight = { cameraID ->
-                val issue = cameraService.registrationConsistencyIssue()
-                val selected = cameraService.rememberedPairing()
-                if (selected?.cameraId != cameraID) {
-                    throw IllegalStateException("selected paired camera record disappeared during connection")
-                }
+                val issue = cameraService.registrationConsistencyIssue(cameraID)
                 if (issue != null) throw com.camtransfer.service.CameraPairingIssueException(issue)
             },
             resetPairingAction = cameraService::resetConnectionForFreshPairing,

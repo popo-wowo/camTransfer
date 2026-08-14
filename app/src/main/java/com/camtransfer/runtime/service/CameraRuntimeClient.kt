@@ -9,6 +9,7 @@ import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeSnapshot
+import com.camtransfer.runtime.CameraRuntimeNavigationEffect
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryPresentation
 import java.util.UUID
@@ -36,12 +37,15 @@ class CameraRuntimeClient(
     val galleryPresentation: StateFlow<CameraGalleryPresentation> = _galleryPresentation.asStateFlow()
     private val _galleryIntents = MutableStateFlow<CameraGalleryIntentGateway?>(null)
     val galleryIntents: StateFlow<CameraGalleryIntentGateway?> = _galleryIntents.asStateFlow()
+    private val _navigationEffect = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
+    val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?> = _navigationEffect.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private var bound = false
     private var pendingBind: CompletableDeferred<Unit>? = null
     private var snapshotCollector: Job? = null
     private var galleryPresentationCollector: Job? = null
     private var galleryIntentCollector: Job? = null
+    private var navigationEffectCollector: Job? = null
     private var collectorGeneration = 0L
 
     private val connection = object : ServiceConnection {
@@ -53,16 +57,20 @@ class CameraRuntimeClient(
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector
             val previousGalleryIntentCollector = galleryIntentCollector
+            val previousNavigationEffectCollector = navigationEffectCollector
             previousSnapshotCollector?.cancel()
             previousGalleryPresentationCollector?.cancel()
             previousGalleryIntentCollector?.cancel()
+            previousNavigationEffectCollector?.cancel()
             snapshotCollector = null
             galleryPresentationCollector = null
             galleryIntentCollector = null
+            navigationEffectCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
                 previousGalleryPresentationCollector?.cancelAndJoin()
                 previousGalleryIntentCollector?.cancelAndJoin()
+                previousNavigationEffectCollector?.cancelAndJoin()
                 if (generation != collectorGeneration || binder !== runtimeBinder) return@launch
                 snapshotCollector = launch {
                     runtimeBinder.runtime.snapshot.collect {
@@ -79,6 +87,11 @@ class CameraRuntimeClient(
                         if (generation == collectorGeneration) _galleryIntents.value = it
                     }
                 }
+                navigationEffectCollector = launch {
+                    runtimeBinder.runtime.navigationEffect.collect {
+                        if (generation == collectorGeneration) _navigationEffect.value = it
+                    }
+                }
             }
             pendingBind?.complete(Unit)
             pendingBind = null
@@ -91,20 +104,25 @@ class CameraRuntimeClient(
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector
             val previousGalleryIntentCollector = galleryIntentCollector
+            val previousNavigationEffectCollector = navigationEffectCollector
             previousSnapshotCollector?.cancel()
             previousGalleryPresentationCollector?.cancel()
             previousGalleryIntentCollector?.cancel()
+            previousNavigationEffectCollector?.cancel()
             snapshotCollector = null
             galleryPresentationCollector = null
             galleryIntentCollector = null
+            navigationEffectCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
                 previousGalleryPresentationCollector?.cancelAndJoin()
                 previousGalleryIntentCollector?.cancelAndJoin()
+                previousNavigationEffectCollector?.cancelAndJoin()
             }
             _snapshot.value = CameraRuntimeSnapshot.initial()
             _galleryPresentation.value = CameraGalleryPresentation.empty()
             _galleryIntents.value = null
+            _navigationEffect.value = null
         }
     }
 
@@ -142,6 +160,12 @@ class CameraRuntimeClient(
         )
     }
 
+    suspend fun acknowledgeNavigationEffect(effectID: Long) {
+        bind()
+        val runtime = requireNotNull(binder).runtime
+        runtime.acknowledgeNavigationEffect(effectID)
+    }
+
     override fun close() {
         if (bound) appContext.unbindService(connection)
         bound = false
@@ -150,9 +174,11 @@ class CameraRuntimeClient(
         snapshotCollector?.cancel()
         galleryPresentationCollector?.cancel()
         galleryIntentCollector?.cancel()
+        navigationEffectCollector?.cancel()
         snapshotCollector = null
         galleryPresentationCollector = null
         galleryIntentCollector = null
+        navigationEffectCollector = null
         scope.cancel()
         controller.stopIfIdle()
     }

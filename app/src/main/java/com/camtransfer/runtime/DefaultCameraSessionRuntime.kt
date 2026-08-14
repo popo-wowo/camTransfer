@@ -4,14 +4,22 @@ import com.camtransfer.catalog.CameraCatalogRuntime
 import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.catalog.CatalogCandidateKind
 import com.camtransfer.download.CameraDownloadRuntime
+import com.camtransfer.download.CameraDownloadSubmission
+import com.camtransfer.download.CameraDownloadTarget
 import com.camtransfer.download.DownloadBatchOrigin
-import com.camtransfer.download.DownloadBatchRequest
+import com.camtransfer.download.DownloadAttemptKind
 import com.camtransfer.download.DownloadCompletionPolicy
-import com.camtransfer.download.DownloadItemRequest
 import com.camtransfer.download.DownloadRecoveryPolicy
 import com.camtransfer.download.DownloadRuntimeState
 import com.camtransfer.download.DownloadSink
 import com.camtransfer.download.DownloadStopDisposition
+import com.camtransfer.download.DownloadSubmissionAdmission
+import com.camtransfer.download.DownloadSubmissionAdmissionException
+import com.camtransfer.download.DownloadTerminalOutcome
+import com.camtransfer.download.DownloadTerminalOutcomeRouter
+import com.camtransfer.download.DownloadTerminalRoute
+import com.camtransfer.download.DownloadTransferMode
+import com.camtransfer.download.StableCameraDownloadRequest
 import com.camtransfer.gallery.CameraGallerySession
 import com.camtransfer.gallery.CameraGalleryHDPreviewFocusPolicy
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
@@ -196,6 +204,7 @@ class DefaultCameraSessionRuntime(
         data class DownloadTerminal(
             val batchID: UUID,
             val state: DownloadRuntimeState,
+            val rootOrigin: DownloadBatchOrigin,
             val completionPolicy: DownloadCompletionPolicy,
             val recovery: Boolean,
             val reloadGalleryAfterCompletion: Boolean,
@@ -212,6 +221,11 @@ class DefaultCameraSessionRuntime(
             val state: GalleryIntentState,
             val operation: GalleryIntentOperation,
             val result: CompletableDeferred<Boolean>,
+        ) : Message
+
+        data class AcknowledgeNavigation(
+            val effectID: Long,
+            val completed: CompletableDeferred<Unit>,
         ) : Message
     }
 
@@ -258,6 +272,9 @@ class DefaultCameraSessionRuntime(
     private val _galleryMode = MutableStateFlow(CameraGalleryMode.THUMBNAILS)
     private val _galleryIntents = MutableStateFlow<CameraGalleryIntentGateway?>(null)
     override val galleryIntents: StateFlow<CameraGalleryIntentGateway?> = _galleryIntents.asStateFlow()
+    private val navigationEffects = CameraRuntimeNavigationEffectStateHolder()
+    private val _navigationEffect = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
+    override val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?> = _navigationEffect.asStateFlow()
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override val galleryPresentation: StateFlow<CameraGalleryPresentation> = _gallerySession
         .flatMapLatest { gallery ->
@@ -336,6 +353,12 @@ class DefaultCameraSessionRuntime(
         )
     }
 
+    override suspend fun acknowledgeNavigationEffect(effectID: Long) {
+        val completed = CompletableDeferred<Unit>()
+        mailbox.send(Message.AcknowledgeNavigation(effectID, completed))
+        completed.await()
+    }
+
     override suspend fun cancelAndJoin(identity: CameraSessionIdentity) {
         cancelMetadataExpansion()
         activeDownloadBatchID?.let { batchID ->
@@ -375,6 +398,11 @@ class DefaultCameraSessionRuntime(
             }
             is Message.TransportLost -> handleTransportLost(message.identity, message.detail)
             is Message.GalleryIntent -> handleGalleryIntent(message)
+            is Message.AcknowledgeNavigation -> {
+                navigationEffects.acknowledge(message.effectID)
+                _navigationEffect.value = navigationEffects.pendingEffect()
+                message.completed.complete(Unit)
+            }
         }
     }
 
@@ -560,9 +588,30 @@ class DefaultCameraSessionRuntime(
                 is CameraRuntimeCommand.LoadGallery -> mutation.currentSession()?.identity?.let { session ->
                     restoreCatalogAttemptState(session)
                 }
-                is CameraRuntimeCommand.StartQuickDownload -> mutation.currentSession()?.identity?.let { session ->
-                    restoreCatalogAttemptState(session)
-                }
+                is CameraRuntimeCommand.StartQuickDownload -> routeTerminalOutcome(
+                    rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+                    completionPolicy = envelope.command.completionPolicy,
+                    outcome = if (error is DownloadSubmissionAdmissionException) {
+                        DownloadTerminalOutcome.ADMISSION_REJECTED
+                    } else {
+                        DownloadTerminalOutcome.QUERY_FAILED
+                    },
+                    batchID = envelope.command.batchID,
+                    previousGallery = catalogAttemptPrevious,
+                    reason = "quick-command-failed",
+                )
+                is CameraRuntimeCommand.StartManualDownload -> routeTerminalOutcome(
+                    rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+                    completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                    outcome = if (error is DownloadSubmissionAdmissionException) {
+                        DownloadTerminalOutcome.ADMISSION_REJECTED
+                    } else {
+                        DownloadTerminalOutcome.FAILED_TERMINAL
+                    },
+                    batchID = envelope.command.batchID,
+                    previousGallery = previousCatalogIdentity(),
+                    reason = "manual-command-failed",
+                )
                 else -> Unit
             }
             journal.completeCommand(envelope.commandID, "failed:$issueID", clock())
@@ -720,6 +769,7 @@ class DefaultCameraSessionRuntime(
             publish(CameraRuntimeEvent.CatalogValidated(session.identity, published.identity))
             publish(CameraRuntimeEvent.GalleryPublished(published.identity, session.identity.generation))
             metadataExpansionJob = preparedMetadata.start()
+            publishNavigation(CameraRuntimeNavigationDestination.Gallery)
         } catch (error: Throwable) {
             withContext(NonCancellable) {
                 preparedMetadata.cancelAndJoin()
@@ -741,7 +791,10 @@ class DefaultCameraSessionRuntime(
         command: CameraRuntimeCommand.StartManualDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
-        discardFailedRecoverableDownloadIfPresent()
+        when (val admission = downloadRuntime.preflight(DownloadAttemptKind.NORMAL, null)) {
+            DownloadSubmissionAdmission.Accepted -> Unit
+            is DownloadSubmissionAdmission.RecoverableBatchExists -> throw DownloadSubmissionAdmissionException(admission)
+        }
         cancelMetadataExpansion()
         val session = requireNotNull(mutation.currentSession()) { "camera session is not connected" }
         val gallery = requireNotNull(catalogRuntime.publishedGallery.value) { "Gallery is not published" }
@@ -768,38 +821,37 @@ class DefaultCameraSessionRuntime(
             publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
             throw error
         }
-        val request = DownloadBatchRequest(
-            batchID = command.batchID,
-            origin = DownloadBatchOrigin.GALLERY_MANUAL,
+        val submission = CameraDownloadSubmission(
+            submissionID = command.batchID,
+            rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = hydrated.map { StableCameraDownloadRequest(it.identity, command.mode) },
             completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
+            priorGalleryIdentity = gallery.identity,
             entitlementLeaseID = "manual:${command.batchID}",
-            items = hydrated.map { DownloadItemRequest(it, command.mode) },
         )
         return launchDownload(
             batchID = command.batchID,
-            completionPolicy = request.completionPolicy,
+            rootOrigin = submission.rootOrigin,
+            completionPolicy = submission.completionPolicy,
             recovery = false,
             reloadGalleryAfterCompletion = false,
             previousGallery = null,
             onFinished = { releaseDownloadAccess(session, access) },
         ) { onAccepted ->
-            downloadRuntime.execute(access.gateway, request, sink, onAccepted)
+            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
         }.toString()
-    }
-
-    private suspend fun discardFailedRecoverableDownloadIfPresent() {
-        val recoverable = journal.findRecoverableBatch() ?: return
-        if (recoverable.state == com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE) {
-            check(downloadRuntime.discard(recoverable.batchID, sink)) {
-                "failed recoverable download could not be discarded"
-            }
-        }
     }
 
     private suspend fun startQuickDownload(
         command: CameraRuntimeCommand.StartQuickDownload,
     ): String {
         check(activeDownloadJob == null) { "another download batch is active" }
+        when (val admission = downloadRuntime.preflight(DownloadAttemptKind.NORMAL, null)) {
+            DownloadSubmissionAdmission.Accepted -> Unit
+            is DownloadSubmissionAdmission.RecoverableBatchExists -> throw DownloadSubmissionAdmissionException(admission)
+        }
         cancelMetadataExpansion()
         val current = mutation.currentSession()
         if (current == null || current.identity.cameraID != command.cameraID) {
@@ -843,11 +895,13 @@ class DefaultCameraSessionRuntime(
         }
         if (selection.media.isEmpty()) {
             restoreGalleryAdmission(session)
-            routeQuickDownloadCompletion(
-                command.batchID,
-                command.completionPolicy,
-                "no-match",
-                previousGallery,
+            routeTerminalOutcome(
+                rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+                completionPolicy = command.completionPolicy,
+                outcome = DownloadTerminalOutcome.NO_MATCH,
+                batchID = command.batchID,
+                previousGallery = previousGallery,
+                reason = "no-match",
             )
             return "no-match:${command.batchID}"
         }
@@ -864,16 +918,20 @@ class DefaultCameraSessionRuntime(
             access.release()
             throw error
         }
-        val request = DownloadBatchRequest(
-            batchID = command.batchID,
-            origin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+        val submission = CameraDownloadSubmission(
+            submissionID = command.batchID,
+            rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+            attemptKind = DownloadAttemptKind.NORMAL,
+            requests = hydrated.map { StableCameraDownloadRequest(it.identity, command.mode) },
             completionPolicy = command.completionPolicy,
+            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
+            priorGalleryIdentity = previousGallery,
             entitlementLeaseID = "quick:${command.batchID}",
-            items = hydrated.map { DownloadItemRequest(it, command.mode) },
         )
         return launchDownload(
             batchID = command.batchID,
-            completionPolicy = request.completionPolicy,
+            rootOrigin = submission.rootOrigin,
+            completionPolicy = submission.completionPolicy,
             recovery = false,
             reloadGalleryAfterCompletion = false,
             previousGallery = previousGallery,
@@ -885,7 +943,7 @@ class DefaultCameraSessionRuntime(
                 }
             },
         ) { onAccepted ->
-            downloadRuntime.execute(access.gateway, request, sink, onAccepted)
+            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
         }.toString()
     }
 
@@ -963,24 +1021,41 @@ class DefaultCameraSessionRuntime(
             access.release()
             throw error
         }
-        val hydratedByKey = matchedPairs.mapNotNull { it.first.stableMediaKey }
-            .zip(hydrated)
-            .toMap()
+        val submission = CameraDownloadSubmission(
+            submissionID = batchID,
+            rootOrigin = DownloadBatchOrigin.valueOf(batch.rootOrigin),
+            attemptKind = DownloadAttemptKind.RECOVERY,
+            requests = matchedPairs.zip(hydrated).map { (pair, media) ->
+                val item = pair.first
+                StableCameraDownloadRequest(
+                    identity = media.identity,
+                    mode = DownloadTransferMode.valueOf(item.transferMode),
+                )
+            },
+            completionPolicy = completionPolicy,
+            target = CameraDownloadTarget.CameraSessionTarget(
+                fence = CameraSessionFence.from(session.identity),
+                persistedBatchID = batchID,
+            ),
+            entitlementLeaseID = batch.entitlementLeaseID,
+        )
         launchDownload(
             batchID,
+            submission.rootOrigin,
             completionPolicy,
             recovery = true,
             reloadGalleryAfterCompletion = false,
             previousGallery = null,
             onFinished = { access.release() },
         ) { onAccepted ->
-            downloadRuntime.resume(access.gateway, batch, hydratedByKey, sink, onAccepted)
+            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
         }
         return batchID.toString()
     }
 
     private suspend fun launchDownload(
         batchID: UUID,
+        rootOrigin: DownloadBatchOrigin,
         completionPolicy: DownloadCompletionPolicy,
         recovery: Boolean,
         reloadGalleryAfterCompletion: Boolean,
@@ -1004,6 +1079,7 @@ class DefaultCameraSessionRuntime(
                     Message.DownloadTerminal(
                         completedBatchID,
                         downloadRuntime.state.value,
+                        rootOrigin,
                         completionPolicy,
                         recovery,
                         reloadGalleryAfterCompletion,
@@ -1017,6 +1093,7 @@ class DefaultCameraSessionRuntime(
                         Message.DownloadTerminal(
                             batchID,
                             downloadRuntime.state.value,
+                            rootOrigin,
                             completionPolicy,
                             recovery,
                             reloadGalleryAfterCompletion,
@@ -1030,6 +1107,7 @@ class DefaultCameraSessionRuntime(
                     Message.DownloadTerminal(
                         batchID,
                         downloadRuntime.state.value,
+                        rootOrigin,
                         completionPolicy,
                         recovery,
                         reloadGalleryAfterCompletion,
@@ -1074,19 +1152,23 @@ class DefaultCameraSessionRuntime(
         publishDownloadRuntimeState(message.batchID, message.state)
         activeDownloadJob = null
         activeDownloadBatchID = null
-        if (message.state is DownloadRuntimeState.Completed) {
-            if (message.recovery) publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.None))
-            when (message.completionPolicy) {
-                DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY -> {
-                    if (message.reloadGalleryAfterCompletion || catalogRuntime.publishedGallery.value == null) {
-                        reloadGalleryRecoverably(message.batchID, message.previousGallery)
-                    } else {
-                        galleryAccess?.gateway?.let { startMetadataExpansion(it) }
-                    }
-                }
-                DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION ->
-                    disconnect(CameraRuntimeCommand.Disconnect("download-complete"))
+        val outcome = when (val state = message.state) {
+            is DownloadRuntimeState.Completed -> DownloadTerminalOutcome.COMPLETED
+            is DownloadRuntimeState.Cancelled -> DownloadTerminalOutcome.USER_CANCELLED
+            is DownloadRuntimeState.Paused -> DownloadTerminalOutcome.PAUSED
+            is DownloadRuntimeState.Failed -> if (state.recoverable) {
+                DownloadTerminalOutcome.FAILED_RECOVERABLE
+            } else {
+                DownloadTerminalOutcome.FAILED_TERMINAL
             }
+            DownloadRuntimeState.Idle,
+            is DownloadRuntimeState.Queued,
+            is DownloadRuntimeState.Active,
+            is DownloadRuntimeState.Stopping,
+            -> DownloadTerminalOutcome.SYSTEM_STOPPED
+        }
+        if (message.recovery && outcome == DownloadTerminalOutcome.COMPLETED) {
+            publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.None))
         } else if (message.recovery && message.state is DownloadRuntimeState.Failed) {
             publish(
                 CameraRuntimeEvent.RecoveryChanged(
@@ -1094,30 +1176,56 @@ class DefaultCameraSessionRuntime(
                 ),
             )
         }
-        if (message.state !is DownloadRuntimeState.Completed &&
-            message.completionPolicy == DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY
-        ) {
-            resumeMetadataExpansionIfPossible()
-        }
+        routeTerminalOutcome(
+            rootOrigin = message.rootOrigin,
+            completionPolicy = message.completionPolicy,
+            outcome = outcome,
+            batchID = message.batchID,
+            previousGallery = message.previousGallery,
+            reason = "download-${outcome.name.lowercase()}",
+            reloadGallery = message.reloadGalleryAfterCompletion,
+        )
     }
 
-    private suspend fun routeQuickDownloadCompletion(
-        batchID: UUID,
+    private suspend fun routeTerminalOutcome(
+        rootOrigin: DownloadBatchOrigin,
         completionPolicy: DownloadCompletionPolicy,
-        reason: String,
+        outcome: DownloadTerminalOutcome,
+        batchID: UUID,
         previousGallery: CameraCatalogIdentity?,
+        reason: String,
+        reloadGallery: Boolean = false,
     ) {
-        when (completionPolicy) {
-            DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY -> {
+        when (
+            DownloadTerminalOutcomeRouter.route(
+                rootOrigin = rootOrigin,
+                completionPolicy = completionPolicy,
+                outcome = outcome,
+                transportHealthy = mutation.currentSession() != null,
+            )
+        ) {
+            DownloadTerminalRoute.ReturnToGallery -> {
                 val session = mutation.currentSession()?.identity
-                if (session != null && previousGallery != null && catalogRuntime.isCurrentPublished(previousGallery)) {
+                val canReuse = session != null && previousGallery != null &&
+                    catalogRuntime.isCurrentPublished(previousGallery) && galleryAccess != null && !reloadGallery
+                if (canReuse) {
                     publish(CameraRuntimeEvent.GalleryPublished(previousGallery, session.generation))
-                } else {
+                    galleryAccess?.gateway?.let { startMetadataExpansion(it) }
+                    publishNavigation(CameraRuntimeNavigationDestination.Gallery)
+                } else if (session != null) {
                     reloadGalleryRecoverably(batchID, previousGallery, reason)
+                } else {
+                    publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
                 }
             }
-            DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION ->
-                disconnect(CameraRuntimeCommand.Disconnect("quick-download-$reason"))
+            DownloadTerminalRoute.DisconnectToHome -> {
+                if (mutation.currentSession() != null) {
+                    disconnect(CameraRuntimeCommand.Disconnect(reason))
+                } else {
+                    publishNavigation(CameraRuntimeNavigationDestination.Home)
+                }
+            }
+            DownloadTerminalRoute.PreserveRecovery -> resumeMetadataExpansionIfPossible()
         }
     }
 
@@ -1215,12 +1323,18 @@ class DefaultCameraSessionRuntime(
         val current = mutation.currentSession()?.identity
         if (current == null) {
             publish(CameraRuntimeEvent.PairingCleared)
+            publishNavigation(CameraRuntimeNavigationDestination.Home)
             return "pairing-cancelled"
         }
         publish(CameraRuntimeEvent.Disconnecting(current))
         mutation.disconnect(command.reason)
         publish(CameraRuntimeEvent.Disconnected(current))
+        publishNavigation(CameraRuntimeNavigationDestination.Home)
         return "disconnected"
+    }
+
+    private fun publishNavigation(destination: CameraRuntimeNavigationDestination) {
+        _navigationEffect.value = navigationEffects.publish(destination)
     }
 
     private suspend fun resetPairing(): String {

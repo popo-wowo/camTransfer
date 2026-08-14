@@ -99,6 +99,12 @@ sealed interface DownloadSubmissionAdmission {
     data class RecoverableBatchExists(val persistedBatchID: UUID) : DownloadSubmissionAdmission
 }
 
+class DownloadSubmissionAdmissionException(
+    val admission: DownloadSubmissionAdmission.RecoverableBatchExists,
+) : IllegalStateException(
+    "recoverable download batch must be reconciled or explicitly discarded: ${admission.persistedBatchID}",
+)
+
 enum class DownloadTerminalOutcome {
     COMPLETED,
     USER_CANCELLED,

@@ -23,6 +23,15 @@ class CameraRuntimeClientTest {
     }
 
     @Test
+    fun navigationEffectHasOneCollectorAndClientAcknowledgement() {
+        val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
+
+        assertTrue(source.contains("runtimeBinder.runtime.navigationEffect.collect"))
+        assertTrue(source.contains("runtime.acknowledgeNavigationEffect(effectID)"))
+        assertTrue(source.contains("private var navigationEffectCollector: Job?"))
+    }
+
+    @Test
     fun disconnectRequestsOutOfBandCancellationAndUsesAStableUserIntentKey() {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
         val service = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
