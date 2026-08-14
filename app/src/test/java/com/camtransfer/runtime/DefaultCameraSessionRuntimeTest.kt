@@ -85,20 +85,33 @@ class DefaultCameraSessionRuntimeTest {
     fun tearDown() = database.close()
 
     @Test
-    fun preparedMetadataOnlyAcceptsAnUnstartedLazyJob() = runBlocking {
-        val active = kotlinx.coroutines.Job()
-        val completed = kotlinx.coroutines.Job().apply { complete() }
-
-        assertTrue(runCatching { PreparedMetadataExpansion.fromLazyJob(active) }.isFailure)
-        assertTrue(runCatching { PreparedMetadataExpansion.fromLazyJob(completed) }.isFailure)
-
+    fun preparedMetadataOwnsLazyJobCreationUntilStart() = runBlocking {
+        var factoryCalls = 0
+        var externalAlias: kotlinx.coroutines.Job? = null
         var starts = 0
-        val lazy = launch(start = CoroutineStart.LAZY) { starts += 1 }
-        val prepared = PreparedMetadataExpansion.fromLazyJob(lazy)
+        val prepared = PreparedMetadataExpansion.fromLazyJobFactory {
+            factoryCalls += 1
+            launch(start = CoroutineStart.LAZY) { starts += 1 }.also { externalAlias = it }
+        }
+
+        assertEquals(0, factoryCalls)
+        assertNull(externalAlias)
         assertEquals(0, starts)
         prepared.start().join()
+        assertEquals(1, factoryCalls)
         assertEquals(1, starts)
+    }
+
+    @Test
+    fun preparedMetadataRejectsFactoryThatReturnsStartedOrCompletedJob() = runBlocking {
+        val active = kotlinx.coroutines.Job()
+        val activePrepared = PreparedMetadataExpansion.fromLazyJobFactory { active }
+        assertTrue(runCatching { activePrepared.start() }.isFailure)
         active.cancel()
+
+        val completed = kotlinx.coroutines.Job().apply { complete() }
+        val completedPrepared = PreparedMetadataExpansion.fromLazyJobFactory { completed }
+        assertTrue(runCatching { completedPrepared.start() }.isFailure)
     }
 
     @Test
@@ -667,15 +680,15 @@ class DefaultCameraSessionRuntimeTest {
                 if (metadataPreparations == 2) {
                     PreparedMetadataExpansion.testing { error("fail after catalog commit") }
                 } else {
-                    PreparedMetadataExpansion.fromLazyJob(
+                    PreparedMetadataExpansion.fromLazyJobFactory {
                         catalogRuntime.startMetadataExpansion(
                             gateway = gateway,
                             snapshot = snapshot,
                             onSnapshot = onSnapshot,
                             scope = this,
                             start = CoroutineStart.LAZY,
-                        ),
-                    )
+                        )
+                    }
                 }
             },
         )

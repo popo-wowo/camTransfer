@@ -105,6 +105,49 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
+    fun validatedResolutionMediaCannotBeMutatedThroughKotlinOrJavaListAliases() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2)))
+        }
+        val resolution = runtime.query(gateway, "all")
+
+        val kotlinMutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (resolution.media as MutableList<CameraMediaReference>).removeAt(0)
+        }.exceptionOrNull()
+        val javaMutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            java.util.Collections.reverse(resolution.media as MutableList<CameraMediaReference>)
+        }.exceptionOrNull()
+
+        assertTrue(kotlinMutation is UnsupportedOperationException)
+        assertTrue(javaMutation is UnsupportedOperationException)
+        assertEquals(listOf(1L, 2L), resolution.media.map { it.locator.objectHandle })
+    }
+
+    @Test
+    fun installationTransactionSnapshotMediaCannotBeMutatedThroughAlias() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) { query ->
+            CameraCatalogSnapshot(query.identity, listOf(media(session, 1), media(session, 2)))
+        }
+        val transaction = runtime.prepareGalleryInstallation(runtime.query(gateway, "all"))
+
+        val mutation = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (transaction.snapshot.media as MutableList<CameraMediaReference>).clear()
+        }.exceptionOrNull()
+
+        assertTrue(mutation is UnsupportedOperationException)
+        assertEquals(listOf(1L, 2L), transaction.snapshot.media.map { it.locator.objectHandle })
+    }
+
+    @Test
     fun anotherRuntimeResolutionCannotInstallWhenQueryIdentityValuesMatch() = runBlocking {
         val session = sessionIdentity()
         val queryID = UUID.randomUUID()

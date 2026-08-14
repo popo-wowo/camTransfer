@@ -79,44 +79,41 @@ internal typealias MetadataExpansionPreparer = suspend (
 ) -> PreparedMetadataExpansion
 
 internal class PreparedMetadataExpansion private constructor(
-    private val startAction: () -> Job,
-    private val cancelAction: suspend () -> Unit,
+    private val jobFactory: suspend () -> Job,
+    private val beforeStart: () -> Unit = {},
 ) {
     private var started = false
+    private var cancelled = false
+    private var job: Job? = null
 
-    fun start(): Job {
-        check(!started) { "metadata expansion already started" }
+    suspend fun start(): Job {
+        check(!started && !cancelled) { "metadata expansion is no longer startable" }
         started = true
-        return startAction()
+        beforeStart()
+        val created = jobFactory()
+        require(!created.isActive && !created.isCompleted && !created.isCancelled) {
+            "metadata expansion job factory must create a lazy unstarted job"
+        }
+        check(created.start()) { "metadata expansion job was already started" }
+        job = created
+        return created
     }
 
-    suspend fun cancelAndJoin() = cancelAction()
+    suspend fun cancelAndJoin() {
+        cancelled = true
+        job?.cancelAndJoin()
+    }
 
     companion object {
-        fun fromLazyJob(job: Job): PreparedMetadataExpansion {
-            require(!job.isActive && !job.isCompleted && !job.isCancelled) {
-                "metadata expansion job must be lazy and unstarted"
-            }
-            return PreparedMetadataExpansion(
-                startAction = {
-                    check(job.start()) { "metadata expansion job was already started" }
-                    job
-                },
-                cancelAction = { job.cancelAndJoin() },
-            )
-        }
+        fun fromLazyJobFactory(jobFactory: suspend () -> Job): PreparedMetadataExpansion =
+            PreparedMetadataExpansion(jobFactory)
 
         fun testing(onStart: () -> Unit): PreparedMetadataExpansion {
-            val job = Job()
             return PreparedMetadataExpansion(
-                startAction = {
-                    onStart()
-                    job.complete()
-                    job
+                jobFactory = {
+                    CoroutineScope(Dispatchers.Unconfined).launch(start = CoroutineStart.LAZY) { }
                 },
-                cancelAction = {
-                    job.cancelAndJoin()
-                },
+                beforeStart = onStart,
             )
         }
     }
@@ -1102,15 +1099,15 @@ class DefaultCameraSessionRuntime(
         snapshot: CameraGallerySnapshot,
         onSnapshot: (CameraGallerySnapshot) -> Unit,
     ): PreparedMetadataExpansion = metadataExpansionPreparer?.invoke(gateway, snapshot, onSnapshot)
-        ?: PreparedMetadataExpansion.fromLazyJob(
+        ?: PreparedMetadataExpansion.fromLazyJobFactory {
             catalogRuntime.startMetadataExpansion(
                 gateway = gateway,
                 snapshot = snapshot,
                 onSnapshot = onSnapshot,
                 scope = scope,
                 start = CoroutineStart.LAZY,
-            ),
-        )
+            )
+        }
 
     private suspend fun restoreGalleryAdmission(
         session: com.camtransfer.media.ActiveCameraSession,

@@ -3,9 +3,11 @@ package com.camtransfer.catalog
 import com.camtransfer.media.CameraCatalogQuery
 import com.camtransfer.media.CatalogMediaGateway
 import com.camtransfer.media.GalleryMediaGateway
+import com.camtransfer.protocol.PtpObjectFormat
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
+import java.util.Collections
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +19,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
-import com.camtransfer.protocol.PtpObjectFormat
 
 internal interface CameraCatalogInstallation {
     val snapshot: CameraGallerySnapshot
@@ -98,7 +99,7 @@ class CameraCatalogRuntime(
         val resolution = CameraCatalogResolution(
             owner = resolutionOwner,
             query = query.identity,
-            media = transportSnapshot.media.toList(),
+            media = immutableMediaSnapshot(transportSnapshot.media),
             kind = kind,
         )
         return mutex.withLock {
@@ -129,7 +130,7 @@ class CameraCatalogRuntime(
                         catalogGeneration = catalogGeneration + 1,
                         snapshotID = snapshotIDFactory(),
                     ),
-                    media = resolution.media.toList(),
+                    media = immutableMediaSnapshot(resolution.media),
                 ),
                 previous = _publishedGallery.value,
             ).also { activeInstallation = it }
@@ -326,7 +327,7 @@ class CameraCatalogRuntime(
                 }
                 val replacement = CameraGallerySnapshot(
                     identity = snapshot.identity,
-                    media = replacements.toList(),
+                    media = immutableMediaSnapshot(replacements),
                     resolvedMetadataCount = resolvedCount,
                     totalHandles = snapshot.totalHandles,
                     failedMetadataCount = failedCount,
@@ -388,6 +389,11 @@ class CameraCatalogRuntime(
             "catalog resolution was superseded before metadata hydration"
         }
     }
+
+    private fun immutableMediaSnapshot(
+        media: Collection<com.camtransfer.media.CameraMediaReference>,
+    ): List<com.camtransfer.media.CameraMediaReference> =
+        Collections.unmodifiableList(ArrayList(media))
 
     private companion object {
         const val DEFAULT_METADATA_BATCH_SIZE = 12
