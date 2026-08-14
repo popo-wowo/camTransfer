@@ -62,7 +62,8 @@ class CameraRuntimeOwnerGraphTest {
         assertFalse(runtimeService.contains("runtimeSessionFactory()"))
 
         val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
-        assertTrue(factory.contains("initialFacts = CameraCompatibilityFacts(bootstrap = true)"))
+        assertTrue(factory.contains("initialFacts = CameraCompatibilityFacts("))
+        assertTrue(factory.contains("pairingAuthorization = primitives.pairingRecord(context.expectedCameraID)"))
         assertTrue(factory.contains("CameraCompatibilityEvidenceTier.BOOTSTRAP"))
         assertTrue(factory.contains("bootstrapOnly = true"))
         assertTrue(factory.contains("CameraVendorBleProfile.LEGACY_PAIR_SERVICE"))

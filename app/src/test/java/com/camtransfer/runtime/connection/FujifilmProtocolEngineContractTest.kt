@@ -14,6 +14,7 @@ import kotlin.coroutines.coroutineContext
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,6 +23,29 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FujifilmProtocolEngineContractTest {
+    @Test
+    fun engineRejectsUnresolvedRequiredFactsBeforeCallingBackend() = runTest {
+        val backend = Proxy.newProxyInstance(
+            FujifilmProtocolEngineBackend::class.java.classLoader,
+            arrayOf(FujifilmProtocolEngineBackend::class.java),
+        ) { _, method, _ ->
+            throw AssertionError("backend must not run: ${method.name}")
+        } as FujifilmProtocolEngineBackend
+        val engine = DefaultFujifilmProtocolEngine(backend)
+
+        val failure = runCatching {
+            engine.discover(
+                testAttempt(
+                    requiredFacts = setOf(CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY),
+                    facts = CameraCompatibilityFacts(modelName = "X-T5"),
+                ),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalArgumentException)
+        assertTrue(failure?.message.orEmpty().contains("COMPATIBILITY_FAMILY"))
+    }
+
     @Test
     fun engineExposesOnlyOneAttemptConnectionMethodsAndNoCatalogMethod() {
         val names = FujifilmProtocolEngine::class.java.declaredMethods.map { it.name }.toSet()
@@ -324,7 +348,10 @@ class FujifilmProtocolEngineContractTest {
         assertFalse(fields.any { it.contains("fenceTransform", ignoreCase = true) })
     }
 
-    private fun testAttempt(): FujifilmConnectionAttempt {
+    private fun testAttempt(
+        requiredFacts: Set<CameraRequiredCompatibilityFact> = emptySet(),
+        facts: CameraCompatibilityFacts = CameraCompatibilityFacts(),
+    ): FujifilmConnectionAttempt {
         val identity = com.camtransfer.runtime.CameraSessionIdentity(
             UUID.fromString("00000000-0000-0000-0000-000000000222"),
             "camera-a",
@@ -343,12 +370,12 @@ class FujifilmProtocolEngineContractTest {
                         family = CameraCompatibilityFamily.RED,
                         supportStatus = CameraSupportStatus.VERIFIED,
                         provenance = CameraRuleProvenance("test", "thread-safe"),
-                        strategies = CameraConnectionStrategies.baseline(),
+                        strategies = CameraConnectionStrategies.baseline(requiredFacts),
                     ),
                 ),
             ),
         ).plan
-        return FujifilmConnectionAttempt(identity, CameraCompatibilityFacts(), plan)
+        return FujifilmConnectionAttempt(identity, facts, plan)
     }
 
     private data class TestConnectionResource(

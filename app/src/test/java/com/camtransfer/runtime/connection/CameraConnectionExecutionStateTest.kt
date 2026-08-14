@@ -382,6 +382,7 @@ class CameraConnectionExecutionStateTest {
         galleryBootstrapStrategy = GalleryBootstrapStrategyID("bootstrap"),
         initialCatalogStrategy = InitialCatalogStrategyID("catalog"),
         retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+        requiredFacts = emptySet(),
         matchedRuleId = matchedRuleId,
     )
 }
@@ -394,5 +395,6 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrapStrategy,
     initialCatalogStrategy,
     retryPolicy,
+    requiredFacts,
     bleEndpointStrategies,
 )

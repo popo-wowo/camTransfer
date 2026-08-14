@@ -350,6 +350,7 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrap = galleryBootstrapStrategy,
     initialCatalog = initialCatalogStrategy,
     retryPolicy = retryPolicy,
+    requiredFacts = requiredFacts,
     bleEndpointStrategies = bleEndpointStrategies,
 )
 
@@ -360,6 +361,11 @@ private fun allowedPtpInitStrategies(strategy: PtpInitStrategyID): Set<PtpInitSt
 private fun CameraCompatibilityFacts.mergeMonotonically(
     newer: CameraCompatibilityFacts,
 ): CameraCompatibilityFacts = CameraCompatibilityFacts(
+    pairingAuthorization = mergeFact(
+        "pairing authorization",
+        pairingAuthorization,
+        newer.pairingAuthorization,
+    ),
     compatibilityFamily = mergeFact("compatibility family", compatibilityFamily, newer.compatibilityFamily),
     modelName = mergeFact("model", modelName, newer.modelName),
     firmwareVersion = mergeFact("firmware", firmwareVersion, newer.firmwareVersion),

@@ -785,11 +785,15 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                             is DirectDeviceHandle -> handshake.performHandshake(
                                 endpoint.device,
                                 autoConnect = true,
-                                mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                                mode = CameraVendorBleHandshakeMode.forRememberedGallery(
+                                    attempt.facts.pairingAuthorization,
+                                ),
                             )
                             is DiscoveredScanHandle -> handshake.performHandshake(
                                 endpoint.result,
-                                mode = CameraVendorBleHandshakeMode.RememberedGallery,
+                                mode = CameraVendorBleHandshakeMode.forRememberedGallery(
+                                    attempt.facts.pairingAuthorization,
+                                ),
                             )
                             else -> error("unsupported BLE endpoint handle")
                         }
@@ -1057,6 +1061,7 @@ internal class DefaultFujifilmProtocolEngine(
     private val backend: FujifilmProtocolEngineBackend,
 ) : FujifilmProtocolEngine {
     override suspend fun discover(attempt: FujifilmConnectionAttempt): DiscoveredEndpoint {
+        requireResolvedFacts(attempt)
         val result = backend.discover(attempt)
         return DiscoveredEndpoint(
             attempt.fence(),
@@ -1233,7 +1238,18 @@ internal class DefaultFujifilmProtocolEngine(
         block: suspend () -> T,
     ): T {
         input.fence.requireInputFor(attempt.expectedIdentity)
+        requireResolvedFacts(attempt)
         return block()
+    }
+
+    private fun requireResolvedFacts(attempt: FujifilmConnectionAttempt) {
+        val unresolved = CameraConnectionPlanResolver.unresolvedRequiredFacts(
+            attempt.facts,
+            attempt.plan.requiredFacts,
+        )
+        require(unresolved.isEmpty()) {
+            "connection plan requires unresolved compatibility facts: ${unresolved.joinToString()}"
+        }
     }
 
     private fun revision(attempt: FujifilmConnectionAttempt) = attempt.plan.revision

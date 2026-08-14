@@ -177,6 +177,7 @@ class CameraConnectionOrchestratorTest {
         )) {
             for (missing in required) {
                 val engine = ScriptedEngine(
+                    gattCompatibilityFamily = CameraCompatibilityFamily.LEGACY,
                     gattServices = setOf(pairingService),
                     gattCharacteristics = required - missing,
                 )
@@ -185,7 +186,10 @@ class CameraConnectionOrchestratorTest {
                     connectionSessionID = UUID.randomUUID(),
                     generation = 1,
                     isCurrent = { true },
-                    initialFacts = CameraCompatibilityFacts(bootstrap = true),
+                    initialFacts = CameraCompatibilityFacts(
+                        bootstrap = true,
+                        pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                    ),
                     registry = productionCompatibilityRegistry(),
                     engine = engine,
                     timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
@@ -721,6 +725,7 @@ class CameraConnectionOrchestratorTest {
     fun productionPlanRetriesWifiBarrierWithoutRepeatingBleActivation() = runTest {
         val engine = ScriptedEngine(
             failOnceAt = "joinCameraWifi",
+            gattCompatibilityFamily = CameraCompatibilityFamily.LEGACY,
             gattServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
             gattCharacteristics = setOf(
                 CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
@@ -736,7 +741,10 @@ class CameraConnectionOrchestratorTest {
             connectionSessionID = identity,
             generation = 1,
             isCurrent = { true },
-            initialFacts = CameraCompatibilityFacts(bootstrap = true),
+            initialFacts = CameraCompatibilityFacts(
+                bootstrap = true,
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+            ),
             registry = productionCompatibilityRegistry(),
             engine = engine,
             timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
@@ -771,7 +779,10 @@ class CameraConnectionOrchestratorTest {
             connectionSessionID = UUID.fromString("00000000-0000-0000-0000-000000000100"),
             generation = 7,
             isCurrent = { true },
-            initialFacts = CameraCompatibilityFacts(bootstrap = true),
+            initialFacts = CameraCompatibilityFacts(
+                bootstrap = true,
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+            ),
             registry = productionCompatibilityRegistry(wifiAttemptTimeoutMillis = 45_000L),
             engine = engine,
             timeoutPolicy = CameraConnectionTimeoutPolicy(1_000),
@@ -956,9 +967,9 @@ class CameraConnectionOrchestratorTest {
         useBaselineRetryPolicy: Boolean = false,
         retryPolicy: CameraConnectionRetryPolicy? = null,
     ): CameraCompatibilityRegistry {
-        val strategies = if (retryPolicy != null) CameraConnectionStrategies.baseline().copy(retryPolicy = retryPolicy)
-        else if (useBaselineRetryPolicy) CameraConnectionStrategies.baseline() else {
-            CameraConnectionStrategies.baseline().copy(
+        val strategies = if (retryPolicy != null) CameraConnectionStrategies.baseline(emptySet()).copy(retryPolicy = retryPolicy)
+        else if (useBaselineRetryPolicy) CameraConnectionStrategies.baseline(emptySet()) else {
+            CameraConnectionStrategies.baseline(emptySet()).copy(
                 retryPolicy = CameraConnectionRetryPolicy(retryAttempts, retryBackoffMillis),
             )
         }

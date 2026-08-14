@@ -778,6 +778,7 @@ class CameraConnectionOrchestrator(
     }
 
     private fun copyFacts(
+        pairingAuthorization: CameraPairingAuthorizationFact? = executionState.facts.pairingAuthorization,
         compatibilityFamily: CameraCompatibilityFamily? = executionState.facts.compatibilityFamily,
         modelName: String? = executionState.facts.modelName,
         firmwareVersion: String? = executionState.facts.firmwareVersion,
@@ -789,6 +790,7 @@ class CameraConnectionOrchestrator(
         functionEvidence: CameraFunctionEvidence? = executionState.facts.functionEvidence,
     ) = CameraCompatibilityFacts(
         bootstrap = false,
+        pairingAuthorization = pairingAuthorization,
         compatibilityFamily = compatibilityFamily,
         modelName = modelName,
         firmwareVersion = firmwareVersion,

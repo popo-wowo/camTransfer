@@ -121,8 +121,81 @@ class CameraConnectionPlanResolverTest {
     }
 
     @Test
+    fun requiredFamilyGattAndPtpFactsFailClosedInsteadOfUsingGenericStrategy() {
+        val requiredFacts = setOf(
+            CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY,
+            CameraRequiredCompatibilityFact.GATT_CAPABILITIES,
+            CameraRequiredCompatibilityFact.PTP_INIT,
+        )
+        val generic = CameraCompatibilityRule(
+            id = "generic",
+            evidenceTier = CameraCompatibilityEvidenceTier.BOOTSTRAP,
+            bootstrapOnly = true,
+            requiredDiscoveredServices = setOf(service),
+            requiredDiscoveredCharacteristics = setOf(characteristic),
+            successfulInit = CameraPtpInitEvidence(
+                PtpInitStrategyID.VERIFIED_LEGACY_CLIENT_IP,
+                CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+            ),
+            operationTransport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+            supportStatus = CameraSupportStatus.EXPERIMENTAL,
+            provenance = CameraRuleProvenance("test", "generic-required-facts"),
+            strategies = CameraConnectionStrategies.baseline(requiredFacts),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(
+            CameraCompatibilityFacts(bootstrap = true, modelName = "X-T5"),
+            CameraCompatibilityRegistry(1, 12, listOf(generic)),
+        )
+
+        assertEquals(CameraSupportStatus.UNSUPPORTED, decision.plan.supportStatus)
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.COMPATIBILITY_FAMILY))
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES))
+        assertTrue(decision.unresolvedFacts.contains(CameraUnresolvedFact.TYPED_WIRE_EVIDENCE))
+    }
+
+    @Test
+    fun resolvedRequiredFactsAreCopiedToExecutablePlan() {
+        val requiredFacts = setOf(
+            CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY,
+            CameraRequiredCompatibilityFact.GATT_CAPABILITIES,
+            CameraRequiredCompatibilityFact.PTP_INIT,
+        )
+        val init = CameraPtpInitEvidence(
+            PtpInitStrategyID.VERIFIED_LEGACY_CLIENT_IP,
+            CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+        )
+        val rule = CameraCompatibilityRule(
+            id = "generic-wire",
+            evidenceTier = CameraCompatibilityEvidenceTier.TYPED_WIRE_EVIDENCE,
+            requiredDiscoveredServices = setOf(service),
+            requiredDiscoveredCharacteristics = setOf(characteristic),
+            successfulInit = init,
+            operationTransport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+            supportStatus = CameraSupportStatus.EXPERIMENTAL,
+            provenance = CameraRuleProvenance("test", "resolved-required-facts"),
+            strategies = CameraConnectionStrategies.baseline(requiredFacts),
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(
+            CameraCompatibilityFacts(
+                compatibilityFamily = CameraCompatibilityFamily.RED,
+                modelName = "unknown-future-model",
+                discoveredServices = setOf(service),
+                discoveredCharacteristics = setOf(characteristic),
+                successfulInit = init,
+                operationTransport = CameraPtpTransport.CAMERA_VENDOR_LEGACY,
+            ),
+            CameraCompatibilityRegistry(1, 13, listOf(rule)),
+        )
+
+        assertEquals(CameraSupportStatus.EXPERIMENTAL, decision.plan.supportStatus)
+        assertEquals(requiredFacts, decision.plan.requiredFacts)
+    }
+
+    @Test
     fun resolverCannotProduceSupportedPlanWithUnsupportedStrategyOrRetry() {
-        val invalidStrategies = CameraConnectionStrategies.baseline().copy(
+        val invalidStrategies = CameraConnectionStrategies.baseline(emptySet()).copy(
             ptpInit = PtpInitStrategyID.UNSUPPORTED,
         )
 
@@ -143,7 +216,7 @@ class CameraConnectionPlanResolverTest {
                 family = CameraCompatibilityFamily.RED,
                 supportStatus = CameraSupportStatus.VERIFIED,
                 provenance = CameraRuleProvenance("test", "invalid-retry"),
-                strategies = CameraConnectionStrategies.baseline().copy(
+                strategies = CameraConnectionStrategies.baseline(emptySet()).copy(
                     retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
                 ),
             )
@@ -250,6 +323,7 @@ class CameraConnectionPlanResolverTest {
             galleryBootstrap = GalleryBootstrapStrategyID(strategy),
             initialCatalog = InitialCatalogStrategyID(strategy),
             retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+            requiredFacts = emptySet(),
         ),
     )
 }
