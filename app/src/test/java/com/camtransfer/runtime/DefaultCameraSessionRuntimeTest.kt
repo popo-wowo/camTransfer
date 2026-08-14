@@ -1919,6 +1919,7 @@ class DefaultCameraSessionRuntimeTest {
             catalogMedia = listOf(unresolvedMedia(1), unresolvedMedia(2))
             objectInfoGate = CompletableDeferred()
             objectInfoStarted = metadataStarted
+            thumbnailGate = CompletableDeferred()
             thumbnailStarted = CompletableDeferred()
             previewStarted = CompletableDeferred()
         }
@@ -2068,34 +2069,39 @@ class DefaultCameraSessionRuntimeTest {
 
         send(CameraRuntimeCommand.Connect("camera-a"), "atomic-connect")
         send(CameraRuntimeCommand.LoadGallery("all"), "atomic-gallery")
-        val gateway = requireNotNull(runtime.galleryIntents.value)
-        val batchID = UUID.randomUUID()
-        val download = async(start = CoroutineStart.UNDISPATCHED) {
-            runtime.send(
-                envelope(
-                    CameraRuntimeCommand.StartManualDownload(
-                        batchID,
-                        listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
-                        DownloadTransferMode.ORIGINAL,
+        try {
+            val gateway = requireNotNull(runtime.galleryIntents.value)
+            val batchID = UUID.randomUUID()
+            val download = async(start = CoroutineStart.UNDISPATCHED) {
+                runtime.send(
+                    envelope(
+                        CameraRuntimeCommand.StartManualDownload(
+                            batchID,
+                            listOf(CameraRuntimeMediaKey.forMedia(operations.media)),
+                            DownloadTransferMode.ORIGINAL,
+                        ),
+                        "atomic-download",
+                        batchID.toString(),
                     ),
-                    "atomic-download",
-                    batchID.toString(),
-                ),
+                )
+            }
+            val viewport = async(start = CoroutineStart.UNDISPATCHED) {
+                gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 1L)
+            }
+
+            advanceUntilIdle()
+
+            assertTrue(download.await() is CameraRuntimeCommandResult.Completed)
+            assertFalse(viewport.await())
+            assertTrue(runtime.snapshot.value.execution is CameraExecutionState.Downloading)
+            assertTrue(
+                send(CameraRuntimeCommand.PauseDownload(batchID), "atomic-pause") is
+                    CameraRuntimeCommandResult.Completed,
             )
+            assertEquals(CameraDownloadState.Paused(batchID), runtime.snapshot.value.download)
+        } finally {
+            runtime.close()
         }
-        val viewport = async(start = CoroutineStart.UNDISPATCHED) {
-            gateway.submitViewport(listOf(operations.media.locator.objectHandle), revision = 1L)
-        }
-
-        advanceUntilIdle()
-
-        assertTrue(download.await() is CameraRuntimeCommandResult.Completed)
-        assertFalse(viewport.await())
-        assertTrue(runtime.snapshot.value.execution is CameraExecutionState.Downloading)
-        downloadGate.complete(Unit)
-        advanceUntilIdle()
-        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
-        runtime.close()
     }
 
     @Test
