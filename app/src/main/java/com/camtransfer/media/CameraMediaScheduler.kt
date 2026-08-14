@@ -151,6 +151,28 @@ internal class CameraMediaScheduler(
         }
     }
 
+    fun admittedCatalogGateway(lease: CameraMediaLease): CatalogMediaGateway = object : CatalogMediaGateway {
+        override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
+        override val capabilities: CameraMediaCapabilities = this@CameraMediaScheduler.capabilities
+
+        override suspend fun queryCatalog(query: CameraCatalogQuery): CameraCatalogSnapshot {
+            require(query.identity.cameraID == identity.cameraID)
+            require(query.identity.sessionID == identity.sessionID)
+            arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.CATALOG_REPLACEMENT))
+            return runPhysicalCommand(
+                operation = CameraMediaCommandOperation.QUERY_CATALOG,
+                priority = CameraMediaCommandPriority.CATALOG_MUTATION_EXCLUSIVE,
+            ) { context ->
+                arbiter.requireValid(lease, setOf(CameraMediaAdmissionKind.CATALOG_REPLACEMENT))
+                operations.queryCatalog(context, query).also { snapshot ->
+                    check(snapshot.identity == query.identity) {
+                        "transport changed the CatalogRuntime-owned query identity"
+                    }
+                }
+            }
+        }
+    }
+
     fun admittedDownloadGateway(lease: CameraMediaLease): DownloadMediaGateway = object : DownloadMediaGateway {
         override val identity: CameraSessionIdentity = this@CameraMediaScheduler.identity
         override val capabilities: CameraMediaCapabilities = this@CameraMediaScheduler.capabilities

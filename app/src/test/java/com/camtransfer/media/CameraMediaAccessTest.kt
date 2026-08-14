@@ -1,5 +1,6 @@
 package com.camtransfer.media
 
+import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
 import java.util.UUID
@@ -9,6 +10,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraMediaAccessTest {
+
+    @Test
+    fun catalogReplacementUsesExclusiveCapabilityAfterGalleryChildrenJoin() = runBlocking {
+        val operations = RecordingOperations()
+        val session = ActiveCameraSession.create(
+            identity = identity(),
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = operations,
+        )
+        val gallery = session.acquireGalleryAccess("thumbnail")
+        val catalog = session.acquireCatalogReplacementAccess("catalog-refresh") {
+            gallery.release()
+        }
+
+        catalog.gateway.queryCatalog(
+            CameraCatalogQuery(
+                CameraCatalogIdentity(
+                    cameraID = session.identity.cameraID,
+                    sessionID = session.identity.sessionID,
+                    catalogGeneration = 1,
+                    snapshotID = UUID.randomUUID(),
+                    queryFingerprint = "all",
+                ),
+            ),
+        )
+
+        assertEquals(listOf("catalog"), operations.calls)
+        catalog.release()
+    }
 
     @Test
     fun revokedGalleryCapabilityCannotReachPhysicalTransport() = runBlocking {
@@ -37,7 +67,10 @@ class CameraMediaAccessTest {
         override suspend fun queryCatalog(
             context: CameraCommandContext,
             query: CameraCatalogQuery,
-        ) = CameraCatalogSnapshot(query.identity, emptyList())
+        ): CameraCatalogSnapshot {
+            calls += "catalog"
+            return CameraCatalogSnapshot(query.identity, emptyList())
+        }
 
         override suspend fun readObjectInfo(
             context: CameraCommandContext,

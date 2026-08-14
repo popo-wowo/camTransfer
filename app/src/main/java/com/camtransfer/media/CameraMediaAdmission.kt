@@ -69,6 +69,25 @@ internal class CameraMediaOperationArbiter(
     suspend fun acquireDownloadExclusive(
         ownerID: String,
         suspendAndJoin: suspend () -> Unit,
+    ): CameraMediaLease = acquireExclusive(
+        kind = CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE,
+        ownerID = ownerID,
+        suspendAndJoin = suspendAndJoin,
+    )
+
+    suspend fun acquireCatalogReplacement(
+        ownerID: String,
+        suspendAndJoin: suspend () -> Unit,
+    ): CameraMediaLease = acquireExclusive(
+        kind = CameraMediaAdmissionKind.CATALOG_REPLACEMENT,
+        ownerID = ownerID,
+        suspendAndJoin = suspendAndJoin,
+    )
+
+    private suspend fun acquireExclusive(
+        kind: CameraMediaAdmissionKind,
+        ownerID: String,
+        suspendAndJoin: suspend () -> Unit,
     ): CameraMediaLease {
         mutex.withLock {
             checkOpen()
@@ -78,7 +97,7 @@ internal class CameraMediaOperationArbiter(
             revision += 1
             activeLeases.clear()
             _state.value = CameraMediaAdmissionState.PendingExclusive(
-                kind = CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE,
+                kind = kind,
                 ownerID = ownerID,
             )
         }
@@ -89,7 +108,7 @@ internal class CameraMediaOperationArbiter(
                 check(_state.value is CameraMediaAdmissionState.PendingExclusive) {
                     "download admission was superseded"
                 }
-                issue(CameraMediaAdmissionKind.DOWNLOAD_EXCLUSIVE, ownerID)
+                issue(kind, ownerID)
             }
         } catch (error: Throwable) {
             mutex.withLock {

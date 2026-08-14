@@ -51,6 +51,18 @@ class ActiveCameraSession private constructor(
         )
     }
 
+    internal suspend fun acquireCatalogReplacementAccess(
+        ownerID: String,
+        suspendAndJoin: suspend () -> Unit,
+    ): CameraMediaAccess<CatalogMediaGateway> {
+        val lease = arbiter.acquireCatalogReplacement(ownerID, suspendAndJoin)
+        return DefaultCameraMediaAccess(
+            gateway = scheduler.admittedCatalogGateway(lease),
+            admission = lease.kind,
+            releaseAction = { arbiter.release(lease) },
+        )
+    }
+
     suspend fun close(reason: String): PhysicalCleanupOutcome = closeMutex.withLock {
         val terminal = closeResult ?: runCatching {
             withContext(NonCancellable) {
