@@ -3,6 +3,12 @@ package com.camtransfer.service
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.protocol.PtpObjectFormat
+import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
+import com.camtransfer.runtime.telemetry.CameraRuntimeEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -10,6 +16,66 @@ import org.junit.Test
 import java.util.Date
 
 class DiagnosticLogTest {
+    @Test
+    fun runtimeRenderKeepsSchemaButRejectsRawThrowableData() {
+        val event = CameraRuntimeLogEvent.runtime(
+            event = CameraRuntimeEvent.TRANSPORT_LOST,
+            context = CameraRuntimeTelemetryContext(
+                sessionID = CameraRuntimeCorrelationID.of("session-1"),
+                generation = 9,
+                executionState = CameraRuntimeExecutionState.FAILED,
+            ),
+            outcome = CameraRuntimeOutcome.FAILED,
+        )
+        val throwable = IllegalStateException(
+            "password=wifi-secret at /Users/alice/camera/DCIM/DSCF0001.JPG"
+        )
+
+        val rendered = DiagnosticRuntimeLogPolicy.render(event, throwable)
+
+        assertTrue(rendered.contains("event=TRANSPORT_LOST"))
+        assertTrue(rendered.contains("owner=RUNTIME"))
+        assertTrue(rendered.contains("errorType=IllegalStateException"))
+        assertFalse(rendered.contains("wifi-secret"))
+        assertFalse(rendered.contains("/Users/alice"))
+        assertFalse(rendered.contains("DSCF0001.JPG"))
+        assertFalse(rendered.contains("at com."))
+    }
+
+    @Test
+    fun redactsWifiBlePathAndRawStackSecrets() {
+        val raw = """
+            wifiPassword=wifi-secret psk=12345678 preSharedKey=camera-network-key
+            blePayload=001122AABB pairingSecret=ble-secret ltk=ABCDEF012345
+            cache=/data/user/0/com.camtransfer/cache/DCIM/DSCF0001.JPG
+            host=/Users/alice/Library/Caches/camtransfer/private.bin
+            java.lang.IllegalStateException: password=stack-secret
+                at com.camtransfer.runtime.Owner.run(Owner.kt:42)
+                at java.base/java.lang.Thread.run(Thread.java:840)
+        """.trimIndent()
+
+        val redacted = DiagnosticLogRedactor.redacted(raw)
+
+        listOf(
+            "wifi-secret",
+            "12345678",
+            "camera-network-key",
+            "001122AABB",
+            "ble-secret",
+            "ABCDEF012345",
+            "/data/user/0",
+            "/Users/alice",
+            "DSCF0001.JPG",
+            "Owner.kt:42",
+            "Thread.java:840",
+            "stack-secret",
+        ).forEach { secret -> assertFalse("leaked $secret", redacted.contains(secret)) }
+        assertTrue(redacted, redacted.contains("wifiPassword=[redacted]"))
+        assertTrue(redacted, redacted.contains("blePayload=[redacted]"))
+        assertTrue(redacted.contains("[redacted-path]"))
+        assertTrue(redacted.contains("[redacted-stack]"))
+    }
+
     @Test
     fun redactsWifiPasswordsAndPassphrases() {
         val raw = """
@@ -131,7 +197,7 @@ class DiagnosticLogTest {
     }
 
     @Test
-    fun crashEntryIncludesThreadAndRedactedStackTrace() {
+    fun crashEntryIncludesOnlySafeThrowableTypeWithoutMessageOrStack() {
         val throwable = IllegalStateException("failed filename=DSCF0001.JPG ssid=CAMERA-1234")
 
         val entry = DiagnosticCrashLogPolicy.entry(
@@ -140,11 +206,13 @@ class DiagnosticLogTest {
         )
 
         assertTrue(entry.contains("Uncaught crash thread=main"))
-        assertTrue(entry.contains("IllegalStateException"))
-        assertTrue(entry.contains("filename=[redacted]"))
-        assertTrue(entry.contains("ssid=[redacted]"))
+        assertTrue(entry.contains("errorType=IllegalStateException"))
+        assertFalse(entry.contains("filename="))
+        assertFalse(entry.contains("ssid="))
         assertFalse(entry.contains("DSCF0001.JPG"))
         assertFalse(entry.contains("CAMERA-1234"))
+        assertFalse(entry.contains(" at "))
+        assertFalse(entry.contains("\n\tat"))
     }
 
     @Test
