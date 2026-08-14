@@ -1,628 +1,675 @@
-# Android Gallery Media Terminal Closure Implementation Plan
+# Android Gallery Media Terminal Closure TDD Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 将 Android Catalog、筛选、缩略图、高清预览、普通下载、Quick Download 和恢复下载收口到一个动态、可证明、全局相机权限唯一的终态媒体架构。
+**Goal:** 将 Android Gallery、Thumbnail、HD Preview、Manual/Quick/Recovery Download、MediaStore 与 Service recovery 收口到一个 `CameraSessionRuntime`、一个 authoritative `CameraExecutionState` 和一个 Prepared Session 后的物理 CommandLane。
 
-**Architecture:** 保留现有 `CameraSessionRuntime`、`CameraCatalogRuntime`、`CameraMediaScheduler` 和 `CameraDownloadRuntime`，在 `ActiveCameraSession` 内增加显式 session-scoped admission lease，由 Scheduler 校验 lease 后进入唯一 PTP lane。Gallery 新增 Runtime-owned Thumbnail/HD pipelines；所有下载入口通过同一个 exclusive admission、targeted identity hydration、transfer-mode coordinator 和 MIME-aware sink。
+**Architecture:** 保留现有 session-local `CameraMediaOperationArbiter` 作为 Runtime 下属 lease mechanism；分离 Catalog query identity 与 installed Gallery identity；UI 只通过 Runtime-owned intent gateway 提交相机动作。所有下载入口统一为稳定身份的 `CameraDownloadSubmission`，相机 bytes 先进入 App-owned durable staging，再 commit/readback MediaStore；cold start 先 local reconcile，只有缺失相机 bytes 才等待用户确认重连。
 
-**Tech Stack:** Kotlin, Coroutines, StateFlow, Android MediaStore, Room/runtime journal, JUnit, Gradle Android plugin, ADB/logcat。
+**Tech Stack:** Kotlin, Coroutines, StateFlow, Compose, Android Service, Room, MediaStore, JUnit4, Gradle, adb/logcat.
 
 ---
 
-## File ownership map
+## Protected WIP migration ledger
 
-### Create
+迁移前权威证据：旧 worktree `/Users/g01d-01-1224/.codex/worktrees/f6df/camtransfer` 位于 `75c3dc53f1d1`，15-file tracked diff SHA-256 为 `60cc37db2aff3920e0b7be57b526e5363e73a14da63fe1132ea38664168db5cc`。禁止修改、reset、clean、stash 或覆盖旧 worktree。
 
-- `app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt` — lease、admission kind、arbiter 和公开状态。
-- `app/src/main/java/com/camtransfer/catalog/CameraCatalogQueryEngine.kt` — 共享 Catalog query plan、membership cache 和 projection。
-- `app/src/main/java/com/camtransfer/catalog/CameraCatalogFormatResolution.kt` — RESOLVED/HINTED/UNKNOWN 三态。
-- `app/src/main/java/com/camtransfer/gallery/CameraGalleryMediaIdentity.kt` — pipeline cache/fence identity。
-- `app/src/main/java/com/camtransfer/gallery/CameraGalleryThumbnailPipeline.kt` — 缩略图唯一任务 owner。
-- `app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipeline.kt` — HD list/fullscreen 唯一任务 owner。
-- `app/src/main/java/com/camtransfer/protocol/CameraVendorTransferModeCoordinator.kt` — preview/compressed/original 物理模式唯一 owner。
-- `app/src/main/java/com/camtransfer/protocol/CameraPreviewPayloadValidator.kt` — preview encoded payload 完整性验证。
-- `app/src/main/java/com/camtransfer/download/MediaStoreCollectionPolicy.kt` — MIME/扩展名到 MediaStore collection/path 的纯策略。
+- 按设计重写并保留意图：`CameraGalleryHDPreviewModels.kt`、`CameraGalleryHDPreviewPipelineTest.kt`、`BrowseScreen.kt`、`BrowseViewModel.kt`。
+- 选择性迁移：`CameraDownloadRuntime.kt`、`MediaStoreDownloadSink.kt`、`CameraDownloadRuntimeTest.kt`、`CameraGalleryThumbnailPipeline.kt`、`CameraGalleryThumbnailPipelineTest.kt`、`PtpCommands.kt`、`CameraVendorThumbnailReadPolicyTest.kt`。
+- 可迁移 RAF collection 决策，但改为 App-owned staging：`MediaStoreCollectionPolicy.kt`、`MediaStoreCollectionPolicyTest.kt`。
+- 禁止迁移 64 KiB 缺 EOI 自动补 marker：`CameraPreviewPayloadValidator.kt`、`CameraPreviewPayloadValidatorTest.kt`。
 
-### Modify
+每个 task 只迁移列出的逻辑，不直接整包 `git apply`。每次迁移后记录新分支 diff hash和通过的 RED/GREEN 命令。
 
-- `app/src/main/java/com/camtransfer/media/CameraMediaGateways.kt`
-- `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
-- `app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt`
-- `app/src/main/java/com/camtransfer/media/CameraTransportOperations.kt`
-- `app/src/main/java/com/camtransfer/media/wifi/VendorWifiTransportOperations.kt`
-- `app/src/main/java/com/camtransfer/media/wifi/VendorWifiMediaPort.kt`
-- `app/src/main/java/com/camtransfer/catalog/CameraCatalogRuntime.kt`
-- `app/src/main/java/com/camtransfer/catalog/CameraMediaFilterEngine.kt`
-- `app/src/main/java/com/camtransfer/gallery/CameraGallerySession.kt`
-- `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
-- `app/src/main/java/com/camtransfer/runtime/CameraRuntimeSnapshot.kt`
-- `app/src/main/java/com/camtransfer/runtime/CameraRuntimeReducer.kt`
-- `app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt`
-- `app/src/main/java/com/camtransfer/ui/BrowseScreen.kt`
-- `app/src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt`
-- `app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt`
-- `app/src/main/java/com/camtransfer/protocol/PtpCommands.kt`
-- `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
-- `app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt`
-- `app/src/main/java/com/camtransfer/quickdownload/QuickDownloadUseCase.kt`
-
-每个任务只提交该任务列出的文件。禁止 `git add -A`，禁止 reset/clean/stash，禁止改动主工作树或 iOS dirty WIP。
-
-## Task 1: 锁定现状和失败回归
+## Task 1: Authoritative ExecutionState and Runtime-only Gallery intents
 
 **Files:**
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeSnapshot.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeIdentity.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeReducer.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt`
+- Create: `app/src/main/java/com/camtransfer/gallery/CameraGalleryPresentation.kt`
+- Modify: `app/src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt`
+- Modify: `app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt`
+- Modify: `app/src/main/java/com/camtransfer/MainActivity.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/CameraRuntimeSnapshotTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/viewmodel/CameraRuntimeViewModelTest.kt`
 - Test: `app/src/test/java/com/camtransfer/viewmodel/BrowseViewModelSnapshotTest.kt`
-- Test: `app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt`
-- Test: `app/src/test/java/com/camtransfer/download/MediaStoreCollectionPolicyTest.kt`
-- Test: `app/src/test/java/com/camtransfer/runtime/CameraDownloadAdmissionTest.kt`
 
-- [ ] **Step 1: 记录保护基线**
+- [ ] **Step 1: Write RED state-transition tests**
 
-Run:
-
-```bash
-git status --short
-git rev-parse HEAD
-git rev-parse origin/main
-git rev-list --left-right --count origin/main...HEAD
-```
-
-Expected: 当前分支为 `codex/android-dynamic-multimodel-terminal`；所有既有 dirty 文件保持不变，只新增本计划允许的文件。
-
-- [ ] **Step 2: 写 HD 重复请求失败测试**
-
-测试必须构造两次相同 viewport submission，并断言同一 handle 的 gateway `readPreview` 调用次数最终为 1：
+Add tests proving `GalleryReady -> DownloadAdmitting -> Downloading`, stale session fences are rejected, and UI state is projected only from one phase:
 
 ```kotlin
-@Test
-fun repeatedHdViewportDoesNotReadSameHandleTwice() = runTest {
-    val gateway = RecordingGalleryGateway()
-    val pipeline = CameraGalleryHDPreviewPipeline(gateway, backgroundScope)
-    pipeline.install(catalogIdentity(), media(41))
-    pipeline.activateList(listOf(41))
-    pipeline.activateList(listOf(41))
-    pipeline.awaitIdle()
-    assertEquals(1, gateway.previewReads[41])
+@Test fun staleGalleryIntentIsRejectedAfterDownloadAdmission() = runBlocking {
+    val runtime = runtimeAtGalleryReady()
+    val gateway = runtime.galleryIntents.value!!
+    runtime.send(startManualDownloadEnvelope())
+    assertFalse(gateway.submitViewport(listOf(1L), revision = 2L))
+    assertTrue(runtime.snapshot.value.execution is CameraExecutionState.DownloadAdmitting ||
+        runtime.snapshot.value.execution is CameraExecutionState.Downloading)
 }
 ```
 
-- [ ] **Step 3: 写下载期间禁止 Gallery 请求失败测试**
+- [ ] **Step 2: Run RED**
+
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraRuntimeSnapshotTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*CameraRuntimeViewModelTest' --tests '*BrowseViewModelSnapshotTest'`
+
+Expected: FAIL because `CameraExecutionState` and Runtime intent gateway do not exist.
+
+- [ ] **Step 3: Add the minimal authoritative types**
 
 ```kotlin
-@Test
-fun downloadExclusiveRejectsNewGalleryCommandsUntilReleased() = runTest {
-    val exclusive = arbiter.acquireDownloadExclusive(owner = "batch-1") { }
-    assertFailsWith<CameraMediaAdmissionDenied> {
-        arbiter.acquireGalleryShared(owner = "thumbnail")
-    }
-    exclusive.release()
-    assertNotNull(arbiter.acquireGalleryShared(owner = "thumbnail"))
-}
-```
-
-- [ ] **Step 4: 写 MediaStore collection 失败测试**
-
-覆盖 JPG、HEIF、MOV、MP4、RAF/RAW 和 unknown，明确期望 `Images`、`Video`、`Downloads`。
-
-- [ ] **Step 5: 运行测试并确认按预期失败**
-
-Run:
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*BrowseViewModelSnapshotTest' --tests '*CameraMediaSchedulerTest' --tests '*MediaStoreCollectionPolicyTest' --tests '*CameraDownloadAdmissionTest'
-```
-
-Expected: FAIL，原因是 terminal pipeline/admission/collection policy 尚未存在或现有行为允许重复请求。
-
-## Task 2: 全局 admission lease 和唯一物理 lane
-
-**Files:**
-- Create: `app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt`
-- Modify: `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
-- Modify: `app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt`
-- Test: `app/src/test/java/com/camtransfer/media/CameraMediaOperationArbiterTest.kt`
-- Test: `app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt`
-
-- [ ] **Step 1: 定义显式 lease 类型**
-
-```kotlin
-internal enum class CameraMediaAdmissionKind {
-    GALLERY_SHARED,
-    HD_PREVIEW_EXCLUSIVE,
-    CATALOG_REPLACEMENT,
-    DOWNLOAD_EXCLUSIVE,
-    TERMINATING,
+sealed interface CameraExecutionState {
+    data object Idle : CameraExecutionState
+    data class Connecting(val attemptGeneration: Long) : CameraExecutionState
+    data class SessionPrepared(val session: CameraSessionIdentity) : CameraExecutionState
+    data class CatalogLoading(val session: CameraSessionIdentity, val previous: CameraCatalogIdentity?) : CameraExecutionState
+    data class GalleryReady(val session: CameraSessionIdentity, val catalog: CameraCatalogIdentity) : CameraExecutionState
+    data class QuickQuerying(val session: CameraSessionIdentity, val queryID: UUID) : CameraExecutionState
+    data class DownloadAdmitting(val submissionID: UUID) : CameraExecutionState
+    data class Downloading(val batchID: UUID) : CameraExecutionState
+    data class Recovering(val batchID: UUID?, val kind: CameraRecoveryKind) : CameraExecutionState
+    data class Terminating(val reason: String) : CameraExecutionState
+    data class Failed(val failure: CameraRuntimeFailure) : CameraExecutionState
 }
 
-internal data class CameraMediaLease(
-    val leaseID: UUID,
-    val sessionID: UUID,
-    val sessionGeneration: Long,
-    val kind: CameraMediaAdmissionKind,
-    val ownerID: String,
-    val issuedRevision: Long,
-)
+enum class CameraRecoveryKind { LOCAL_COMMIT, CAMERA_TRANSFER }
 
-internal sealed interface CameraMediaAdmissionState {
-    data object Idle : CameraMediaAdmissionState
-    data class Active(val kind: CameraMediaAdmissionKind, val ownerID: String) : CameraMediaAdmissionState
-    data class PendingExclusive(val kind: CameraMediaAdmissionKind, val ownerID: String) : CameraMediaAdmissionState
-    data object Terminating : CameraMediaAdmissionState
+data class CameraSessionFence(val sessionID: UUID, val generation: Long) {
+    init { require(generation > 0) }
 }
-```
 
-- [ ] **Step 2: 实现两阶段 exclusive acquisition**
-
-`acquireExclusive` 必须在 mutex 内先进入 `PendingExclusive` 并递增 revision，使旧 shared leases 立即失效；随后执行传入的 `suspendAndJoin`；最后才颁发 exclusive lease。失败时恢复 Idle 或进入 Terminating，不能短暂恢复 shared admission。
-
-- [ ] **Step 3: 用 capability object 封装 lease**
-
-保留现有业务 gateway 方法签名，把权限封装在不可伪造的 access object：
-
-```kotlin
-interface CameraMediaAccess<out G> {
-    val gateway: G
-    val admission: CameraMediaAdmissionKind
-    suspend fun release()
-}
-```
-
-`ActiveCameraSession` 提供 `acquireGalleryAccess`、`acquireCatalogAccess` 和 `acquireDownloadExclusiveAccess`。每个返回 gateway 都在 Scheduler 内部捕获对应 lease；raw Scheduler gateway 不再直接暴露。`release()` 以 suspend 方式释放 admission。
-
-- [ ] **Step 4: Scheduler 验证 lease 后才入 lane**
-
-移除 Scheduler 内部第二套 `exclusiveRelease/downloadLeaseMutex` 权限真相；Scheduler 保留唯一 command lane、priority 和 cancellation drain。每个 admitted gateway 方法在入队前及实际执行前都调用 `arbiter.requireValid(capturedLease, allowedKinds)`。
-
-- [ ] **Step 5: 测试 stale generation、撤销和 exclusive**
-
-覆盖：旧 generation lease 被拒绝、pending exclusive 后 shared 请求被拒绝、exclusive release 后新 shared lease 可取得、terminating 后所有新请求被拒绝。
-
-- [ ] **Step 6: 运行测试**
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraMediaOperationArbiterTest' --tests '*CameraMediaSchedulerTest'
-```
-
-Expected: PASS，0 failures。
-
-- [ ] **Step 7: 提交**
-
-```bash
-git add app/src/main/java/com/camtransfer/media/CameraMediaAdmission.kt app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt app/src/main/java/com/camtransfer/media/ActiveCameraSession.kt app/src/test/java/com/camtransfer/media/CameraMediaOperationArbiterTest.kt app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt
-git commit -m "refactor(android): enforce global media admission leases"
-```
-
-## Task 3: 共享 Catalog Query/Filter 终态
-
-**Files:**
-- Create: `app/src/main/java/com/camtransfer/catalog/CameraCatalogQueryEngine.kt`
-- Create: `app/src/main/java/com/camtransfer/catalog/CameraCatalogFormatResolution.kt`
-- Modify: `app/src/main/java/com/camtransfer/catalog/CameraCatalogRuntime.kt`
-- Modify: `app/src/main/java/com/camtransfer/catalog/CameraMediaFilterEngine.kt`
-- Modify: `app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt`
-- Test: `app/src/test/java/com/camtransfer/catalog/CameraCatalogQueryEngineTest.kt`
-- Test: `app/src/test/java/com/camtransfer/catalog/CameraMediaFilterEngineTest.kt`
-- Test: `app/src/test/java/com/camtransfer/ui/GalleryUiPolicyTest.kt`
-
-- [ ] **Step 1: 定义格式三态**
-
-```kotlin
-enum class CameraCatalogFormatEvidence { RESOLVED, HINTED, UNKNOWN }
-
-data class CameraCatalogFormatResolution(
-    val formats: Set<CameraMediaFormat>,
-    val evidence: CameraCatalogFormatEvidence,
+data class CameraRuntimeFailure(
+    val code: String,
+    val message: String,
+    val session: CameraSessionIdentity? = null,
 )
 ```
 
-- [ ] **Step 2: 定义动态 query plan**
+Keep pairing/recovery offers as data projected beside `execution`; they must not independently authorize camera work.
+
+- [ ] **Step 4: Replace callable GallerySession exposure**
+
+Expose immutable state plus:
 
 ```kotlin
-sealed interface CameraCatalogQueryPlan {
-    data object All : CameraCatalogQueryPlan
-    data class Exact(val formats: Set<CameraMediaFormat>) : CameraCatalogQueryPlan
-    data class SubtractBaseline(val formats: Set<CameraMediaFormat>) : CameraCatalogQueryPlan
-    data class Unsupported(val unresolvedFacts: Set<String>) : CameraCatalogQueryPlan
+interface CameraGalleryIntentGateway {
+    suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean
+    suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode): Boolean
+    suspend fun exitHd(): Boolean
 }
 ```
 
-Plan Resolver 只能使用 live compatibility/capability facts；`Unsupported` 必须 fail closed，不能按型号猜路径。
+The gateway captures `CameraSessionFence + CameraCatalogIdentity` and rechecks Runtime phase before dispatch. Remove `CameraRuntimeClient.gallerySession` from UI-facing APIs; `CameraRuntimeViewModel`, `MainActivity`, and `BrowseViewModel` consume `galleryPresentation` only. Manual-download media lookup uses `galleryPresentation.catalog`, so no production caller remains on the removed session API.
 
-- [ ] **Step 3: 实现 membership cache 和 projection**
+Expose Runtime-owned immutable presentation:
 
-Cache key 至少包含 sessionID、session generation 和 format membership selection。日期与 download scope 只做 projection，不创建第二个 Catalog owner。
-
-- [ ] **Step 4: 删除 unknown-as-JPG 语义**
-
-`GalleryUiPolicy.filterFormats` 不再为 undefined placeholder 返回 JPG。严格结果只包含 RESOLVED 或可靠 HINTED；unknown 数量通过独立 StateFlow/diagnostic 输出。
-
-- [ ] **Step 5: 写格式矩阵测试**
-
-覆盖：resolved JPG、hinted JPG、unknown、HEIF/RAW overlap candidate、video、unsupported capability facts、date projection 和 not-downloaded projection。
-
-- [ ] **Step 6: 运行测试并提交**
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraCatalogQueryEngineTest' --tests '*CameraMediaFilterEngineTest' --tests '*GalleryUiPolicyTest'
-git add app/src/main/java/com/camtransfer/catalog app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt app/src/test/java/com/camtransfer/catalog app/src/test/java/com/camtransfer/ui/GalleryUiPolicyTest.kt
-git commit -m "refactor(android): unify dynamic catalog query and filtering"
+```kotlin
+data class CameraGalleryPresentation(
+    val catalog: CameraGallerySnapshot?,
+    val thumbnails: CameraGalleryThumbnailPipelineState,
+    val hd: CameraGalleryHDPreviewSnapshot?,
+    val mode: CameraGalleryMode,
+)
 ```
 
-Expected: tests PASS；提交只包含本任务文件。
+`CameraSessionRuntime.galleryPresentation: StateFlow<CameraGalleryPresentation>` is the only UI read model. `CameraGallerySession` remains internal.
 
-## Task 4: Targeted identity hydration
+- [ ] **Step 5: Run GREEN and commit**
+
+Run the Step 2 command. Expected: PASS.
+
+Commit: `refactor(android): make runtime execution state authoritative`
+
+## Task 2: Separate query identity, installed Gallery identity, and metadata revision
 
 **Files:**
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeIdentity.kt`
+- Modify: `app/src/main/java/com/camtransfer/catalog/CameraCatalogModels.kt`
 - Modify: `app/src/main/java/com/camtransfer/catalog/CameraCatalogRuntime.kt`
 - Modify: `app/src/main/java/com/camtransfer/media/CameraMediaModels.kt`
+- Modify: `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
+- Modify: `app/src/main/java/com/camtransfer/media/wifi/VendorWifiTransportOperations.kt`
 - Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/quickdownload/QuickDownloadUseCase.kt`
 - Test: `app/src/test/java/com/camtransfer/catalog/CameraCatalogRuntimeTest.kt`
-- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/catalog/CameraCatalogHydrationTest.kt`
+- Test: `app/src/test/java/com/camtransfer/quickdownload/QuickDownloadUseCaseTest.kt`
+- Test: `app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt`
+- Test: `app/src/test/java/com/camtransfer/media/wifi/VendorWifiTransportOperationsTest.kt`
 
-- [ ] **Step 1: 写 placeholder 下载失败测试**
-
-构造 filename=`0x00000950`、size=0、strength=`SESSION_ONLY` 的媒体，断言 Runtime 在建立 batch 前调用一次 authoritative ObjectInfo，并用返回的 filename/size/format 替换 identity。
-
-- [ ] **Step 2: 实现 hydration API**
+- [ ] **Step 1: Write RED identity tests**
 
 ```kotlin
-suspend fun hydrateSelectedMedia(
-    lease: CameraMediaLease,
-    gateway: GalleryMediaGateway,
-    snapshot: CameraGallerySnapshot,
-    handles: Set<Long>,
-): List<CameraMediaReference>
+@Test fun ephemeralQueryDoesNotAdvanceInstalledGalleryIdentity() = runBlocking {
+    val first = runtime.installGallery(runtime.query(gateway, "gallery", AUTHORITATIVE))
+    runtime.query(gateway, "quick", EPHEMERAL)
+    assertEquals(first.identity, runtime.publishedGallery.value!!.identity)
+}
+
+@Test fun metadataExpansionKeepsSnapshotIdAndIncrementsRevision() = runBlocking {
+    val before = installedSnapshot()
+    val after = expandOneBatch(before)
+    assertEquals(before.identity, after.identity)
+    assertEquals(before.metadataRevision + 1, after.metadataRevision)
+}
 ```
 
-返回顺序必须与用户选择顺序一致；每个结果必须仍属于同一个 session/generation/snapshot membership。
+- [ ] **Step 2: Run RED**
 
-- [ ] **Step 3: 定义可下载 identity 条件**
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraCatalogRuntimeTest' --tests '*CameraCatalogHydrationTest' --tests '*QuickDownloadUseCaseTest' --tests '*CameraMediaSchedulerTest' --tests '*VendorWifiTransportOperationsTest'`
 
-正常下载至少要求非 placeholder filename、正数 size、非 undefined format、非 `SESSION_ONLY`。不满足时以 typed recoverable admission failure 拒绝该 item，不创建 bytes=0 journal record。
+Expected: FAIL because query currently advances `catalogGeneration/snapshotID` and metadata changes `snapshotID`.
 
-- [ ] **Step 4: 测试并提交**
+- [ ] **Step 3: Implement query resolution and install-only identity**
 
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraCatalogRuntimeTest' --tests '*DefaultCameraSessionRuntimeTest'
-git add app/src/main/java/com/camtransfer/catalog/CameraCatalogRuntime.kt app/src/main/java/com/camtransfer/media/CameraMediaModels.kt app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt app/src/test/java/com/camtransfer/catalog/CameraCatalogRuntimeTest.kt app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt
-git commit -m "feat(android): hydrate authoritative download identities"
+```kotlin
+data class CameraCatalogQueryIdentity(val cameraID: String, val sessionID: UUID, val queryID: UUID, val queryFingerprint: String)
+data class CameraCatalogResolution(val query: CameraCatalogQueryIdentity, val media: List<CameraMediaReference>, val kind: CatalogCandidateKind)
+data class CameraGallerySnapshot(val identity: CameraCatalogIdentity, val media: List<CameraMediaReference>, val metadataRevision: Long = 0L)
 ```
 
-## Task 5: Runtime-owned Thumbnail Pipeline
+`query()` returns resolution only. `installGallerySnapshot()` allocates the next generation and snapshot ID. Update `CameraCatalogQuery`, scheduler/transport gateways, Quick and Runtime consumers to use query identity. Failed/cancelled queries restore previous Runtime intent admission without replacing presentation.
+
+- [ ] **Step 4: Keep cache identity stable**
+
+Use `cameraID + sessionID + handle + mediaVariant`; remove metadata-revision/snapshot-ID invalidation for already stable encoded bytes.
+
+- [ ] **Step 5: Run GREEN and commit**
+
+Run Step 2. Expected: PASS.
+
+Commit: `refactor(android): separate catalog query and gallery identity`
+
+## Task 3: Runtime-owned Gallery mode, Thumbnail/HD pipelines, and encoded/decode states
 
 **Files:**
-- Create: `app/src/main/java/com/camtransfer/gallery/CameraGalleryMediaIdentity.kt`
-- Create: `app/src/main/java/com/camtransfer/gallery/CameraGalleryThumbnailPipeline.kt`
 - Modify: `app/src/main/java/com/camtransfer/gallery/CameraGallerySession.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryThumbnailPipeline.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewModels.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipeline.kt`
+- Create: `app/src/main/java/com/camtransfer/gallery/CameraGalleryDecodeRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/media/CameraPreviewPayloadValidator.kt`
+- Modify: `app/src/main/java/com/camtransfer/protocol/PtpCommands.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryPresentation.kt`
+- Modify: `app/src/main/java/com/camtransfer/ui/BrowseScreen.kt`
 - Modify: `app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt`
-- Test: `app/src/test/java/com/camtransfer/gallery/CameraGalleryThumbnailPipelineTest.kt`
 - Test: `app/src/test/java/com/camtransfer/gallery/CameraGallerySessionTest.kt`
+- Test: `app/src/test/java/com/camtransfer/gallery/CameraGalleryThumbnailPipelineTest.kt`
+- Test: `app/src/test/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipelineTest.kt`
+- Create: `app/src/test/java/com/camtransfer/gallery/CameraGalleryDecodeRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/media/CameraPreviewPayloadValidatorTest.kt`
+- Test: `app/src/test/java/com/camtransfer/protocol/CameraVendorThumbnailReadPolicyTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
 - Test: `app/src/test/java/com/camtransfer/viewmodel/BrowseViewModelSnapshotTest.kt`
 
-- [ ] **Step 1: 定义 pipeline identity**
+- [ ] **Step 1: Write RED mode and cache tests**
+
+Cover: latest viewport wins, same-handle single-flight, HD current-next-previous priority, activating HD joins Thumbnail/metadata, returning resumes only latest viewport, and metadata revision keeps caches.
 
 ```kotlin
-data class CameraGalleryMediaIdentity(
-    val sessionID: UUID,
-    val sessionGeneration: Long,
-    val catalogGeneration: Long,
-    val snapshotID: UUID,
-    val handle: Long,
-    val variant: CameraGalleryMediaVariant,
-)
-```
-
-- [ ] **Step 2: 写 viewport single-flight 测试**
-
-覆盖 cache hit、相同 submission 重复、旧 submission、Catalog replacement、retryable failure、content failure、terminal transport failure 和 suspend/cancelAndJoin。
-
-- [ ] **Step 3: 实现单 worker**
-
-Pipeline 维护 `latestSubmissionID`、membership、orderedMembership、cache、retryCounts、failedKeys 和 worker Job。一次只调用一个 `gateway.readThumbnail(lease, media)`。
-
-- [ ] **Step 4: 收口 ViewModel**
-
-删除 `BrowseViewModel.thumbnailLoadsInFlight` 和直接 `viewModelScope.launch { current.loadThumbnail(...) }`。ViewModel 只调用 `gallery.requestVisibleThumbnails(handles, submissionID)` 并订阅 pipeline publication。
-
-- [ ] **Step 5: 测试并提交**
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraGalleryThumbnailPipelineTest' --tests '*CameraGallerySessionTest' --tests '*BrowseViewModelSnapshotTest'
-git add app/src/main/java/com/camtransfer/gallery app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt app/src/test/java/com/camtransfer/gallery app/src/test/java/com/camtransfer/viewmodel/BrowseViewModelSnapshotTest.kt
-git commit -m "refactor(android): move thumbnails into runtime pipeline"
-```
-
-## Task 6: Runtime-owned HD Preview Pipeline
-
-**Files:**
-- Create: `app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipeline.kt`
-- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGallerySession.kt`
-- Modify: `app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt`
-- Modify: `app/src/main/java/com/camtransfer/viewmodel/gallery/GalleryPreviewStore.kt`
-- Modify: `app/src/main/java/com/camtransfer/viewmodel/gallery/HighDefinitionPreviewSession.kt`
-- Test: `app/src/test/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipelineTest.kt`
-- Test: `app/src/test/java/com/camtransfer/viewmodel/HighDefinitionPreviewSessionTest.kt`
-
-- [ ] **Step 1: 写状态机失败测试**
-
-覆盖 loaded/loading/failed 去重、list priority、fullscreen priority、Catalog fence、30-entry LRU、retry rearm、download suspension 和 terminal latch。
-
-- [ ] **Step 2: 实现 focus 和 priority**
-
-```kotlin
-sealed interface CameraHDPreviewFocus {
-    data class ListViewport(val visibleHandles: List<Long>) : CameraHDPreviewFocus
-    data class FullScreen(val currentHandle: Long) : CameraHDPreviewFocus
+@Test fun fullscreenPriorityUsesCatalogOrder() {
+    assertEquals(listOf(3L, 4L, 2L), CameraGalleryHDPreviewFocusPolicy.fullscreen(media(1,2,3,4), 3)!!.priorityHandles())
 }
 ```
 
-list priority 为 visible → below → above；fullscreen 为 current → next → previous。pending priority 可替换，当前已执行命令只在安全边界结束。
-
-- [ ] **Step 3: 实现 pipeline state**
-
-单 worker 维护 loaded/loading/failed，成功后写 encoded LRU，失败按 content/retryable/terminal 分类。terminal 后 pipeline latch，禁止继续发请求并上报 Runtime。
-
-- [ ] **Step 4: 删除 ViewModel 直接 launch**
-
-`prioritizeHighDefinitionPreviewVisibleHandles` 改为只提交 viewport intent，不再针对每个 handle 启 coroutine。
-
-- [ ] **Step 5: 测试并提交**
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraGalleryHDPreviewPipelineTest' --tests '*HighDefinitionPreviewSessionTest' --tests '*BrowseViewModelSnapshotTest'
-git add app/src/main/java/com/camtransfer/gallery app/src/main/java/com/camtransfer/viewmodel app/src/test/java/com/camtransfer/gallery app/src/test/java/com/camtransfer/viewmodel
-git commit -m "refactor(android): add terminal hd preview pipeline"
-```
-
-## Task 7: Preview payload 和 transfer mode 唯一 owner
-
-**Files:**
-- Create: `app/src/main/java/com/camtransfer/protocol/CameraVendorTransferModeCoordinator.kt`
-- Create: `app/src/main/java/com/camtransfer/protocol/CameraPreviewPayloadValidator.kt`
-- Modify: `app/src/main/java/com/camtransfer/protocol/PtpCommands.kt`
-- Modify: `app/src/main/java/com/camtransfer/media/CameraTransportOperations.kt`
-- Modify: `app/src/main/java/com/camtransfer/media/wifi/VendorWifiTransportOperations.kt`
-- Test: `app/src/test/java/com/camtransfer/protocol/CameraVendorTransferModeCoordinatorTest.kt`
-- Test: `app/src/test/java/com/camtransfer/protocol/CameraPreviewPayloadValidatorTest.kt`
-- Test: `app/src/test/java/com/camtransfer/protocol/CameraVendorPtpDataParserImageTest.kt`
-
-- [ ] **Step 1: 写缺失 EOI 失败测试**
-
-JPEG 只有 SOI 没有 EOI 时 validator 必须失败；带前后 vendor framing 时只能提取完整 SOI...EOI；HEIF 必须验证 `ftyp` brand 和边界。
-
-- [ ] **Step 2: 定义物理 transfer purpose**
+- [ ] **Step 2: Write RED encoded/decode test**
 
 ```kotlin
-enum class CameraVendorPhysicalTransferPurpose {
-    RESET,
-    SCREEN_PREVIEW,
-    COMPRESSED_DOWNLOAD,
-    ORIGINAL_DOWNLOAD,
+@Test fun missingEoiCannotBecomeNormalDecodedReady() {
+    val payload = byteArrayOf(0xff.toByte(), 0xd8.toByte()) + ByteArray(64 * 1024)
+    assertTrue(CameraPreviewPayloadValidator.validate(payload) is CameraEncodedValidation.Incomplete)
+    assertFalse(CameraPreviewPublicationPolicy.canPublishLoaded(CameraDecodedState.DegradedDecoded(payload.size)))
 }
 ```
 
-- [ ] **Step 3: 把 property prepare/reset 收口到 coordinator**
+Also cover encoded-success/decode-null, decode exception, OOM classification, stale publication fence, decoded-cache eviction, and `DegradedDecoded` exclusion from normal caches.
 
-`PtpCommands.getPreviewImage/getObject/writeObjectToStream` 不再各自直接维护 D226/压缩属性。Coordinator 在 Scheduler 串行边界内完成 prepare → fresh ObjectInfo → read → reset；reset 失败返回 typed terminal transport failure。
+- [ ] **Step 3: Run RED**
 
-- [ ] **Step 4: 实现两阶段 ObjectInfo**
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraGallerySessionTest' --tests '*CameraGalleryThumbnailPipelineTest' --tests '*CameraGalleryHDPreviewPipelineTest' --tests '*CameraGalleryDecodeRuntimeTest' --tests '*CameraPreviewPayloadValidatorTest' --tests '*CameraVendorThumbnailReadPolicyTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*BrowseViewModelSnapshotTest'`
 
-Batch identity 使用 Task 4 hydration；每个实际 transfer 在 mode prepare 后读取 fresh ObjectInfo，并以 fresh size 驱动 partial read。禁止用 size=0 fallback 进入正常传输。
+- [ ] **Step 4: Implement minimal mode transition**
 
-- [ ] **Step 5: 测试并提交**
+Runtime closes old mode intent admission, joins metadata, calls `CameraGallerySession.suspendAndJoinAll()`, then activates one pipeline. Thumbnail retry uses typed `CameraMediaFailureDisposition`, not message substring matching.
 
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraVendorTransferModeCoordinatorTest' --tests '*CameraPreviewPayloadValidatorTest' --tests '*CameraVendorPtpDataParserImageTest'
-git add app/src/main/java/com/camtransfer/protocol app/src/main/java/com/camtransfer/media/CameraTransportOperations.kt app/src/main/java/com/camtransfer/media/wifi/VendorWifiTransportOperations.kt app/src/test/java/com/camtransfer/protocol
-git commit -m "refactor(android): centralize physical transfer modes"
-```
+`CameraGalleryDecodeRuntime` owns background decode jobs and a variant-keyed decoded LRU. Thumbnail and HD keep separate task/loading/failed state while sharing only the decode executor/cache primitive. Publication requires current session/catalog fence.
 
-## Task 8: Download exclusive transaction 和 MediaStore 路由
+- [ ] **Step 5: Migrate only safe WIP intent**
+
+Port HD priority only. Defer RAW companion matching to Task 7 after the capability/Plan policy exists. Do not port `handle + 1` as a universal rule and do not port EOI appending.
+
+- [ ] **Step 6: Run GREEN and commit**
+
+Run Step 3. Expected: PASS.
+
+Commit: `feat(android): close gallery thumbnail and hd pipelines`
+
+## Task 4: Unified DownloadSubmission and terminal outcome router
 
 **Files:**
-- Create: `app/src/main/java/com/camtransfer/download/MediaStoreCollectionPolicy.kt`
-- Modify: `app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/DownloadModels.kt`
 - Modify: `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeCommand.kt`
 - Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
-- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeSnapshot.kt`
-- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeReducer.kt`
-- Test: `app/src/test/java/com/camtransfer/download/MediaStoreCollectionPolicyTest.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/entity/DownloadBatchEntity.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/dao/DownloadJournalDao.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RoomRuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/CamTransferDatabase.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt`
+- Create: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeDatabaseFactory.kt`
+- Modify: `app/build.gradle.kts`
+- Add: `app/schemas/com.camtransfer.persistence.CamTransferDatabase/3.json`
 - Test: `app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt`
-- Test: `app/src/test/java/com/camtransfer/runtime/CameraDownloadAdmissionTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/persistence/RoomRuntimeJournalTest.kt`
+- Create: `app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeDatabaseFactoryTest.kt`
 
-- [ ] **Step 1: 实现 collection policy**
+- [ ] **Step 1: Write RED unified-entry tests**
+
+Assert Manual, Quick, Recovery all call one `submitDownload`, persist `rootOrigin + attemptKind`, reject a new submission while a recoverable batch exists, and resolve stable identity to a fresh session locator.
+
+- [ ] **Step 2: Write RED outcome matrix**
 
 ```kotlin
-internal enum class MediaStoreCollectionKind { IMAGES, VIDEO, DOWNLOADS }
+@Test fun quickUserCancelOverridesDisconnectPolicy() {
+    assertEquals(ReturnToGallery, router.route(QUICK_DOWNLOAD, DISCONNECT_TO_HOME, USER_CANCELLED, transportHealthy = true))
+}
+```
 
-internal data class MediaStoreTarget(
-    val collection: MediaStoreCollectionKind,
-    val relativePath: String,
+Cover Completed, UserCancelled, Paused, NoMatch, QueryFailed, AdmissionRejected, FailedRecoverable, FailedTerminal, SystemStopped.
+
+- [ ] **Step 3: Run RED**
+
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraDownloadRuntimeTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*RoomRuntimeJournalTest' --tests '*CameraRuntimeDatabaseFactoryTest'`
+
+- [ ] **Step 4: Implement DTO and router**
+
+```kotlin
+data class CameraDownloadSubmission(
+    val submissionID: UUID,
+    val rootOrigin: DownloadBatchOrigin,
+    val attemptKind: DownloadAttemptKind,
+    val requests: List<StableCameraDownloadRequest>,
+    val completionPolicy: DownloadCompletionPolicy,
+    val target: CameraDownloadTarget,
 )
 ```
 
-Images → `Pictures/CamTransfer`；Video → `Movies/CamTransfer`；RAW/unknown → `Download/CamTransfer`。
-
-- [ ] **Step 2: 修复 provider allocate/find**
-
-`allocate` 使用 policy 返回的同一 collection；`find` 必须依据持久化的 staging URI 直接恢复，不能只在 `MediaStore.Files` 全局集合中猜测。Commit 校验 size 后清除 `IS_PENDING`。
-
-- [ ] **Step 3: 实现原子 download admission transaction**
-
-Runtime 调用 Arbiter `acquireDownloadExclusive`，其 suspend callback 必须同时 cancelAndJoin Thumbnail、HD、metadata。取得 lease 后执行 hydration、persist batch intent、transfer；finally 中 reset mode、release lease、恢复 latest viewport。
-
-- [ ] **Step 4: 明确 UI 状态**
-
-Snapshot 发布 `mediaAdmission=DOWNLOAD_EXCLUSIVE` 和 `galleryCameraLoadingSuspended=true`。下载期间 cached media 仍可展示，新 viewport 只记 latest intent。
-
-- [ ] **Step 5: 测试并提交**
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*MediaStoreCollectionPolicyTest' --tests '*CameraDownloadRuntimeTest' --tests '*CameraDownloadAdmissionTest' --tests '*DefaultCameraSessionRuntimeTest'
-git add app/src/main/java/com/camtransfer/download app/src/main/java/com/camtransfer/runtime app/src/test/java/com/camtransfer/download app/src/test/java/com/camtransfer/runtime
-git commit -m "fix(android): make downloads globally exclusive and media aware"
+```kotlin
+sealed interface CameraDownloadTarget {
+    data class CameraSessionTarget(val fence: CameraSessionFence) : CameraDownloadTarget
+    data class LocalCommitTarget(val persistedBatchID: UUID) : CameraDownloadTarget
+}
 ```
 
-## Task 9: Manual、Quick、Recovery 共用 submission
+`CameraDownloadBatchIdentity` contains persisted batch ID, root origin, attempt kind, completion policy, prior Gallery identity, and active target.
+
+Pause retains recoverable state. Cancel is terminal but preserves completed staging/commit evidence. Do not claim byte-offset resume.
+
+Keep the existing Room column/property `origin` as the persisted root origin; map it to domain field `rootOrigin` in `RoomRuntimeJournal` instead of renaming the column. Add only `attemptKind TEXT NOT NULL DEFAULT 'NORMAL'`. Bump `CamTransferDatabase` to version 3, register `MIGRATION_2_3` beside `MIGRATION_1_2`, add both migrations to the production `CameraRuntimeService` database builder, and export `3.json`.
+
+Configure the Android unit-test source set in `app/build.gradle.kts` so `app/schemas` is packaged as test assets for Robolectric `MigrationTestHelper` (for example `sourceSets.getByName("test").assets.srcDir("schemas")`). Then create a real v2 database from the exported schema, migrate/reopen it, and prove old rows keep `origin` and receive `attemptKind=NORMAL`. Extract the production Room builder into `CameraRuntimeDatabaseFactory`; its test opens the factory database and proves the production chain includes `MIGRATION_1_2` and `MIGRATION_2_3`. Task 6 reuses the same harness/factory for v3.
+
+- [ ] **Step 5: Run GREEN and commit**
+
+Run Step 3. Expected: PASS.
+
+Commit: `refactor(android): unify download submission and routing`
+
+## Task 5: Quick Download product parity and persisted rule
 
 **Files:**
 - Modify: `app/src/main/java/com/camtransfer/quickdownload/QuickDownloadUseCase.kt`
+- Create: `app/src/main/java/com/camtransfer/quickdownload/QuickDownloadRuleStore.kt`
+- Modify: `app/src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt`
+- Modify: `app/src/main/java/com/camtransfer/ui/ConnectScreen.kt`
+- Modify: `app/src/main/java/com/camtransfer/MainActivity.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt`
 - Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
-- Modify: `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
-- Modify: `app/src/main/java/com/camtransfer/download/DownloadRecoveryPolicy.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt`
+- Create: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeNavigationEffect.kt`
+- Create: `app/src/main/java/com/camtransfer/ui/QuickDownloadSettingsScreen.kt`
 - Test: `app/src/test/java/com/camtransfer/quickdownload/QuickDownloadUseCaseTest.kt`
-- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
-- Test: `app/src/test/java/com/camtransfer/download/DownloadRecoveryPolicyTest.kt`
+- Create: `app/src/test/java/com/camtransfer/quickdownload/QuickDownloadRuleStoreTest.kt`
+- Test: `app/src/test/java/com/camtransfer/viewmodel/CameraConnectionEntryPolicyTest.kt`
+- Create: `app/src/test/java/com/camtransfer/ui/QuickDownloadSettingsPolicyTest.kt`
+- Create: `app/src/test/java/com/camtransfer/runtime/CameraRuntimeNavigationEffectTest.kt`
+- Create: `app/src/test/java/com/camtransfer/ui/MainActivityNavigationPolicyTest.kt`
 
-- [ ] **Step 1: 定义统一入口**
+- [ ] **Step 1: Write RED first-use/subsequent/settings tests**
 
 ```kotlin
-private suspend fun submitResolvedDownload(
-    origin: DownloadBatchOrigin,
-    completionPolicy: DownloadCompletionPolicy,
-    selected: List<CameraMediaReference>,
-    mode: DownloadTransferMode,
-    batchID: UUID,
-): UUID
+@Test fun firstTapConfiguresAndStartsOriginalCamera() { assertEquals(ConfigureAndStart("camera-a"), policy.action(false, "camera-a")) }
+@Test fun subsequentTapStartsSavedRule() { assertEquals(StartSaved("camera-a"), policy.action(true, "camera-a")) }
+@Test fun settingsSaveDoesNotStart() { assertEquals(SaveOnly, policy.settingsAction()) }
 ```
 
-Manual、Quick 和 Recovery 都必须调用该入口；禁止直接调用 `downloadRuntime.execute` 绕过 admission。
+- [ ] **Step 2: Run RED**
 
-- [ ] **Step 2: Quick Download 复用 QueryEngine**
+Run: `./gradlew :app:testDebugUnitTest --tests '*QuickDownloadUseCaseTest' --tests '*QuickDownloadRuleStoreTest' --tests '*CameraConnectionEntryPolicyTest' --tests '*QuickDownloadSettingsPolicyTest' --tests '*CameraRuntimeNavigationEffectTest' --tests '*MainActivityNavigationPolicyTest'`
 
-Quick rule 先取得 Catalog admission，通过共享 QueryEngine resolve，再进入同一 download transaction。无匹配时按 completion policy 路由，不创建空 batch。
+- [ ] **Step 3: Implement App-global store and intents**
 
-- [ ] **Step 3: Recovery 强制 stable identity**
+Use a named private `SharedPreferences` file with an explicit schema version. Persist `configured` separately from the default rule. Default: JPG, all dates, not downloaded, original, disconnect-to-home. `ConfigureAndStart(cameraID)` retains the clicked camera ID through save and dispatch. Unknown or corrupt values fall back to defaults with `configured=false`.
 
-Recovery 只能按 stable key 匹配当前 Catalog；匹配后仍执行 targeted hydration 和 session locator refresh。SESSION_ONLY item 明确拒绝自动恢复。
+Create a settings destination with format/date/download-scope/quality/completion controls. `MainActivity` collects the one-shot Runtime navigation effect. First-use primary action is Save-and-Start; the independent settings entry is SaveOnly; back/cancel leaves the persisted rule unchanged. Tests cover round-trip, corrupt-value fallback, process recreation, and save-to-dispatch of the original camera ID.
 
-- [ ] **Step 4: 测试并提交**
+The navigation effect carries a monotonically increasing effect ID and is acknowledged after routing. A recreated `MainActivity` must not replay an acknowledged Gallery/Home effect; `MainActivityNavigationPolicyTest` proves each Runtime outcome maps to exactly one destination.
 
-```bash
-./gradlew :app:testDebugUnitTest --tests '*QuickDownloadUseCaseTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*DownloadRecoveryPolicyTest'
-git add app/src/main/java/com/camtransfer/quickdownload app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt app/src/main/java/com/camtransfer/download app/src/test/java/com/camtransfer/quickdownload app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt app/src/test/java/com/camtransfer/download
-git commit -m "refactor(android): unify all download submissions"
-```
+- [ ] **Step 4: Ensure ephemeral behavior**
 
-## Task 10: UI intent-only 和预览入口语义
+Quick query returns `CameraCatalogResolution(EPHEMERAL)`, never installs Gallery state, and submits through Task 4 only. Navigation is a one-shot Runtime effect.
+
+- [ ] **Step 5: Run GREEN and commit**
+
+Run Step 2. Expected: PASS.
+
+Commit: `feat(android): align quick download product flow`
+
+## Task 6: App-owned staging, MediaStore commit/readback, and local reconcile
 
 **Files:**
-- Modify: `app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt`
-- Modify: `app/src/main/java/com/camtransfer/ui/BrowseScreen.kt`
-- Modify: `app/src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt`
-- Modify: `app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt`
-- Test: `app/src/test/java/com/camtransfer/viewmodel/BrowseViewModelSnapshotTest.kt`
-- Test: `app/src/test/java/com/camtransfer/ui/GalleryUiPolicyTest.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/DownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/MediaStoreCollectionPolicy.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/SafDocumentDownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RoomRuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/entity/DownloadCommitEntity.kt`
+- Create: `app/src/main/java/com/camtransfer/persistence/entity/RuntimeRecoveryEntity.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/dao/DownloadJournalDao.kt`
+- Create: `app/src/main/java/com/camtransfer/persistence/dao/RuntimeRecoveryDao.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/CamTransferDatabase.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeDatabaseFactory.kt`
+- Add: `app/schemas/com.camtransfer.persistence.CamTransferDatabase/4.json`
+- Test: `app/src/test/java/com/camtransfer/download/MediaStoreCollectionPolicyTest.kt`
+- Test: `app/src/test/java/com/camtransfer/download/DownloadSinkReconciliationTest.kt`
+- Test: `app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/persistence/RoomRuntimeJournalTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeDatabaseFactoryTest.kt`
 
-- [ ] **Step 1: 缩略图全屏 current-only**
+- [ ] **Step 1: Write RED collection and staging tests**
 
-页面只有在 settled/current 时提交 explicit preview intent；Compose 预创建相邻页面不得触发 camera request。首屏始终先显示 thumbnail/cache。
+Recognized RAF `image/x-fuji-raf -> Images`; unknown binary -> Downloads. Assert staging path is under `filesDir/camera-download-staging`, never cache.
 
-- [ ] **Step 2: HD 全屏复用 HD pipeline**
+- [ ] **Step 2: Write RED failure/reconcile tests**
 
-进入时提交 `FullScreen(currentHandle)`；settle 后更新 current；退出时返回 handle + snapshot identity，并按当前 snapshot 恢复滚动位置。
+Cover provider insert exception, update count 0, post-publish `IS_PENDING != 0`, size mismatch, normalized MIME/name, crash after publish before journal completion, cancelled copy, and local reconcile without a camera gateway.
 
-- [ ] **Step 3: 下载暂停展示**
+Keep the existing `download_commit.stagingUriOrPath` and `download_commit.commitPhase` DB column names; map them to domain names `appStagingPath` and `commitStage` in `RoomRuntimeJournal` without renaming/rebuilding those columns. Add the provider URI, error class/message, update count, expected bytes, and actual bytes as new nullable/defaulted commit columns.
 
-下载期间 UI 显示 cached image；未缓存项显示“相机正在传输，暂停加载新图片”。禁止重新连接、重新配对或重建 Gallery session。
+Create singleton table `runtime_recovery` (`id=1`, `lastStopCause`, nullable `lastSessionID`, `lastGeneration`, `cameraRecoveryRequired`, nullable `activeBatchID`, `updatedAtEpochMillis`) with its own DAO and `RuntimeJournal` API. This record persists service/session stop evidence even when no download commit exists; batch/item/commit state remains in the existing download tables. Add a Room `3 -> 4` migration/reopen test with `MigrationTestHelper` and a real file-backed v3 database proving both the commit mappings and singleton runtime-recovery record survive process recreation. Update `CameraRuntimeDatabaseFactory` and its production-wiring test to require the complete `MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4` chain plus `RoomRuntimeJournal` and production `MediaStoreDownloadSink` wiring. Keep `SafDocumentDownloadSink` source-compatible and run its existing reconciliation tests. These v4 fields/tables are the final schema used by Task 8; Task 8 must not introduce an implicit v5.
 
-- [ ] **Step 4: 测试并提交**
+- [ ] **Step 3: Run RED**
 
-```bash
-./gradlew :app:testDebugUnitTest --tests '*BrowseViewModelSnapshotTest' --tests '*GalleryUiPolicyTest'
-git add app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt app/src/main/java/com/camtransfer/ui app/src/test/java/com/camtransfer/viewmodel/BrowseViewModelSnapshotTest.kt app/src/test/java/com/camtransfer/ui/GalleryUiPolicyTest.kt
-git commit -m "refactor(android): make gallery ui intent only"
-```
+Run: `./gradlew :app:testDebugUnitTest --tests '*MediaStoreCollectionPolicyTest' --tests '*DownloadSinkReconciliationTest' --tests '*CameraDownloadRuntimeTest' --tests '*RoomRuntimeJournalTest' --tests '*CameraRuntimeDatabaseFactoryTest'`
 
-## Task 11: Typed transport loss、diagnostics 和 terminal fence
+- [ ] **Step 4: Implement durable staging and short commit critical section**
+
+Transfer writes App file first. Persist provider URI before copy. Copy is cancellable. Only `publish -> readback -> journal transition` runs in `NonCancellable`. Readback validates pending, size, compatible MIME, and display name. Delete App staging only after `READBACK_VERIFIED`.
+
+- [ ] **Step 5: Migrate WIP safely**
+
+Reuse WIP evidence that a completed provider object can be adopted, but do not make the provider row the sole staging owner and do not abort/delete complete evidence on recoverable failure.
+
+- [ ] **Step 6: Run GREEN and commit**
+
+Run Step 3. Expected: PASS.
+
+Commit: `feat(android): make media store commit recoverable`
+
+## Task 7: Typed transport loss and production compatibility fail-closed
 
 **Files:**
+- Modify: `app/src/main/java/com/camtransfer/media/CameraTransportOperations.kt`
 - Modify: `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
-- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeCommand.kt`
-- Modify: `app/src/main/java/com/camtransfer/runtime/CameraRuntimeReducer.kt`
 - Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
-- Modify: `app/src/main/java/com/camtransfer/service/DiagnosticLog.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/CameraConnectionPlanResolver.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/CameraCompatibilityRegistry.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/CameraConnectionPlan.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt`
+- Modify: `app/src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt`
+- Modify: `app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshakeMode.kt`
+- Modify: `app/src/main/java/com/camtransfer/protocol/PtpCommands.kt`
 - Test: `app/src/test/java/com/camtransfer/media/CameraMediaSchedulerTest.kt`
 - Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/connection/CameraConnectionPlanResolverTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/connection/CameraCompatibilityRegistryTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/connection/FujifilmProtocolEngineContractTest.kt`
+- Test: `app/src/test/java/com/camtransfer/protocol/CameraVendorThumbnailReadPolicyTest.kt`
 
-- [ ] **Step 1: 定义 transport loss evidence**
+- [ ] **Step 1: Write RED transport ordering test**
 
-```kotlin
-data class CameraTransportLossEvidence(
-    val sessionID: UUID,
-    val generation: Long,
-    val operation: CameraMediaCommandOperation,
-    val cause: CameraTransportLossCause,
-)
-```
+Record events and assert `fence-invalidated, failure-published, transport-terminated, children-joined`; cleanup failure must not replace the original typed cause. Concurrent/repeated PTP and Wi-Fi fatal notifications must publish one typed failure and close physical transport exactly once.
 
-- [ ] **Step 2: 分类错误**
+- [ ] **Step 2: Write RED compatibility tests**
 
-EOF/socket reset/fatal PTP/reset-mode failure → terminal；decode/unsupported content → content failure；用户取消 → cancelled。Terminal 只回灌一次，撤销全部 leases，关闭 lane，并由 Runtime 唯一执行 session teardown。
+Required unresolved family/GATT/PTP facts reject the current barrier. RememberedGallery does not run pairing writes unless authorization facts explicitly require it. Generic strategies require explicit `requiredFacts` contracts.
 
-- [ ] **Step 3: 加入可计数 diagnostics**
+- [ ] **Step 3: Run RED**
 
-至少记录 admission transition、leaseID、session/generation、format counts、viewport classification、HD priority、preview validation、download hydration、MediaStore target、fresh transfer size 和 terminal loss。
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraMediaSchedulerTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*CameraConnectionPlanResolverTest' --tests '*CameraCompatibilityRegistryTest' --tests '*FujifilmProtocolEngineContractTest' --tests '*CameraVendorThumbnailReadPolicyTest'`
 
-- [ ] **Step 4: 测试并提交**
+- [ ] **Step 4: Implement minimal fail-closed behavior**
 
-```bash
-./gradlew :app:testDebugUnitTest --tests '*CameraMediaSchedulerTest' --tests '*DefaultCameraSessionRuntimeTest'
-git add app/src/main/java/com/camtransfer/media app/src/main/java/com/camtransfer/runtime app/src/main/java/com/camtransfer/service/DiagnosticLog.kt app/src/test/java/com/camtransfer/media app/src/test/java/com/camtransfer/runtime
-git commit -m "feat(android): propagate terminal media transport loss"
-```
+Keep model name as a fact, never a Runtime branch key. Add explicit `requiredFacts` to Plan/strategy contracts and enforce them in Resolver and ProtocolEngine. RememberedGallery skips pairing writes unless authorization facts require them. Only now migrate RAW companion selection behind an explicit capability; never make `handle + 1` universal. Preserve typed `operation/causeKind/session/generation/commandID`. Publish failure before best-effort cleanup.
 
-## Task 12: 全量验证、APK 和真机证据
+- [ ] **Step 5: Run GREEN and commit**
+
+Run Step 3. Expected: PASS.
+
+Commit: `fix(android): fail closed on terminal transport and unknown facts`
+
+## Task 8: Foreground Service and cold-start recovery
 
 **Files:**
-- Modify only if evidence documentation is needed: `docs/android-current-execution-logic.md`
-- Create: `docs/superpowers/verification/2026-08-14-android-gallery-media-terminal-evidence.md`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeServicePolicy.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeServiceController.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/persistence/RoomRuntimeJournal.kt`
+- Modify: `app/src/main/java/com/camtransfer/MainActivity.kt`
+- Modify: `app/src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt`
+- Modify: `app/src/main/AndroidManifest.xml`
+- Test: `app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeServicePolicyTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeClientTest.kt`
+- Test: `app/src/test/java/com/camtransfer/viewmodel/CameraRuntimeViewModelTest.kt`
+- Test: `app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt`
+- Test: `app/src/test/java/com/camtransfer/download/DownloadSinkReconciliationTest.kt`
+- Create: `app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeServiceLifecycleTest.kt`
 
-- [ ] **Step 1: dirty diff boundary check**
+- [ ] **Step 1: Write RED service-policy tests**
+
+Assert live SessionPrepared/GalleryReady uses connectedDevice FGS; RecoveryOfferAvailable uses no FGS; LocalCommitRecovering never uses connectedDevice; unconfirmed CameraTransferRecoveryRequired does not create a session; confirmed CameraTransferRecovering does.
+
+- [ ] **Step 2: Run RED**
+
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraRuntimeServicePolicyTest' --tests '*CameraRuntimeServiceLifecycleTest' --tests '*DefaultCameraSessionRuntimeTest' --tests '*CameraRuntimeClientTest' --tests '*CameraRuntimeViewModelTest' --tests '*CameraDownloadRuntimeTest' --tests '*DownloadSinkReconciliationTest'`
+
+- [ ] **Step 3: Implement started/bound lifecycle**
+
+All Connect/Quick/Download/Recovery commands ensure a started service before dispatch. `onDestroy()` invalidates fence and persists stop cause before best-effort cleanup; it is not user cancel. Cold start automatically local-reconciles and never restores old sockets, PTP transaction IDs, lane, or fence.
+
+Split Service entry explicitly: `CameraRuntimeServiceController.ensureCameraForegroundStarted()` is used only before commands that may create/hold a physical camera session and may start `connectedDevice` FGS; `CameraRuntimeClient.bindForForegroundLocalRecovery()` uses `bindService(BIND_AUTO_CREATE)` while the App is foreground and does not call `startForegroundService` or claim `connectedDevice`. If local recovery discovers missing camera bytes, it persists/publishes `CameraTransferRecoveryRequired` and stops; only the user's confirmed recovery command takes the camera-FGS path. Controller/client tests assert the exact Android API path and Service action for each case.
+
+- [ ] **Step 4: Implement the selected local recovery execution**
+
+Do not add WorkManager or `dataSync` FGS in this closure. `LocalCommitRecovering` runs only while the App is foreground and bound; when the App leaves foreground, cancel the provider copy at its cancellable boundary, persist the exact commit stage, and resume local-first on the next foreground/App creation. OEM kill is recovered on the next App/Service creation. `LocalCommitRecovering` never uses `connectedDevice`; camera reconnect waits for user confirmation.
+
+`MainActivity` owns exactly one Activity-scoped instance via `private val runtimeViewModel by viewModels<CameraRuntimeViewModel>()`, passes that same instance into `CamTransferApp(runtimeVM = runtimeViewModel, ...)`, and forwards `onStart/onStop` through its single `CameraRuntimeClient` to `CameraSessionRuntime`; binding lifetime is not treated as foreground truth. The Runtime owns the transition and tells the download/commit owner to pause or resume. Add tests proving the same VM/client receives both UI commands and lifecycle signals, `foreground(false)` is observed before any further local-copy admission, background transition persists a resumable local-commit stage without user cancel, and the next foreground signal resumes without a camera gateway.
+
+Add `suspend fun setAppForeground(isForeground: Boolean)` to `CameraSessionRuntime`; Client and ViewModel never cast to `DefaultCameraSessionRuntime`. `DefaultCameraSessionRuntime` is the sole lifecycle policy owner and delegates pause/resume to `CameraDownloadRuntime`/`MediaStoreDownloadSink` at the cancellable provider-copy boundary.
+
+- [ ] **Step 5: Run GREEN and commit**
+
+Run Step 2. Expected: PASS.
+
+Commit: `feat(android): recover runtime across service recreation`
+
+## Task 9: Structured Runtime diagnostics for device acceptance
+
+**Files:**
+- Modify: `app/src/main/java/com/camtransfer/runtime/telemetry/CameraRuntimeLogEvent.kt`
+- Modify: `app/src/main/java/com/camtransfer/service/DiagnosticLog.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt`
+- Modify: `app/src/main/java/com/camtransfer/catalog/CameraCatalogRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryThumbnailPipeline.kt`
+- Modify: `app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipeline.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt`
+- Modify: `app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt`
+- Modify: `app/src/main/java/com/camtransfer/quickdownload/QuickDownloadUseCase.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/CameraConnectionOrchestrator.kt`
+- Modify: `app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/telemetry/CameraRuntimeLogEventTest.kt`
+- Test: `app/src/test/java/com/camtransfer/service/DiagnosticLogTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/connection/CameraConnectionOrchestratorTest.kt`
+- Test: `app/src/test/java/com/camtransfer/runtime/connection/FujifilmProtocolEngineContractTest.kt`
+
+- [ ] **Step 1: Write RED event-schema tests**
+
+Every event renders `event`, `sessionID`, `generation`, `executionState`, `owner`, optional handle, outcome, elapsedMs, and correlation IDs. Redaction tests must reject Wi-Fi credentials, BLE payload secrets, local full paths, and raw stack data.
+
+- [ ] **Step 2: Run RED**
+
+Run: `./gradlew :app:testDebugUnitTest --tests '*CameraRuntimeLogEventTest' --tests '*DiagnosticLogTest'`
+
+- [ ] **Step 3: Wire production events**
+
+Emit execution transition and connection barrier causal events from Orchestrator/ProtocolEngine; admission requested/granted/rejected/released; Catalog query/resolved/installed/metadata revision; Thumbnail/HD encoded/decode/failure; Quick rule/matched/no-match/routed; submission accepted/rejected; transfer verified; MediaStore started/published/readback/failed; user cancel/system stop; transport lost; service lifecycle/recovery. At Download admission close, emit one bounded `DOWNLOAD_GALLERY_REQUEST_SUMMARY` with accepted/rejected/requested counts so “zero Gallery camera requests” is positive evidence rather than absence of logs.
+
+Use one injected telemetry sink; do not make each owner invent unrelated log strings.
+
+- [ ] **Step 4: Verify causal fields and commit**
+
+Run Step 2 plus `./gradlew :app:testDebugUnitTest --tests '*DefaultCameraSessionRuntimeTest' --tests '*CameraDownloadRuntimeTest' --tests '*CameraGalleryThumbnailPipelineTest' --tests '*CameraGalleryHDPreviewPipelineTest' --tests '*CameraConnectionOrchestratorTest' --tests '*FujifilmProtocolEngineContractTest'`. Each production-owner test injects one recording telemetry sink and asserts the actual Runtime, Catalog, Quick, MediaStore, Service, Orchestrator, and ProtocolEngine path emits the required event and correlation fields; DTO render tests alone are insufficient.
+
+Commit: `feat(android): add terminal media runtime diagnostics`
+
+## Task 10: Full review, automated gates, APK, phone, and camera evidence
+
+**Files:**
+- Review all files changed since `1176543e`
+- Evidence output: `app/build/outputs/apk/debug/app-debug.apk`
+
+- [ ] **Step 1: Request spec-compliance and code-quality review**
+
+Review every requirement in the design and every migrated WIP item. Fix all Critical/Important findings with a new RED/GREEN cycle.
+
+- [ ] **Step 2: Run targeted and full gates**
 
 ```bash
-git status --short
+rm -f app/build/test-results/testDebugUnitTest/TEST-*.xml
+./gradlew :app:testDebugUnitTest --console=plain
+./gradlew :app:assembleDebug --console=plain
+./gradlew :app:lintDebug --console=plain
 git diff --check
-git diff --name-only origin/main...HEAD
+python3 - <<'PY'
+from pathlib import Path
+from xml.etree import ElementTree
+
+totals = {key: 0 for key in ("tests", "failures", "errors", "skipped")}
+files = sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+assert files, "no fresh test XML files"
+for path in files:
+    root = ElementTree.parse(path).getroot()
+    for key in totals:
+        totals[key] += int(root.attrib.get(key, 0))
+print({"xml_files": len(files), **totals})
+assert totals["failures"] == totals["errors"] == 0
+PY
 ```
 
-Expected: 无 whitespace error；用户原有 dirty WIP 未被清理或覆盖。
+Parse `app/build/test-results/testDebugUnitTest/TEST-*.xml` and report exact tests/failures/errors/skipped, including the actual count for each targeted suite. Do not infer counts from Gradle's success line.
 
-- [ ] **Step 2: 全量单测**
+- [ ] **Step 3: Record ancestry and APK**
 
 ```bash
-./gradlew :app:testDebugUnitTest
+git rev-parse HEAD
+git merge-base HEAD 0dcec69011db28b3e762df70ae3ae4dd5560135f
+git rev-list --left-right --count 0dcec69011db28b3e762df70ae3ae4dd5560135f...HEAD
+APK_ABSOLUTE_PATH="$(pwd)/app/build/outputs/apk/debug/app-debug.apk"
+shasum -a 256 "$APK_ABSOLUTE_PATH"
 ```
 
-Expected: exit 0；记录实际 tests 数和 failures 数。
-
-- [ ] **Step 3: lint 和 build**
-
-```bash
-./gradlew :app:lintDebug :app:assembleDebug
-```
-
-Expected: exit 0；记录 lint error/warning 和 APK 路径、SHA256。
-
-- [ ] **Step 4: 安装和启动**
+- [ ] **Step 4: Install and launch Xiaomi phone**
 
 ```bash
 adb devices -l
-adb -s 1272698e install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s 1272698e shell am force-stop com.camtransfer
-adb -s 1272698e shell monkey -p com.camtransfer -c android.intent.category.LAUNCHER 1
-adb -s 1272698e shell pidof com.camtransfer
+DEVICE_SERIALS="$(adb devices -l | awk 'NR > 1 && $2 == "device" { print $1 }')"
+DEVICE_COUNT="$(printf '%s\n' "$DEVICE_SERIALS" | awk 'NF { count++ } END { print count + 0 }')"
+test "$DEVICE_COUNT" -eq 1
+DEVICE_SERIAL="$DEVICE_SERIALS"
+SDK_DIR="$(sed -n 's/^sdk.dir=//p' local.properties)"
+APK_ANALYZER="$SDK_DIR/cmdline-tools/latest/bin/apkanalyzer"
+test -x "$APK_ANALYZER"
+APK_ABSOLUTE_PATH="$(pwd)/app/build/outputs/apk/debug/app-debug.apk"
+APK_VERSION_NAME="$($APK_ANALYZER manifest version-name "$APK_ABSOLUTE_PATH")"
+APK_VERSION_CODE="$($APK_ANALYZER manifest version-code "$APK_ABSOLUTE_PATH")"
+APK_SHA256="$(shasum -a 256 "$APK_ABSOLUTE_PATH" | awk '{print $1}')"
+RUN_TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+APK_SHA_PREFIX="$(printf '%.12s' "$APK_SHA256")"
+DEVICE_LOG_DIR="$(pwd)/tmp/device-logs/android-terminal-closure/${RUN_TIMESTAMP}-${DEVICE_SERIAL}-${APK_VERSION_NAME}-${APK_SHA_PREFIX}"
+DEVICE_LOG_PATH="$DEVICE_LOG_DIR/runtime.log"
+mkdir -p "$DEVICE_LOG_DIR"
+adb -s "$DEVICE_SERIAL" install -r "$APK_ABSOLUTE_PATH"
+adb -s "$DEVICE_SERIAL" shell pm path com.camtransfer
+INSTALLED_PACKAGE="$(adb -s "$DEVICE_SERIAL" shell dumpsys package com.camtransfer | rg 'versionName=|versionCode=' | tr -d '\r')"
+printf '%s\n' "$INSTALLED_PACKAGE"
+printf '%s\n' "$INSTALLED_PACKAGE" | rg "versionName=${APK_VERSION_NAME}"
+printf '%s\n' "$INSTALLED_PACKAGE" | rg "versionCode=${APK_VERSION_CODE}"
+adb -s "$DEVICE_SERIAL" logcat -c
+adb -s "$DEVICE_SERIAL" shell mkdir -p /sdcard/Download/camtransfer-terminal-closure
+adb -s "$DEVICE_SERIAL" shell rm -f /sdcard/Download/camtransfer-terminal-closure/runtime.log
+DEVICE_LOGCAT_PID="$(adb -s "$DEVICE_SERIAL" shell 'logcat -f /sdcard/Download/camtransfer-terminal-closure/runtime.log -v threadtime >/dev/null 2>&1 & echo $!' | tr -d '\r')"
+case "$DEVICE_LOGCAT_PID" in ''|*[!0-9]*) exit 1 ;; esac
+adb -s "$DEVICE_SERIAL" shell ps -A | rg "[[:space:]]${DEVICE_LOGCAT_PID}[[:space:]].*logcat"
+adb -s "$DEVICE_SERIAL" shell am force-stop com.camtransfer
+adb -s "$DEVICE_SERIAL" shell log -t CamTransferAcceptance "LAUNCH_BEGIN"
+adb -s "$DEVICE_SERIAL" shell monkey -p com.camtransfer -c android.intent.category.LAUNCHER 1
+adb -s "$DEVICE_SERIAL" shell pidof com.camtransfer
+adb -s "$DEVICE_SERIAL" shell dumpsys activity activities | rg 'mResumedActivity|topResumedActivity' | rg 'com.camtransfer'
+adb -s "$DEVICE_SERIAL" shell log -t CamTransferAcceptance "LAUNCH_END"
+# Complete launch/camera actions, then stop only the recorded device-side logcat process.
+adb -s "$DEVICE_SERIAL" shell kill -0 "$DEVICE_LOGCAT_PID"
+adb -s "$DEVICE_SERIAL" shell kill "$DEVICE_LOGCAT_PID"
+! adb -s "$DEVICE_SERIAL" shell kill -0 "$DEVICE_LOGCAT_PID" 2>/dev/null
+adb -s "$DEVICE_SERIAL" pull /sdcard/Download/camtransfer-terminal-closure/runtime.log "$DEVICE_LOG_PATH"
+test -s "$DEVICE_LOG_PATH"
+rg 'CamTransferAcceptance: LAUNCH_BEGIN' "$DEVICE_LOG_PATH"
+rg 'CamTransferAcceptance: LAUNCH_END' "$DEVICE_LOG_PATH"
+! rg 'FATAL EXCEPTION|Process: com.camtransfer.*has died' "$DEVICE_LOG_PATH"
+shasum -a 256 "$DEVICE_LOG_PATH"
+adb -s "$DEVICE_SERIAL" shell getprop ro.product.model
+adb -s "$DEVICE_SERIAL" shell getprop ro.build.version.release
+adb -s "$DEVICE_SERIAL" shell getprop ro.build.display.id
 ```
 
-Expected: device online、install success、App 有 PID。若 serial 变化，先用 `adb devices -l` 的唯一在线真机 serial，不猜测设备。
+If unlock/confirmation is required, finish all other gates first, then ask the user.
 
-- [ ] **Step 5: 真机相机矩阵**
+- [ ] **Step 5: Run real-camera matrix when available**
 
-依次证明连接、Catalog 总数、JPG/RAW/HEIF/VIDEO filter、thumbnail、HD single-flight、manual original/compressed、Quick Download、download 期间零新图片请求、cancel return、transport loss/recovery。
+Start continuous logcat before touching the camera and save it at the Step 4 absolute `$DEVICE_LOG_PATH`. Record matrix start/end markers. Success predicates are the Task 9 structured events for BLE, Wi-Fi, PTP, Catalog counts, JPG input/output/unknown, Thumbnail scroll/revisit, Thumbnail-to-HD current/adjacent, HD list/fullscreen, Manual original/compressed, Quick first/subsequent, zero Gallery camera requests during Download, MediaStore published/readback, user cancel, network loss, local reconcile, confirmed camera recovery, and Gallery/Home routing. Any row without matching begin/end/outcome events is `未验证`.
 
-必须从 logcat/diagnostic DB 给出计数和时间线。没有真实相机时明确写“未验证”，不能用 unit/build 代替。
+Before each named matrix row run `adb -s "$DEVICE_SERIAL" shell log -t CamTransferAcceptance "MATRIX_${ROW}_BEGIN"`; perform the recorded user/camera action; then inject `MATRIX_${ROW}_END`. Save camera model/firmware, correlation ID, begin/end timestamps, expected events, observed outcome, and artifact path. For process recreation, execute `adb -s "$DEVICE_SERIAL" shell am force-stop com.camtransfer`, relaunch with the Step 4 `monkey` command, and require `PROCESS_RECREATED` plus the expected local-reconcile/recovery-offer event. For network loss, disable the camera Wi-Fi/PTP link during an admitted operation and require the typed transport-loss ordering from Task 7. During download, require `DOWNLOAD_GALLERY_REQUEST_SUMMARY requested=0 accepted=0`; absence of Gallery log lines is not proof. Any missing begin/end/correlation/outcome remains `未验证`.
 
-- [ ] **Step 6: 最终 review**
+- [ ] **Step 6: Final commit only after fresh verification**
 
-逐条对照设计文档 12 个章节，确认每个硬约束都有代码 owner、自动化测试和证据边界。然后使用 `superpowers:requesting-code-review`；修复所有 Critical/Important 后重新执行 Steps 1–5。
+Commit any verification-driven fixes with scoped files. Do not merge/push main and do not upload a store build.
