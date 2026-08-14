@@ -19,8 +19,10 @@ import com.camtransfer.runtime.connection.CameraConnectionRetryPolicy
 import com.camtransfer.runtime.connection.CameraConnectionStrategies
 import com.camtransfer.runtime.connection.CameraConnectionTimeoutPolicy
 import com.camtransfer.runtime.connection.CameraPairingPersistenceEvidence
+import com.camtransfer.runtime.connection.CameraPairingAuthorizationFact
 import com.camtransfer.runtime.connection.CameraPtpInitEvidence
 import com.camtransfer.runtime.connection.CameraPtpTransport
+import com.camtransfer.runtime.connection.CameraRequiredCompatibilityFact
 import com.camtransfer.runtime.connection.CameraRuleProvenance
 import com.camtransfer.runtime.connection.CameraSupportStatus
 import com.camtransfer.runtime.connection.DefaultFujifilmProtocolEngine
@@ -116,7 +118,12 @@ internal class VendorWifiCameraSessionFactory(
                 connectionSessionID = context.identity.sessionID,
                 generation = context.identity.generation,
                 isCurrent = { context.acceptsCallback(context.expectedCameraID) },
-                initialFacts = CameraCompatibilityFacts(bootstrap = true),
+                initialFacts = CameraCompatibilityFacts(
+                    bootstrap = true,
+                    pairingAuthorization = primitives.pairingRecord(context.expectedCameraID)?.let {
+                        CameraPairingAuthorizationFact.SATISFIED
+                    },
+                ),
                 registry = productionCompatibilityRegistry(productionWifiAttemptTimeoutMillis()),
                 engine = engine,
                 timeoutPolicy = productionConnectionTimeoutPolicy(),
@@ -145,18 +152,30 @@ internal fun productionCompatibilityRegistry(
         CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
         CameraVendorBleProfile.AP_STATE_CHAR,
     )
-    val productionStrategies = CameraConnectionStrategies.baseline().copy(
+    val bootstrapStrategies = CameraConnectionStrategies.baseline(
+        requiredFacts = setOf(CameraRequiredCompatibilityFact.PAIRING_WRITE_AUTHORIZATION),
+    ).copy(
         retryPolicy = CameraConnectionRetryPolicy.DEFAULT.copy(
             wifiMaxAttempts = 3,
             attemptTimeoutMillisByBarrier = CameraConnectionRetryPolicy.DEFAULT.attemptTimeoutMillisByBarrier +
                 (com.camtransfer.runtime.connection.CameraConnectionBarrier.WIFI_BOUND to wifiAttemptTimeoutMillis),
         ),
     )
-    val clientIpInitStrategies = productionStrategies.copy(
-        initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_CLIENT_IP_INIT,
+    val gattStrategies = bootstrapStrategies.copy(
+        requiredFacts = setOf(
+            CameraRequiredCompatibilityFact.PAIRING_WRITE_AUTHORIZATION,
+            CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY,
+            CameraRequiredCompatibilityFact.GATT_CAPABILITIES,
+        ),
     )
-    val zeroIpInitStrategies = productionStrategies.copy(
+    val wireRequiredFacts = gattStrategies.requiredFacts + CameraRequiredCompatibilityFact.PTP_INIT
+    val clientIpInitStrategies = gattStrategies.copy(
+        initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_CLIENT_IP_INIT,
+        requiredFacts = wireRequiredFacts,
+    )
+    val zeroIpInitStrategies = gattStrategies.copy(
         initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES_ZERO_IP_INIT,
+        requiredFacts = wireRequiredFacts,
     )
     return CameraCompatibilityRegistry(
         schemaVersion = 1,
@@ -171,7 +190,7 @@ internal fun productionCompatibilityRegistry(
                     source = "android-current-wire-baseline",
                     evidence = "wire-preserving production adapters",
                 ),
-                strategies = productionStrategies,
+                strategies = bootstrapStrategies,
             ),
             CameraCompatibilityRule(
                 id = "android-legacy-gatt-baseline",
@@ -183,7 +202,7 @@ internal fun productionCompatibilityRegistry(
                     source = "android-current-wire-baseline",
                     evidence = "legacy pairing and transfer activation capabilities",
                 ),
-                strategies = productionStrategies.copy(
+                strategies = gattStrategies.copy(
                     activation = ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
                 ),
             ),
@@ -197,7 +216,7 @@ internal fun productionCompatibilityRegistry(
                     source = "android-current-wire-baseline",
                     evidence = "modern pairing and transfer activation capabilities",
                 ),
-                strategies = productionStrategies.copy(
+                strategies = gattStrategies.copy(
                     activation = ActivationStrategyID.MODERN_IMAGE_TRANSFER,
                 ),
             ),

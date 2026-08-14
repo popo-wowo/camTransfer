@@ -1,6 +1,7 @@
 package com.camtransfer.runtime.connection
 
 enum class CameraUnresolvedFact {
+    PAIRING_WRITE_AUTHORIZATION,
     COMPATIBILITY_FAMILY,
     MODEL,
     FIRMWARE,
@@ -94,6 +95,7 @@ object CameraConnectionPlanResolver {
                 galleryBootstrapStrategy = strategies.galleryBootstrap,
                 initialCatalogStrategy = strategies.initialCatalog,
                 retryPolicy = strategies.retryPolicy,
+                requiredFacts = strategies.requiredFacts,
                 matchedRuleId = selected.id,
                 bleEndpointStrategies = strategies.bleEndpointStrategies,
             ),
@@ -122,6 +124,12 @@ object CameraConnectionPlanResolver {
         facts: CameraCompatibilityFacts,
         registry: CameraCompatibilityRegistry,
     ): Set<CameraUnresolvedFact> = buildSet {
+        if (facts.pairingAuthorization == null && registry.rules.any {
+                CameraRequiredCompatibilityFact.PAIRING_WRITE_AUTHORIZATION in it.strategies.requiredFacts
+            }
+        ) {
+            add(CameraUnresolvedFact.PAIRING_WRITE_AUTHORIZATION)
+        }
         if (facts.compatibilityFamily == null) add(CameraUnresolvedFact.COMPATIBILITY_FAMILY)
         if (facts.modelName == null) add(CameraUnresolvedFact.MODEL)
         if (facts.firmwareVersion == null) add(CameraUnresolvedFact.FIRMWARE)
@@ -142,6 +150,32 @@ object CameraConnectionPlanResolver {
             add(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES)
         }
         if (facts.successfulInit == null && facts.operationTransport == null && facts.functionEvidence == null) {
+            add(CameraUnresolvedFact.TYPED_WIRE_EVIDENCE)
+        }
+    }
+
+    internal fun unresolvedRequiredFacts(
+        facts: CameraCompatibilityFacts,
+        requiredFacts: Set<CameraRequiredCompatibilityFact>,
+    ): Set<CameraUnresolvedFact> = buildSet {
+        if (CameraRequiredCompatibilityFact.PAIRING_WRITE_AUTHORIZATION in requiredFacts &&
+            facts.pairingAuthorization == null
+        ) {
+            add(CameraUnresolvedFact.PAIRING_WRITE_AUTHORIZATION)
+        }
+        if (CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY in requiredFacts &&
+            facts.compatibilityFamily == null
+        ) {
+            add(CameraUnresolvedFact.COMPATIBILITY_FAMILY)
+        }
+        if (CameraRequiredCompatibilityFact.GATT_CAPABILITIES in requiredFacts &&
+            (facts.discoveredServices.isEmpty() || facts.discoveredCharacteristics.isEmpty())
+        ) {
+            add(CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES)
+        }
+        if (CameraRequiredCompatibilityFact.PTP_INIT in requiredFacts &&
+            (facts.successfulInit == null || facts.operationTransport == null)
+        ) {
             add(CameraUnresolvedFact.TYPED_WIRE_EVIDENCE)
         }
     }

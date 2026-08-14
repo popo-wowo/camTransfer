@@ -38,6 +38,10 @@ enum class CameraRuleRejectionReason {
     SUCCESSFUL_INIT,
     OPERATION_TRANSPORT,
     FUNCTION_EVIDENCE,
+    REQUIRED_PAIRING_WRITE_AUTHORIZATION_FACT,
+    REQUIRED_COMPATIBILITY_FAMILY_FACT,
+    REQUIRED_GATT_CAPABILITY_FACTS,
+    REQUIRED_PTP_INIT_FACTS,
     LOWER_PRIORITY,
     AMBIGUOUS_HIGHEST_PRIORITY,
     EQUIVALENT_RULE_STABLE_SELECTION,
@@ -71,6 +75,11 @@ class CameraCompatibilityRule(
         } else {
             require(strategies == CameraConnectionStrategies.unsupported()) {
                 "unsupported rules must use only unsupported strategies and retry policy"
+            }
+        }
+        if (CameraRequiredCompatibilityFact.PTP_INIT in strategies.requiredFacts) {
+            require(successfulInit != null && operationTransport != null) {
+                "PTP-required strategies must declare INIT and operation transport predicates"
             }
         }
         when (evidenceTier) {
@@ -114,6 +123,23 @@ class CameraCompatibilityRule(
         }
         if (functionEvidence != null && functionEvidence != facts.functionEvidence) {
             add(CameraRuleRejectionReason.FUNCTION_EVIDENCE)
+        }
+        CameraConnectionPlanResolver.unresolvedRequiredFacts(facts, strategies.requiredFacts).forEach { unresolved ->
+            add(
+                when (unresolved) {
+                    CameraUnresolvedFact.PAIRING_WRITE_AUTHORIZATION ->
+                        CameraRuleRejectionReason.REQUIRED_PAIRING_WRITE_AUTHORIZATION_FACT
+                    CameraUnresolvedFact.COMPATIBILITY_FAMILY ->
+                        CameraRuleRejectionReason.REQUIRED_COMPATIBILITY_FAMILY_FACT
+                    CameraUnresolvedFact.REQUIRED_GATT_CAPABILITIES ->
+                        CameraRuleRejectionReason.REQUIRED_GATT_CAPABILITY_FACTS
+                    CameraUnresolvedFact.TYPED_WIRE_EVIDENCE ->
+                        CameraRuleRejectionReason.REQUIRED_PTP_INIT_FACTS
+                    CameraUnresolvedFact.MODEL,
+                    CameraUnresolvedFact.FIRMWARE,
+                    -> error("model and firmware are not executable required facts")
+                },
+            )
         }
     }
 }

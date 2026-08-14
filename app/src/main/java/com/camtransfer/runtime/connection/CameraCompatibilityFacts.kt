@@ -13,6 +13,18 @@ enum class CameraPtpTransport {
     STANDARD_PTP_IP,
 }
 
+enum class CameraRequiredCompatibilityFact {
+    PAIRING_WRITE_AUTHORIZATION,
+    COMPATIBILITY_FAMILY,
+    GATT_CAPABILITIES,
+    PTP_INIT,
+}
+
+enum class CameraPairingAuthorizationFact {
+    SATISFIED,
+    REQUIRED,
+}
+
 data class CameraPtpInitEvidence(
     val strategy: PtpInitStrategyID,
     val transport: CameraPtpTransport,
@@ -26,6 +38,7 @@ data class CameraFunctionEvidence(
 
 class CameraCompatibilityFacts(
     val bootstrap: Boolean = false,
+    val pairingAuthorization: CameraPairingAuthorizationFact? = null,
     val compatibilityFamily: CameraCompatibilityFamily? = null,
     val modelName: String? = null,
     val firmwareVersion: String? = null,

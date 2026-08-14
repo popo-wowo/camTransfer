@@ -727,7 +727,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             CameraTransportKind.WIFI_PTP,
             4,
         )
-        val strategies = CameraConnectionStrategies.baseline()
+        val strategies = CameraConnectionStrategies.baseline(emptySet())
         val plan = CameraConnectionPlan(
             id = CameraConnectionPlanID("test-plan"),
             revision = 1,
@@ -740,6 +740,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             galleryBootstrapStrategy = strategies.galleryBootstrap,
             initialCatalogStrategy = strategies.initialCatalog,
             retryPolicy = strategies.retryPolicy,
+            requiredFacts = strategies.requiredFacts,
             matchedRuleId = "wire-rule",
         )
         return FujifilmConnectionAttempt(

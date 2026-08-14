@@ -16,7 +16,7 @@ class CameraCompatibilityRegistryTest {
             bootstrapOnly = true,
             supportStatus = CameraSupportStatus.EXPERIMENTAL,
             provenance = CameraRuleProvenance("test", "pre-gatt-only"),
-            strategies = CameraConnectionStrategies.baseline(),
+            strategies = CameraConnectionStrategies.baseline(emptySet()),
         )
         val registry = CameraCompatibilityRegistry(1, 1, listOf(bootstrap))
 
@@ -40,7 +40,7 @@ class CameraCompatibilityRegistryTest {
             requiredDiscoveredCharacteristics = emptySet(),
             supportStatus = CameraSupportStatus.VERIFIED,
             provenance = CameraRuleProvenance(source = "same-device-capture", evidence = "capture-001"),
-            strategies = CameraConnectionStrategies.baseline(),
+            strategies = CameraConnectionStrategies.baseline(emptySet()),
         )
         val registry = CameraCompatibilityRegistry(schemaVersion = 1, version = 7, rules = listOf(rule))
 
@@ -64,7 +64,7 @@ class CameraCompatibilityRegistryTest {
             requiredDiscoveredCharacteristics = setOf(characteristic),
             supportStatus = CameraSupportStatus.VERIFIED,
             provenance = CameraRuleProvenance("gatt-capture", "capture-002"),
-            strategies = CameraConnectionStrategies.baseline(),
+            strategies = CameraConnectionStrategies.baseline(emptySet()),
         )
         val missing = CameraCompatibilityFacts(
             compatibilityFamily = CameraCompatibilityFamily.RED,
@@ -87,7 +87,7 @@ class CameraCompatibilityRegistryTest {
             operationTransport = CameraPtpTransport.STANDARD_PTP_IP,
             supportStatus = CameraSupportStatus.VERIFIED,
             provenance = CameraRuleProvenance("typed-capture", "capture-003"),
-            strategies = CameraConnectionStrategies.baseline(),
+            strategies = CameraConnectionStrategies.baseline(emptySet()),
             requiredAdvertisedServices = mutableServices,
         )
         mutableServices.clear()
@@ -113,7 +113,7 @@ class CameraCompatibilityRegistryTest {
             requiredDiscoveredServices = setOf(discovered),
             supportStatus = CameraSupportStatus.VERIFIED,
             provenance = CameraRuleProvenance("test", "discovered-service"),
-            strategies = CameraConnectionStrategies.baseline(),
+            strategies = CameraConnectionStrategies.baseline(emptySet()),
         )
 
         assertEquals(setOf(discovered), facts.discoveredServices)
@@ -168,9 +168,25 @@ class CameraCompatibilityRegistryTest {
                 family = CameraCompatibilityFamily.RED,
                 supportStatus = CameraSupportStatus.UNSUPPORTED,
                 provenance = CameraRuleProvenance("test", "invalid-unsupported"),
-                strategies = CameraConnectionStrategies.baseline(),
+                strategies = CameraConnectionStrategies.baseline(emptySet()),
             )
         }
+    }
+
+    @Test
+    fun genericStrategyMustDeclareItsRequiredFactsExplicitly() {
+        val strategies = CameraConnectionStrategies(
+            pairing = PairingStrategyID.VERIFIED_IMAGE_TRANSFER,
+            activation = ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
+            ptpInit = PtpInitStrategyID.VERIFIED_LEGACY_SEQUENCE,
+            negotiation = SessionNegotiationStrategyID.NOT_REQUIRED_CURRENT_BASELINE,
+            galleryBootstrap = GalleryBootstrapStrategyID.CURRENT_BASELINE,
+            initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
+            retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+            requiredFacts = emptySet(),
+        )
+
+        assertTrue(strategies.requiredFacts.isEmpty())
     }
 }
 
@@ -182,5 +198,6 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrapStrategy,
     initialCatalogStrategy,
     retryPolicy,
+    requiredFacts,
     bleEndpointStrategies,
 )

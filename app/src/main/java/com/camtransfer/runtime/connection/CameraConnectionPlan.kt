@@ -141,6 +141,7 @@ data class CameraConnectionStrategies(
     val galleryBootstrap: GalleryBootstrapStrategyID,
     val initialCatalog: InitialCatalogStrategyID,
     val retryPolicy: CameraConnectionRetryPolicy,
+    val requiredFacts: Set<CameraRequiredCompatibilityFact>,
     val bleEndpointStrategies: List<BleEndpointStrategyID> = listOf(
         BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS,
         BleEndpointStrategyID.OFFICIAL_RECONNECT_SCAN,
@@ -157,7 +158,7 @@ data class CameraConnectionStrategies(
             retryPolicy != CameraConnectionRetryPolicy.UNSUPPORTED
 
     companion object {
-        fun baseline() = CameraConnectionStrategies(
+        fun baseline(requiredFacts: Set<CameraRequiredCompatibilityFact>) = CameraConnectionStrategies(
             pairing = PairingStrategyID.VERIFIED_IMAGE_TRANSFER,
             activation = ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
             ptpInit = PtpInitStrategyID.VERIFIED_LEGACY_SEQUENCE,
@@ -165,6 +166,7 @@ data class CameraConnectionStrategies(
             galleryBootstrap = GalleryBootstrapStrategyID.CURRENT_BASELINE,
             initialCatalog = InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES,
             retryPolicy = CameraConnectionRetryPolicy.DEFAULT,
+            requiredFacts = requiredFacts,
         )
 
         fun unsupported() = CameraConnectionStrategies(
@@ -175,6 +177,7 @@ data class CameraConnectionStrategies(
             galleryBootstrap = GalleryBootstrapStrategyID.UNSUPPORTED,
             initialCatalog = InitialCatalogStrategyID.UNSUPPORTED,
             retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+            requiredFacts = emptySet(),
             bleEndpointStrategies = emptyList(),
         )
     }
@@ -198,6 +201,7 @@ data class CameraConnectionPlan(
     val galleryBootstrapStrategy: GalleryBootstrapStrategyID,
     val initialCatalogStrategy: InitialCatalogStrategyID,
     val retryPolicy: CameraConnectionRetryPolicy,
+    val requiredFacts: Set<CameraRequiredCompatibilityFact>,
     val matchedRuleId: String? = null,
     val revisionCheckpoint: CameraPlanRevisionCheckpoint? = null,
     val revisionReason: String? = null,
@@ -246,6 +250,7 @@ data class CameraConnectionPlan(
             galleryBootstrapStrategy = GalleryBootstrapStrategyID.UNSUPPORTED,
             initialCatalogStrategy = InitialCatalogStrategyID.UNSUPPORTED,
             retryPolicy = CameraConnectionRetryPolicy.UNSUPPORTED,
+            requiredFacts = emptySet(),
             bleEndpointStrategies = emptyList(),
         )
     }
@@ -259,5 +264,6 @@ private fun CameraConnectionPlan.strategies() = CameraConnectionStrategies(
     galleryBootstrapStrategy,
     initialCatalogStrategy,
     retryPolicy,
+    requiredFacts,
     bleEndpointStrategies,
 )

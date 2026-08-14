@@ -23,6 +23,8 @@ class DynamicProductionStrategyClosureTest {
 
         val legacy = CameraConnectionPlanResolver.resolve(
             CameraCompatibilityFacts(
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                compatibilityFamily = CameraCompatibilityFamily.LEGACY,
                 discoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
                 discoveredCharacteristics = requiredActivationCharacteristics,
             ),
@@ -30,6 +32,8 @@ class DynamicProductionStrategyClosureTest {
         ).plan
         val modern = CameraConnectionPlanResolver.resolve(
             CameraCompatibilityFacts(
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                compatibilityFamily = CameraCompatibilityFamily.RED,
                 discoveredServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
                 discoveredCharacteristics = requiredActivationCharacteristics,
             ),
@@ -54,6 +58,8 @@ class DynamicProductionStrategyClosureTest {
 
         val clientIp = CameraConnectionPlanResolver.resolve(
             CameraCompatibilityFacts(
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                compatibilityFamily = CameraCompatibilityFamily.LEGACY,
                 discoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
                 discoveredCharacteristics = requiredActivationCharacteristics,
                 successfulInit = CameraPtpInitEvidence(
@@ -66,6 +72,8 @@ class DynamicProductionStrategyClosureTest {
         ).plan
         val zeroIp = CameraConnectionPlanResolver.resolve(
             CameraCompatibilityFacts(
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                compatibilityFamily = CameraCompatibilityFamily.LEGACY,
                 discoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
                 discoveredCharacteristics = requiredActivationCharacteristics,
                 successfulInit = CameraPtpInitEvidence(
