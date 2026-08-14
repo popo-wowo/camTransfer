@@ -207,7 +207,9 @@ class CameraRuntimeServicePolicyTest {
             cancellationCount += 1
         }
 
-        override fun notifyTransportLost(networkHandle: Long) = Unit
+        override fun bindWifiTransport(binding: com.camtransfer.runtime.CameraWifiTransportBinding) = Unit
+
+        override fun notifyTransportLost(binding: com.camtransfer.runtime.CameraWifiTransportBinding) = Unit
 
         override suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult {
             envelopes += envelope

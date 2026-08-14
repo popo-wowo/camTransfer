@@ -1,5 +1,10 @@
 package com.camtransfer.wifi
 
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraTransportKind
+import com.camtransfer.runtime.CameraWifiTransportBinding
+import java.util.UUID
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -26,11 +31,16 @@ class WifiNetworkCallbackStateTest {
     @Test
     fun losingCurrentNetworkReturnsTypedLossAndClearsCurrentState() {
         val state = WifiNetworkCallbackState()
+        val identity = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 3)
         state.onAvailable(networkHandle = 43L)
+        assertEquals(
+            CameraWifiTransportBinding(identity, 43L),
+            state.bindTransport(identity, networkHandle = 43L),
+        )
 
         val event = state.onLost(networkHandle = 43L)
 
-        assertTrue(event is WifiTransportEvent.Lost)
+        assertEquals(CameraWifiTransportBinding(identity, 43L), (event as WifiTransportEvent.Lost).binding)
         assertFalse(state.hasCurrentNetwork())
         assertNull(state.onLost(networkHandle = 43L))
     }

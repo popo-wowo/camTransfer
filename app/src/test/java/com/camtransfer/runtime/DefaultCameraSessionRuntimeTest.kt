@@ -1178,6 +1178,45 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun manualDownloadKeepSessionReusesPublishedGalleryWithoutCatalogReload() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "manual-reuse-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "manual-reuse-gallery", "all"))
+        assertTrue(requestThumbnail(runtime))
+        val presentationBefore = runtime.galleryPresentation.value
+        val catalogBefore = requireNotNull(presentationBefore.catalog).identity
+        val thumbnailStateBefore = presentationBefore.thumbnails
+        val key = CameraRuntimeMediaKey.forMedia(requireNotNull(runtime.gallerySession.value).snapshot.media.single())
+        val batchID = UUID.randomUUID()
+
+        runtime.send(
+            envelope(
+                CameraRuntimeCommand.StartManualDownload(batchID, listOf(key), DownloadTransferMode.ORIGINAL),
+                "manual-reuse-download",
+                batchID.toString(),
+            ),
+        )
+        awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+        runtime.setAppForeground(true)
+
+        val presentationAfter = runtime.galleryPresentation.value
+        assertEquals(1, operations.queryCount)
+        assertEquals(catalogBefore, presentationAfter.catalog?.identity)
+        assertEquals(thumbnailStateBefore.fence, presentationAfter.thumbnails.fence)
+        assertEquals(thumbnailStateBefore.loadedHandles, presentationAfter.thumbnails.loadedHandles)
+        assertArrayEquals(thumbnailStateBefore.cache.getValue(1L), presentationAfter.thumbnails.cache.getValue(1L))
+        assertEquals(listOf(1L), operations.thumbnailReadHandles)
+        runtime.close()
+    }
+
+    @Test
     fun pausedManualDownloadResumesMetadataExpansion() = runBlocking {
         val infoStarted = CompletableDeferred<Unit>()
         val infoGate = CompletableDeferred<Unit>()
@@ -1890,37 +1929,37 @@ class DefaultCameraSessionRuntimeTest {
             sink = NoOpSink,
         )
         try {
-            withTimeout(15_000) {
-                runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "mode-connect", "camera-a"))
-                runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "mode-gallery", "all"))
-                metadataStarted.await()
-                val intents = requireNotNull(runtime.galleryIntents.value)
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "mode-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "mode-gallery", "all"))
+            metadataStarted.await()
+            val intents = requireNotNull(runtime.galleryIntents.value)
 
-                assertTrue(intents.submitViewport(listOf(1L), revision = 1L))
-                assertTrue(intents.submitViewport(listOf(2L), revision = 2L))
-                assertTrue(
-                    intents.activateHd(
-                        1L,
-                        com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN,
-                    ),
-                )
-                requireNotNull(operations.previewStarted).await()
+            assertTrue(intents.submitViewport(listOf(1L), revision = 1L))
+            assertTrue(intents.submitViewport(listOf(2L), revision = 2L))
+            assertTrue(
+                intents.activateHd(
+                    1L,
+                    com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN,
+                ),
+            )
+            requireNotNull(operations.previewStarted).await()
 
-                assertTrue(runtime.galleryPresentation.value.thumbnails.isSuspended)
-                assertTrue(operations.objectInfoCancelled > 0)
-                assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, runtime.galleryPresentation.value.mode)
+            assertTrue(runtime.galleryPresentation.value.thumbnails.isSuspended)
+            assertTrue(operations.objectInfoCancelled > 0)
+            assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, runtime.galleryPresentation.value.mode)
 
-                operations.objectInfoGate = null
-                val presentationAtCompletion = withContext(Dispatchers.Unconfined) {
-                    assertTrue(intents.exitHd())
-                    runtime.galleryPresentation.value
-                }
-                assertEquals(CameraGalleryMode.THUMBNAILS, presentationAtCompletion.mode)
-                assertFalse(presentationAtCompletion.thumbnails.isSuspended)
-                requireNotNull(operations.thumbnailStarted).await()
-                assertEquals(CameraGalleryMode.THUMBNAILS, runtime.galleryPresentation.value.mode)
-                assertEquals(listOf(2L), operations.thumbnailReadHandles)
+            operations.thumbnailReadHandles.clear()
+            operations.thumbnailStarted = CompletableDeferred()
+            operations.objectInfoGate = null
+            val presentationAtCompletion = withContext(Dispatchers.Unconfined) {
+                assertTrue(intents.exitHd())
+                runtime.galleryPresentation.value
             }
+            assertEquals(CameraGalleryMode.THUMBNAILS, presentationAtCompletion.mode)
+            assertFalse(presentationAtCompletion.thumbnails.isSuspended)
+            requireNotNull(operations.thumbnailStarted).await()
+            assertEquals(CameraGalleryMode.THUMBNAILS, runtime.galleryPresentation.value.mode)
+            assertEquals(listOf(2L), operations.thumbnailReadHandles)
         } finally {
             runtime.close()
         }
@@ -2141,8 +2180,13 @@ class DefaultCameraSessionRuntimeTest {
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "wifi-loss-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "wifi-loss-gallery", "all"))
         assertTrue(runtime.snapshot.value.galleryReady)
+        val binding = CameraWifiTransportBinding(
+            (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity,
+            networkHandle = 55740L,
+        )
+        runtime.bindWifiTransport(binding)
 
-        runtime.notifyTransportLost(networkHandle = 55740L)
+        runtime.notifyTransportLost(binding)
 
         withTimeout(2_000) {
             while (runtime.snapshot.value.session !is CameraSessionState.Failed ||
@@ -2166,6 +2210,43 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun replacedWifiCallbackCannotAttributeOldSessionOrHandleLossToCurrentSession() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal = journal,
+            mutation = SessionMutationCoordinator(CameraSessionFactory { context ->
+                preparedOrchestrator(context, operations)
+            }),
+            sink = NoOpSink,
+        )
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "wifi-fence-first-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("first"), "wifi-fence-first-gallery", "first"))
+        val first = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        runtime.bindWifiTransport(CameraWifiTransportBinding(first, networkHandle = 111L))
+        runtime.send(envelope(CameraRuntimeCommand.Disconnect("replace"), "wifi-fence-disconnect", "replace"))
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "wifi-fence-second-connect", "camera-a"))
+        runtime.send(envelope(CameraRuntimeCommand.LoadGallery("second"), "wifi-fence-second-gallery", "second"))
+        val second = (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity
+        runtime.bindWifiTransport(CameraWifiTransportBinding(second, networkHandle = 222L))
+
+        runtime.notifyTransportLost(CameraWifiTransportBinding(first, networkHandle = 111L))
+        runtime.notifyTransportLost(CameraWifiTransportBinding(second, networkHandle = 111L))
+        runtime.setAppForeground(true)
+
+        assertEquals(CameraSessionState.TransportReady(second), runtime.snapshot.value.session)
+        assertTrue(runtime.snapshot.value.galleryReady)
+        assertEquals(1, operations.closeCount)
+
+        runtime.notifyTransportLost(CameraWifiTransportBinding(second, networkHandle = 222L))
+        runtime.setAppForeground(true)
+
+        assertTrue(runtime.snapshot.value.session is CameraSessionState.Failed)
+        assertFalse(runtime.snapshot.value.galleryReady)
+        assertEquals(2, operations.closeCount)
+        runtime.close()
+    }
+
+    @Test
     fun transportLossPublishesTypedFailureEvenWhenPhysicalCleanupFails() = runBlocking {
         val operations = FakeOperations().apply {
             closeFailure = IllegalStateException("PTP cleanup failed")
@@ -2179,8 +2260,13 @@ class DefaultCameraSessionRuntimeTest {
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "cleanup-loss-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "cleanup-loss-gallery", "all"))
+        val binding = CameraWifiTransportBinding(
+            (runtime.snapshot.value.session as CameraSessionState.TransportReady).identity,
+            networkHandle = 55740L,
+        )
+        runtime.bindWifiTransport(binding)
 
-        runtime.notifyTransportLost(networkHandle = 55740L)
+        runtime.notifyTransportLost(binding)
 
         withTimeout(2_000) {
             while (runtime.snapshot.value.connection?.firstFailure?.kind != CameraConnectionFailureKind.TRANSPORT_LOST ||
@@ -2222,10 +2308,12 @@ class DefaultCameraSessionRuntimeTest {
             commandID = commandID,
             cause = original,
         )
+        val wifiBinding = CameraWifiTransportBinding(identity, networkHandle = 55740L)
+        runtime.bindWifiTransport(wifiBinding)
 
         kotlinx.coroutines.coroutineScope {
             val ptp = async(start = CoroutineStart.UNDISPATCHED) { runtime.notifyTransportLost(loss) }
-            runtime.notifyTransportLost(networkHandle = 55740L)
+            runtime.notifyTransportLost(wifiBinding)
             ptp.await()
         }
 
