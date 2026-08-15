@@ -52,9 +52,12 @@ class CameraRuntimeClient(
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            if (!bindingLifecycle.serviceConnected()) return
             val runtimeBinder = service as CameraRuntimeService.RuntimeBinder
             binder = runtimeBinder
+            if (!bindingLifecycle.serviceConnected()) {
+                binder = null
+                return
+            }
             val generation = ++collectorGeneration
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector

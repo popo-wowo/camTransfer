@@ -10,6 +10,20 @@ import org.junit.Test
 
 class CameraRuntimeClientTest {
     @Test
+    fun serviceBinderIsPublishedBeforeBindAwaitersResume() {
+        val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
+        val callback = source
+            .substringAfter("override fun onServiceConnected")
+            .substringBefore("override fun onServiceDisconnected")
+
+        assertTrue(
+            "binder must be assigned before serviceConnected completes the pending bind",
+            callback.indexOf("binder = runtimeBinder") <
+                callback.indexOf("bindingLifecycle.serviceConnected()"),
+        )
+    }
+
+    @Test
     fun rejectedBindFailsAndClearsPendingAttemptForDeterministicRetry() = runTest {
         val lifecycle = CameraRuntimeClientBindingLifecycle()
         val first = lifecycle.beginBind()
@@ -96,7 +110,7 @@ class CameraRuntimeClientTest {
         assertTrue(controller.contains("ACTION_ENSURE_CAMERA_FOREGROUND"))
         assertTrue(client.contains("bindingLifecycle.bindRejected"))
         assertTrue(client.contains("if (bindingLifecycle.close()) appContext.unbindService(connection)"))
-        assertTrue(client.contains("if (!bindingLifecycle.serviceConnected()) return"))
+        assertTrue(client.contains("if (!bindingLifecycle.serviceConnected()) {"))
     }
 
     @Test
