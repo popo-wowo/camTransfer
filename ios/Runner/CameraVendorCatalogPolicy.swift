@@ -1,5 +1,21 @@
 import Foundation
 
+enum CameraVendorCatalogABExperimentArm: String, Equatable {
+  case armA
+  case armB
+
+  var shouldResetSearchMode: Bool {
+    self == .armB
+  }
+}
+
+enum CameraVendorCatalogABExperiment {
+  /// Change this single value to build the B arm. Arm A is the safe default.
+  static let defaultArm: CameraVendorCatalogABExperimentArm = .armA
+  static let armB: CameraVendorCatalogABExperimentArm = .armB
+  static let diagnosticObjectInfoLimit = 20
+}
+
 enum CameraVendorSpecifiedObjectSnapshotPolicy {
   static let shouldCompareBeforeAndAfterEmptySearchMode = false
 }

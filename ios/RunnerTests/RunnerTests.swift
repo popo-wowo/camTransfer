@@ -32,6 +32,16 @@ private actor AsyncTestGate {
 }
 
 final class RunnerTests: XCTestCase {
+  func testXM5CatalogABDefaultsToArmA() {
+    XCTAssertEqual(CameraVendorCatalogABExperiment.defaultArm, .armA)
+    XCTAssertFalse(CameraVendorCatalogABExperiment.defaultArm.shouldResetSearchMode)
+  }
+
+  func testXM5CatalogABArmBEnablesExactlyOneSearchModeReset() {
+    XCTAssertTrue(CameraVendorCatalogABExperiment.armB.shouldResetSearchMode)
+    XCTAssertEqual(CameraVendorCatalogABExperiment.diagnosticObjectInfoLimit, 20)
+  }
+
   func testWiredCameraImportPolicyAcceptsPhotosAndVideos() {
     XCTAssertTrue(WiredCameraImportPolicy.isSupportedMedia(filename: "DSCF0001.JPG", uti: nil))
     XCTAssertTrue(WiredCameraImportPolicy.isSupportedMedia(filename: "DSCF0002.RAF", uti: nil))

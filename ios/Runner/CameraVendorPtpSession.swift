@@ -1108,6 +1108,14 @@ final class CameraVendorPtpSession {
     }
 
     report("[OBS] PTP_INITIAL_CAMERA_CATALOG_BEGIN")
+    let experimentArm = CameraVendorCatalogABExperiment.defaultArm
+    report(
+      "[OBS] XM5_CATALOG_AB_ARM arm=\(experimentArm.rawValue) " +
+        "resetSearchMode=\(experimentArm.shouldResetSearchMode)"
+    )
+    if experimentArm.shouldResetSearchMode {
+      try resetCameraVendorSearchModeAll(stage: "xm5-catalog-ab-arm-b")
+    }
     let snapshot = try requestCameraVendorSpecifiedObjectSnapshot(
       stage: "initial-camera-catalog",
       allowsEmptyRetry: false
@@ -1137,7 +1145,46 @@ final class CameraVendorPtpSession {
       "[OBS] PTP_INITIAL_CAMERA_CATALOG_END groups=\(catalog.dateGroups.count) " +
       "handles=\(catalog.orderedHandles.count) extendedStill=0"
     )
+    diagnoseInitialCatalogObjectInfo(handles: snapshot.handles)
     return catalog
+  }
+
+  private func diagnoseInitialCatalogObjectInfo(handles: [UInt32]) {
+    let samples = Array(handles.prefix(CameraVendorCatalogABExperiment.diagnosticObjectInfoLimit))
+    guard !samples.isEmpty else {
+      report("[OBS] XM5_CATALOG_AB_OBJECT_INFO_SAMPLE count=0")
+      return
+    }
+
+    var counts: [String: Int] = [:]
+    var successCount = 0
+    for handle in samples {
+      do {
+        let info = try objectInfo(handle: handle, readTimeout: 5)
+        let label = info.hasResolvedFormat ? info.formatLabel : "UNKNOWN"
+        counts[label, default: 0] += 1
+        successCount += 1
+        report(
+          "[OBS] XM5_CATALOG_AB_OBJECT_INFO " +
+            "handle=0x\(String(format: "%08X", handle)) " +
+            "formatCode=0x\(String(format: "%04X", info.formatCode)) " +
+            "format=\(label) filename=\(info.filename) " +
+            "captureDate=\(info.captureDate) compressedSize=\(info.compressedSize)"
+        )
+      } catch {
+        counts["ERROR", default: 0] += 1
+        report(
+          "[OBS] XM5_CATALOG_AB_OBJECT_INFO_FAILED " +
+            "handle=0x\(String(format: "%08X", handle)) " +
+            "error=\(error.localizedDescription)"
+        )
+      }
+    }
+    let summary = counts.keys.sorted().map { "\($0)=\(counts[$0] ?? 0)" }.joined(separator: " ")
+    report(
+      "[OBS] XM5_CATALOG_AB_OBJECT_INFO_SUMMARY " +
+        "requested=\(samples.count) success=\(successCount) \(summary)"
+    )
   }
 
   func cameraVendorCatalogSnapshot(
