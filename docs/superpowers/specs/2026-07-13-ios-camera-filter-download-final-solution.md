@@ -2,10 +2,16 @@
 
 ## Status and authority
 
-This document is the sole implementation contract for the iOS camera Gallery
-filter repair and the later original-download throughput investigation.  It
-supersedes every earlier Gallery filter design and invalidates the current
-dual-generation implementation plan in
+> Superseded in part on 2026-08-20: capability discovery, protocol selection,
+> D621 object identity, object access, and HEIF membership are now governed by
+> `2026-08-20-ios-dynamic-gallery-protocol-terminal-design.md`. The ownership,
+> single-session, command-lane, generation, and structured-concurrency rules in
+> this document remain active where the newer document does not replace them.
+
+Except for the areas explicitly superseded above, this document remains the
+implementation contract for the iOS camera Gallery lifecycle and the later
+original-download throughput investigation. It supersedes earlier Gallery
+filter designs and invalidates the current dual-generation implementation plan in
 `docs/superpowers/plans/2026-07-14-ios-camera-filter-download-final-implementation.md`.
 A replacement implementation plan must be written from this document after
 review.
