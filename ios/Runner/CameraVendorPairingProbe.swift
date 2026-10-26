@@ -9,6 +9,8 @@ enum CameraVendorPairingProbeResult: Equatable {
   case pairingInvalid(reason: String)
   /// Camera not discovered within timeout. May be powered off or out of range.
   case offline
+  /// BLE is reachable, but this camera does not expose the probe validation characteristic.
+  case validationUnavailable(reason: String)
   /// iOS Bluetooth is not powered on.
   case bluetoothOff
 }
@@ -24,10 +26,12 @@ enum CameraVendorPairingProbePolicy {
 
   /// The characteristic to read for encryption validation.
   /// Reading any encrypted characteristic will trigger iOS to verify the encryption link.
-  /// We use the device name characteristic (0x2A00) from the Generic Access service (0x1800)
-  /// which is always present and readable.
-  static let validationServiceUUID = CBUUID(string: "1800")
-  static let validationCharacteristicUUID = CBUUID(string: "2A00")
+  /// Use the Device Information serial characteristic. The XM5 device logs
+  /// prove that 180A/2A25 is exposed and readable on the remembered path;
+  /// unlike the Generic Access service, it is visible through the camera's
+  /// discovered GATT services on iOS and still exercises the protected link.
+  static let validationServiceUUID = CBUUID(string: "180A")
+  static let validationCharacteristicUUID = CBUUID(string: "2A25")
 
   static func isPairingInvalidError(_ error: Error) -> Bool {
     let nsError = error as NSError
@@ -40,7 +44,7 @@ enum CameraVendorPairingProbePolicy {
       return true
     }
     // "Peer removed pairing information" in localizedDescription
-    if nsError.localizedDescription.contains("Peer removed pairing information") {
+    if nsError.localizedDescription.lowercased() == "peer removed pairing information" {
       return true
     }
     // CBATTError.insufficientAuthentication = 0x05
@@ -65,12 +69,14 @@ enum CameraVendorPairingProbeState: Equatable {
   case discoveringServices(peripheralID: UUID)
   case readingCharacteristic(peripheralID: UUID)
   case preconnected(peripheralID: UUID)
+  case tearingDown(peripheralID: UUID, result: CameraVendorPairingProbeResult)
   case completed(CameraVendorPairingProbeResult)
 
   var isActive: Bool {
     switch self {
     case .idle, .preconnected, .completed: return false
-    case .scanning, .connecting, .discoveringServices, .readingCharacteristic: return true
+    case .scanning, .connecting, .discoveringServices, .readingCharacteristic, .tearingDown:
+      return true
     }
   }
 
@@ -83,10 +89,45 @@ enum CameraVendorPairingProbeState: Equatable {
     switch self {
     case .scanning(let id), .connecting(let id),
          .discoveringServices(let id), .readingCharacteristic(let id),
-         .preconnected(let id):
+         .preconnected(let id), .tearingDown(let id, _):
       return id
     case .idle, .completed:
       return nil
+    }
+  }
+}
+
+enum CameraVendorPairingProbeUserActionDecision: Equatable {
+  case waitForProbe
+  case reusePreconnectedProbe
+  case startNormalConnection
+
+  static func resolve(
+    hasProbeTask: Bool,
+    hasPreconnectedProbe: Bool,
+    preconnectedPeripheralID: UUID?,
+    requestedPeripheralID: UUID
+  ) -> Self {
+    if hasPreconnectedProbe, preconnectedPeripheralID == requestedPeripheralID {
+      return .reusePreconnectedProbe
+    }
+    if hasProbeTask {
+      return .waitForProbe
+    }
+    return .startNormalConnection
+  }
+}
+
+enum CameraVendorPairingProbeWaiterPolicy {
+  static func shouldResumeImmediately(
+    result: CameraVendorPairingProbeResult,
+    hasPeripheralTeardown: Bool
+  ) -> Bool {
+    switch result {
+    case .online:
+      return true
+    case .pairingInvalid, .offline, .validationUnavailable, .bluetoothOff:
+      return !hasPeripheralTeardown
     }
   }
 }

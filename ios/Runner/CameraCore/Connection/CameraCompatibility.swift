@@ -409,6 +409,7 @@ struct CameraProtocolFacts: Codable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case compatibilityFamily
     case advertisedServices
+    case discoveredServices
     case discoveredCharacteristics
     case successfulInitStrategy
     case operationTransport
@@ -417,10 +418,12 @@ struct CameraProtocolFacts: Codable, Equatable {
     case selectedFunctionVersion
     case bleEndpointEvidence
     case catalogResponseFacts
+    case searchModeReadbackStableAfterChildActivity
   }
 
   let compatibilityFamily: CameraCompatibilityFamily?
   let advertisedServices: Set<String>
+  let discoveredServices: Set<String>
   let discoveredCharacteristics: Set<String>
   let successfulInitStrategy: PtpInitStrategyID?
   let operationTransport: CameraPtpTransport?
@@ -429,10 +432,12 @@ struct CameraProtocolFacts: Codable, Equatable {
   let selectedFunctionVersion: UInt32?
   let bleEndpointEvidence: CameraBleEndpointEvidence
   let catalogResponseFacts: CameraCatalogResponseFacts?
+  let searchModeReadbackStableAfterChildActivity: Bool?
 
   init(
     compatibilityFamily: CameraCompatibilityFamily?,
     advertisedServices: Set<String>,
+    discoveredServices: Set<String> = [],
     discoveredCharacteristics: Set<String>,
     successfulInitStrategy: PtpInitStrategyID? = nil,
     operationTransport: CameraPtpTransport? = nil,
@@ -440,10 +445,12 @@ struct CameraProtocolFacts: Codable, Equatable {
     cameraFunctionVersion: UInt32? = nil,
     selectedFunctionVersion: UInt32? = nil,
     bleEndpointEvidence: CameraBleEndpointEvidence = .none,
-    catalogResponseFacts: CameraCatalogResponseFacts? = nil
+    catalogResponseFacts: CameraCatalogResponseFacts? = nil,
+    searchModeReadbackStableAfterChildActivity: Bool? = nil
   ) {
     self.compatibilityFamily = compatibilityFamily
     self.advertisedServices = Set(advertisedServices.map(Self.normalize))
+    self.discoveredServices = Set(discoveredServices.map(Self.normalize))
     self.discoveredCharacteristics = Set(discoveredCharacteristics.map(Self.normalize))
     self.successfulInitStrategy = successfulInitStrategy
     self.operationTransport = operationTransport
@@ -452,6 +459,7 @@ struct CameraProtocolFacts: Codable, Equatable {
     self.selectedFunctionVersion = selectedFunctionVersion
     self.bleEndpointEvidence = bleEndpointEvidence
     self.catalogResponseFacts = catalogResponseFacts
+    self.searchModeReadbackStableAfterChildActivity = searchModeReadbackStableAfterChildActivity
   }
 
   init(from decoder: Decoder) throws {
@@ -462,6 +470,10 @@ struct CameraProtocolFacts: Codable, Equatable {
         forKey: .compatibilityFamily
       ),
       advertisedServices: try container.decode(Set<String>.self, forKey: .advertisedServices),
+      discoveredServices: try container.decodeIfPresent(
+        Set<String>.self,
+        forKey: .discoveredServices
+      ) ?? [],
       discoveredCharacteristics: try container.decode(
         Set<String>.self,
         forKey: .discoveredCharacteristics
@@ -490,6 +502,10 @@ struct CameraProtocolFacts: Codable, Equatable {
       catalogResponseFacts: try container.decodeIfPresent(
         CameraCatalogResponseFacts.self,
         forKey: .catalogResponseFacts
+      ),
+      searchModeReadbackStableAfterChildActivity: try container.decodeIfPresent(
+        Bool.self,
+        forKey: .searchModeReadbackStableAfterChildActivity
       )
     )
   }
@@ -505,6 +521,7 @@ struct CameraProtocolFacts: Codable, Equatable {
     CameraProtocolFacts(
       compatibilityFamily: compatibilityFamily,
       advertisedServices: advertisedServices,
+      discoveredServices: discoveredServices,
       discoveredCharacteristics: discoveredCharacteristics,
       successfulInitStrategy: successfulInitStrategy,
       operationTransport: operationTransport,
@@ -512,7 +529,8 @@ struct CameraProtocolFacts: Codable, Equatable {
       cameraFunctionVersion: cameraFunctionVersion,
       selectedFunctionVersion: selectedFunctionVersion,
       bleEndpointEvidence: bleEndpointEvidence,
-      catalogResponseFacts: catalogResponseFacts
+      catalogResponseFacts: catalogResponseFacts,
+      searchModeReadbackStableAfterChildActivity: searchModeReadbackStableAfterChildActivity
     )
   }
 
@@ -520,6 +538,7 @@ struct CameraProtocolFacts: Codable, Equatable {
     CameraProtocolFacts(
       compatibilityFamily: compatibilityFamily,
       advertisedServices: advertisedServices,
+      discoveredServices: discoveredServices,
       discoveredCharacteristics: [],
       bleEndpointEvidence: bleEndpointEvidence
     )
@@ -529,6 +548,7 @@ struct CameraProtocolFacts: Codable, Equatable {
     CameraProtocolFacts(
       compatibilityFamily: compatibilityFamily,
       advertisedServices: advertisedServices,
+      discoveredServices: discoveredServices,
       discoveredCharacteristics: discoveredCharacteristics,
       successfulInitStrategy: successfulInitStrategy,
       operationTransport: operationTransport,
@@ -536,7 +556,8 @@ struct CameraProtocolFacts: Codable, Equatable {
       cameraFunctionVersion: functionFacts.cameraFunctionVersion ?? cameraFunctionVersion,
       selectedFunctionVersion: functionFacts.selectedFunctionVersion ?? selectedFunctionVersion,
       bleEndpointEvidence: bleEndpointEvidence,
-      catalogResponseFacts: catalogResponseFacts
+      catalogResponseFacts: catalogResponseFacts,
+      searchModeReadbackStableAfterChildActivity: searchModeReadbackStableAfterChildActivity
     )
   }
 
@@ -546,6 +567,7 @@ struct CameraProtocolFacts: Codable, Equatable {
     CameraProtocolFacts(
       compatibilityFamily: compatibilityFamily,
       advertisedServices: advertisedServices,
+      discoveredServices: discoveredServices,
       discoveredCharacteristics: discoveredCharacteristics,
       successfulInitStrategy: successfulInitStrategy,
       operationTransport: operationTransport,
@@ -553,7 +575,8 @@ struct CameraProtocolFacts: Codable, Equatable {
       cameraFunctionVersion: cameraFunctionVersion,
       selectedFunctionVersion: selectedFunctionVersion,
       bleEndpointEvidence: bleEndpointEvidence,
-      catalogResponseFacts: catalogResponseFacts
+      catalogResponseFacts: catalogResponseFacts,
+      searchModeReadbackStableAfterChildActivity: searchModeReadbackStableAfterChildActivity
     )
   }
 
@@ -588,7 +611,8 @@ struct CameraCompatibilityFacts: Codable, Equatable {
     cameraFunctionVersion: UInt32? = nil,
     selectedFunctionVersion: UInt32? = nil,
     bleEndpointEvidence: CameraBleEndpointEvidence = .none,
-    catalogResponseFacts: CameraCatalogResponseFacts? = nil
+    catalogResponseFacts: CameraCatalogResponseFacts? = nil,
+    searchModeReadbackStableAfterChildActivity: Bool? = nil
   ) {
     observedIdentity = CameraObservedIdentity(
       modelName: modelName,
@@ -604,7 +628,8 @@ struct CameraCompatibilityFacts: Codable, Equatable {
       cameraFunctionVersion: cameraFunctionVersion,
       selectedFunctionVersion: selectedFunctionVersion,
       bleEndpointEvidence: bleEndpointEvidence,
-      catalogResponseFacts: catalogResponseFacts
+      catalogResponseFacts: catalogResponseFacts,
+      searchModeReadbackStableAfterChildActivity: searchModeReadbackStableAfterChildActivity
     )
   }
 
@@ -618,6 +643,9 @@ struct CameraCompatibilityFacts: Codable, Equatable {
   var selectedFunctionVersion: UInt32? { protocolFacts.selectedFunctionVersion }
   var bleEndpointEvidence: CameraBleEndpointEvidence { protocolFacts.bleEndpointEvidence }
   var catalogResponseFacts: CameraCatalogResponseFacts? { protocolFacts.catalogResponseFacts }
+  var searchModeReadbackStableAfterChildActivity: Bool? {
+    protocolFacts.searchModeReadbackStableAfterChildActivity
+  }
 
   func updating(
     successfulInitStrategy: PtpInitStrategyID,
@@ -635,7 +663,9 @@ struct CameraCompatibilityFacts: Codable, Equatable {
         cameraFunctionVersion: protocolFacts.cameraFunctionVersion,
         selectedFunctionVersion: protocolFacts.selectedFunctionVersion,
         bleEndpointEvidence: protocolFacts.bleEndpointEvidence,
-        catalogResponseFacts: protocolFacts.catalogResponseFacts
+        catalogResponseFacts: protocolFacts.catalogResponseFacts,
+        searchModeReadbackStableAfterChildActivity:
+          protocolFacts.searchModeReadbackStableAfterChildActivity
       )
     )
   }
@@ -683,7 +713,58 @@ struct CameraCompatibilityFacts: Codable, Equatable {
         selectedFunctionVersion:
           functionFacts.selectedFunctionVersion ?? protocolFacts.selectedFunctionVersion,
         bleEndpointEvidence: protocolFacts.bleEndpointEvidence,
-        catalogResponseFacts: protocolFacts.catalogResponseFacts
+        catalogResponseFacts: protocolFacts.catalogResponseFacts,
+        searchModeReadbackStableAfterChildActivity:
+          protocolFacts.searchModeReadbackStableAfterChildActivity
+      )
+    )
+  }
+}
+
+struct RedRegistrationCapabilities: Codable, Equatable {
+  let securePairing: Bool
+  let identificationRead: Bool
+}
+
+struct RedActivationCapabilities: Codable, Equatable {
+  let transferAuthorizationWrite: Bool
+  let statusObservation: Bool
+  let wifiConfigurationRead: Bool
+}
+
+struct RedCapabilityEvidence: Codable, Equatable {
+  let identityVerified: Bool
+  let missingRequirements: [String]
+}
+
+/// One immutable, auditable input for RED strategy resolution.
+struct RedCapabilitySnapshot: Codable, Equatable {
+  let protocolFamily: CameraCompatibilityFamily
+  let modelName: String?
+  let firmwareVersion: String?
+  let serialNumber: String?
+  let identificationNumber: Data?
+  let peripheralID: UUID
+  let advertisedServices: Set<String>
+  let discoveredServices: Set<String>
+  let discoveredCharacteristics: Set<String>
+  let characteristicProperties: [String: Set<String>]
+  let registrationCapabilities: RedRegistrationCapabilities
+  let activationCapabilities: RedActivationCapabilities
+  let wifiConfiguration: CameraVendorWifiNetworkConfiguration?
+  let evidence: RedCapabilityEvidence
+
+  var compatibilityFacts: CameraCompatibilityFacts {
+    CameraCompatibilityFacts(
+      observedIdentity: CameraObservedIdentity(
+        modelName: modelName,
+        firmwareVersion: firmwareVersion
+      ),
+      protocolFacts: CameraProtocolFacts(
+        compatibilityFamily: protocolFamily,
+        advertisedServices: advertisedServices,
+        discoveredServices: discoveredServices,
+        discoveredCharacteristics: discoveredCharacteristics
       )
     )
   }
@@ -769,7 +850,10 @@ struct CameraCompatibilityRule: Codable, Equatable {
     if let compatibilityFamily, facts.compatibilityFamily != compatibilityFamily {
       reasons.append(.compatibilityFamily)
     }
-    if !requiredServices.isSubset(of: facts.advertisedServices) {
+    let observedServices = facts.discoveredServices.isEmpty
+      ? facts.advertisedServices
+      : facts.discoveredServices
+    if !requiredServices.isSubset(of: observedServices) {
       reasons.append(.requiredServices)
     }
     if !requiredCharacteristics.isSubset(of: facts.discoveredCharacteristics) {
@@ -1014,7 +1098,8 @@ enum CameraConnectionPlanResolver {
     if facts.compatibilityFamily == nil {
       unresolved.append(.compatibilityFamily)
     }
-    if facts.advertisedServices.isEmpty || facts.discoveredCharacteristics.isEmpty {
+    if (facts.discoveredServices.isEmpty && facts.advertisedServices.isEmpty)
+      || facts.discoveredCharacteristics.isEmpty {
       unresolved.append(.requiredGattCapabilities)
     }
     return unresolved

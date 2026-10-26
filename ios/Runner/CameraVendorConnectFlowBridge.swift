@@ -230,6 +230,14 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     await service.probePairing(peripheralID: peripheralID)
   }
 
+  func waitForPairingProbeCompletion(peripheralID: UUID) async -> CameraVendorPairingProbeResult? {
+    await service.waitForPairingProbeCompletion(peripheralID: peripheralID)
+  }
+
+  func adoptPreconnectedProbe(peripheralID: UUID) -> Bool {
+    service.adoptPreconnectedProbe(peripheralID: peripheralID)
+  }
+
   var hasPreconnectedProbe: Bool {
     service.hasPreconnectedProbe
   }
@@ -240,6 +248,10 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
 
   func cancelPairingProbe(reason: String) {
     service.cancelPairingProbe(reason: reason)
+  }
+
+  func cancelPairingProbeAndWait(reason: String) async -> Bool {
+    await service.cancelPairingProbeAndWait(reason: reason)
   }
 
   func consumeGalleryDestination(for peripheralID: UUID) -> IOSCameraGalleryDestination? {
