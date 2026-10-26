@@ -122,7 +122,7 @@ class CameraConnectionOrchestratorTest {
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.TIMEOUT, failure.failure.kind)
         assertEquals(10L, currentTime)
         assertEquals(
             listOf(
@@ -144,7 +144,7 @@ class CameraConnectionOrchestratorTest {
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(CameraConnectionFailureKind.CLEANUP_INCOMPLETE, failure.failure.kind)
         assertEquals(listOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS), engine.bleEndpointStrategies)
         assertEquals(1, engine.cleanupCalls)
     }
@@ -161,7 +161,7 @@ class CameraConnectionOrchestratorTest {
 
         val failure = expectConnectionFailure { orchestrator.connect() }
 
-        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals("BLE_CONNECTION_FAILED", failure.failure.kind.name)
         assertEquals(
             listOf(
                 CameraBleEndpointAttempt(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS, false, "direct address unavailable"),
@@ -171,6 +171,36 @@ class CameraConnectionOrchestratorTest {
         )
         assertEquals(listOf(listOf("direct-ble"), listOf("direct-ble")), engine.cleanupBatches.take(2))
         assertEquals(2, engine.cleanupCalls)
+    }
+
+    @Test
+    fun gatt133IsAConnectionFailureWithoutClaimingCameraRejectedRegistration() = runTest {
+        val engine = ScriptedEngine(
+            failBleEndpointStrategies = BleEndpointStrategyID.entries.toSet(),
+            bleEndpointFailureCause = Exception("GATT连接失败 status=133"),
+        )
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals("BLE_CONNECTION_FAILED", failure.failure.kind.name)
+        assertEquals(CameraConnectionBarrier.PAIRED_OR_RECONNECTED, failure.failure.barrier)
+        assertEquals(2, engine.cleanupCalls)
+        assertFalse(engine.calls.contains("authorizeTransfer"))
+    }
+
+    @Test
+    fun explicitRegistrationRejectionRemainsTerminalWithoutTryingAnotherEndpoint() = runTest {
+        val engine = ScriptedEngine(
+            bleTerminalFailure = CameraConnectionFailureKind.PAIRING_REJECTED,
+        )
+        val orchestrator = orchestrator(engine)
+
+        val failure = expectConnectionFailure { orchestrator.connect() }
+
+        assertEquals(CameraConnectionFailureKind.PAIRING_REJECTED, failure.failure.kind)
+        assertEquals(listOf(BleEndpointStrategyID.REMEMBERED_DIRECT_ADDRESS), engine.bleEndpointStrategies)
+        assertFalse(engine.calls.contains("authorizeTransfer"))
     }
 
     @Test
@@ -1071,6 +1101,8 @@ class CameraConnectionOrchestratorTest {
         private val gattFirmwareVersion: String? = null,
         private val advertisedServices: Set<UUID> = emptySet(),
         private val failBleEndpointStrategies: Set<BleEndpointStrategyID> = emptySet(),
+        private val bleEndpointFailureCause: Throwable? = null,
+        private val bleTerminalFailure: CameraConnectionFailureKind? = null,
         private val delayMillisByEndpointStage: Map<BleEndpointStrategyID, Long> = emptyMap(),
         private val delayMillisByEndpointReconnect: Map<BleEndpointStrategyID, Long> = emptyMap(),
         private val afterCall: (String) -> Unit = {},
@@ -1108,6 +1140,11 @@ class CameraConnectionOrchestratorTest {
 
         override suspend fun reconnectOrPair(camera: ResolvedCamera, attempt: FujifilmConnectionAttempt): BleSession {
             delayMillisByEndpointReconnect[attempt.bleEndpointStrategy]?.let { delay(it) }
+            bleTerminalFailure?.let { kind ->
+                throw CameraConnectionException(
+                    CameraConnectionFailure(kind, CameraConnectionBarrier.PAIRED_OR_RECONNECTED, "camera explicitly rejected registration"),
+                )
+            }
             if (attempt.bleEndpointStrategy in failBleEndpointStrategies) {
                 val resource = TestResource("direct-ble")
                 attempt.acquired(resource)
@@ -1116,6 +1153,7 @@ class CameraConnectionOrchestratorTest {
                 throw FujifilmBleEndpointAttemptException(
                     attempt.bleEndpointStrategy,
                     "direct address unavailable",
+                    cause = bleEndpointFailureCause,
                     partialResources = listOf(resource),
                 )
             }

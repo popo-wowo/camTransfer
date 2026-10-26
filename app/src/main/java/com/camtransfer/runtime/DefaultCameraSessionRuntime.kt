@@ -313,6 +313,7 @@ class DefaultCameraSessionRuntime(
     private val eventMailbox = Channel<EventMessage>(Channel.UNLIMITED)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     override val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
+    override val downloadProgress = downloadRuntime.progress
     private val _gallerySession = MutableStateFlow<CameraGallerySession?>(null)
     internal val gallerySession: StateFlow<CameraGallerySession?> = _gallerySession.asStateFlow()
     private val _galleryMode = MutableStateFlow(CameraGalleryMode.THUMBNAILS)

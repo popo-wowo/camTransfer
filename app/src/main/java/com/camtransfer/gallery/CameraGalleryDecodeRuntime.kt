@@ -24,6 +24,13 @@ import kotlinx.coroutines.sync.withLock
 
 data class CameraDecodedImage(val value: Any) {
     fun bitmapOrNull(): Bitmap? = value as? Bitmap
+
+    internal val memoryBytes: Long
+        get() = when (value) {
+            is Bitmap -> value.allocationByteCount.toLong()
+            is ByteArray -> value.size.toLong()
+            else -> 1L
+        }
 }
 
 private data class CameraGalleryDecodedCacheKey(
@@ -47,9 +54,11 @@ class CameraGalleryDecodeRuntime(
         CameraPreviewVariant,
         ByteArray,
     ) -> CameraDecodedImage = { decoded, _, _, _ -> decoded },
+    private val maxCacheBytes: Long = DEFAULT_CACHE_BYTES,
 ) {
     init {
         require(maxCacheEntries > 0) { "maxCacheEntries must be positive" }
+        require(maxCacheBytes > 0) { "maxCacheBytes must be positive" }
     }
 
     private val mutex = Mutex()
@@ -189,7 +198,10 @@ class CameraGalleryDecodeRuntime(
         mutex.withLock {
             if (!isCurrentCatalog(catalog)) return staleFailure()
             cache[key] = transformed
-            while (cache.size > maxCacheEntries) cache.remove(cache.keys.first())
+            var retainedBytes = cache.values.sumOf { it.memoryBytes }
+            while (cache.size > maxCacheEntries || retainedBytes > maxCacheBytes) {
+                retainedBytes -= requireNotNull(cache.remove(cache.keys.first())).memoryBytes
+            }
         }
         return CameraDecodedState.DecodedReady(transformed)
     }
@@ -214,7 +226,8 @@ class CameraGalleryDecodeRuntime(
     )
 
     companion object {
-        const val DEFAULT_CACHE_ENTRIES = 60
+        const val DEFAULT_CACHE_ENTRIES = 1000
+        const val DEFAULT_CACHE_BYTES = 32L * 1024L * 1024L
 
         fun platform(
             scope: CoroutineScope,

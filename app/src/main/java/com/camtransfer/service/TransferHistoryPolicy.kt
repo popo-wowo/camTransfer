@@ -9,7 +9,7 @@ object TransferHistoryPolicy {
         historyItems: List<TransferItem>,
         queueItems: List<TransferItem>,
     ): List<TransferItem> = (queueItems + historyItems)
-        .distinctBy { it.file.info.handle }
+        .distinctBy { it.presentationKey }
 
     fun syncQueueWithGalleryFiles(
         currentItems: List<TransferItem>,

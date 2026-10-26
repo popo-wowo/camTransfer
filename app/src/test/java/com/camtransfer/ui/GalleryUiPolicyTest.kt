@@ -834,11 +834,20 @@ class GalleryUiPolicyTest {
     }
 
     @Test
-    fun downloadCenterAllowsReturningToGalleryWhileQueueIsActive() {
-        assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1))
+    fun downloadCenterRequiresPauseBeforeReturningWhileTransferIsActive() {
+        assertFalse(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1))
         assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 0))
         assertTrue(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 1))
         assertFalse(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 0))
+    }
+
+    @Test
+    fun downloadCenterUsesRuntimeActivityWhenItemProjectionHasNoActiveRows() {
+        assertFalse(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 0, isTransferring = true))
+        assertTrue(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 0, isTransferring = true))
+        assertFalse(DownloadCenterActionPolicy.canClearRecords(totalCount = 3, activeCount = 0, isTransferring = true))
+        assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1, isTransferring = false))
+        assertFalse(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 1, isTransferring = false))
     }
 
     @Test
@@ -855,13 +864,15 @@ class GalleryUiPolicyTest {
             File("app/src/main/java/com/camtransfer/ui/TransferScreen.kt"),
         ).first { it.exists() }.readText()
 
-        assertTrue(source.contains("val canReturnToGallery = !isTransferring && DownloadCenterActionPolicy.canReturnToGallery(activeCount)"))
-        assertTrue(source.contains("BackHandler"))
-        assertTrue(source.contains("if (canReturnToGallery)"))
-        assertTrue(source.contains("enabled = canReturnToGallery"))
+        assertTrue(source.contains("BackHandler(onBack = requestBack)"))
+        assertTrue(source.contains("onBack = requestBack"))
+        assertTrue(source.contains("onPauseDownloads = requestBack"))
+        assertTrue(source.contains("exitState.confirmPause(onPauseDownloads, onBack)"))
+        assertTrue(source.contains("onDismissRequest = exitState::continueDownloading"))
+        assertTrue(source.contains("enabled = !isPausing"))
         assertTrue(source.contains("DownloadCenterActionPolicy.pauseDownloadsLabel"))
-        assertTrue(source.contains("DownloadCenterActionPolicy.canPauseDownloads(activeCount)"))
-        assertTrue(source.contains("DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount)"))
+        assertTrue(source.contains("DownloadCenterActionPolicy.canPauseDownloads(activeCount, isTransferring)"))
+        assertTrue(source.contains("DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount, isTransferring)"))
     }
 
     @Test

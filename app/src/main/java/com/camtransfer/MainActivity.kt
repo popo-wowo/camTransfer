@@ -170,6 +170,8 @@ fun CamTransferApp(
     val context = LocalContext.current
     val browseVM: BrowseViewModel = viewModel()
     val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
+    val runtimeSnapshot by runtimeVM.snapshot.collectAsState()
+    val mediaSession = (runtimeSnapshot.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity
     val runtimeGalleryIntents by runtimeVM.galleryIntents.collectAsState()
     val navigationEffect by runtimeVM.navigationEffect.collectAsState()
     val quickDownloadRuleState by runtimeVM.quickDownloadRuleState.collectAsState()
@@ -231,8 +233,8 @@ fun CamTransferApp(
         Screen.BROWSE -> BrowseScreen(
             viewModel = browseVM,
             cameraDisplayName = cameraDisplayName,
-            transferItems = transferItems,
-            downloadedItems = downloadedItems,
+            transferItems = transferItems.filter { it.sourceSession == mediaSession },
+            downloadedItems = downloadedItems.filter { it.sourceSession == mediaSession },
             isTransferring = isTransferring,
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = GalleryTransferModeUiPolicy.canChangeTransferMode(isTransferring),
@@ -269,8 +271,8 @@ fun CamTransferApp(
             viewModel = runtimeVM,
             onBack = { currentScreen = Screen.BROWSE },
             onClearDownloadCache = runtimeVM::clearDownloadedCache,
-            onPauseDownloads = {
-                runtimeVM.pauseTransfers { currentScreen = Screen.BROWSE }
+            onPauseDownloads = { onPaused, onFailure ->
+                runtimeVM.pauseTransfers(onPaused = onPaused, onFailure = onFailure)
             },
         )
         Screen.QUICK_SETTINGS -> QuickDownloadSettingsScreen(

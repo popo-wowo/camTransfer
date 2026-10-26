@@ -89,9 +89,13 @@ class CameraGalleryThumbnailPipeline(
     private val decodeRuntime: CameraGalleryDecodeRuntime,
     private val maxCacheEntries: Int = DEFAULT_CACHE_ENTRIES,
     private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    private val maxEncodedCacheBytes: Long = DEFAULT_ENCODED_CACHE_BYTES,
+    private val maxDecodedCacheBytes: Long = CameraGalleryDecodeRuntime.DEFAULT_CACHE_BYTES,
 ) {
     init {
         require(maxCacheEntries > 0) { "maxCacheEntries must be positive" }
+        require(maxEncodedCacheBytes > 0) { "maxEncodedCacheBytes must be positive" }
+        require(maxDecodedCacheBytes > 0) { "maxDecodedCacheBytes must be positive" }
     }
 
     private val mutex = Mutex()
@@ -101,6 +105,7 @@ class CameraGalleryThumbnailPipeline(
     private var pending: ViewportRequest? = null
     private var workerJob: Job? = null
     private val cacheOrder = LinkedHashMap<Long, Unit>(maxCacheEntries, 0.75f, true)
+    private val encodedCacheOrder = LinkedHashMap<Long, Unit>(maxCacheEntries, 0.75f, true)
 
     suspend fun submitViewport(
         fence: CameraGalleryThumbnailFence,
@@ -122,11 +127,13 @@ class CameraGalleryThumbnailPipeline(
                     isSuspended = _state.value.isSuspended,
                 )
                 cacheOrder.clear()
+                encodedCacheOrder.clear()
             } else if (_state.value.fence != fence) {
                 _state.value = _state.value.copy(fence = fence)
             }
             request.media.forEach { item ->
                 val handle = item.locator.objectHandle
+                if (handle in _state.value.cache) encodedCacheOrder[handle] = Unit
                 if (handle in _state.value.loadedHandles) {
                     cacheOrder[handle] = Unit
                     if (_state.value.decodedMetadata[handle] != item.displayMetadata) {
@@ -225,7 +232,9 @@ class CameraGalleryThumbnailPipeline(
                         _state.value = _state.value.copy(inFlightHandle = handle)
                     }
 
-                    val cachedBytes = mutex.withLock { _state.value.cache[handle]?.copyOf() }
+                    val cachedBytes = mutex.withLock {
+                        _state.value.cache[handle]?.copyOf()?.also { encodedCacheOrder[handle] = Unit }
+                    }
                     val bytes = cachedBytes ?: try {
                         gateway.readThumbnail(media)
                     } catch (cancelled: CancellationException) {
@@ -337,30 +346,29 @@ class CameraGalleryThumbnailPipeline(
                         _state.value = if (current) {
                             cacheOrder.remove(handle)
                             cacheOrder[handle] = Unit
-                            val evicted = if (cacheOrder.size > maxCacheEntries) {
-                                cacheOrder.entries.iterator().let { iterator ->
-                                    iterator.next().key.also { iterator.remove() }
-                                }
-                            } else {
-                                null
+                            encodedCacheOrder.remove(handle)
+                            encodedCacheOrder[handle] = Unit
+                            // Encoded bytes are cheap to retain and expensive to
+                            // fetch again. Bitmap pressure must not evict them.
+                            val encodedCache = (_state.value.cache + (handle to bytes.copyOf())).toMutableMap()
+                            var encodedBytes = encodedCache.values.sumOf { it.size.toLong() }
+                            while (encodedCacheOrder.size > maxCacheEntries || encodedBytes > maxEncodedCacheBytes) {
+                                val oldest = encodedCacheOrder.keys.first()
+                                encodedCacheOrder.remove(oldest)
+                                encodedBytes -= requireNotNull(encodedCache.remove(oldest)).size
                             }
-                            val loadedHandles = (_state.value.loadedHandles + handle).let { loaded ->
-                                if (evicted != null) loaded - evicted else loaded
+                            val decodedCache = (_state.value.decodedCache + (handle to decoded.value)).toMutableMap()
+                            var decodedBytes = decodedCache.values.sumOf { it.memoryBytes }
+                            while (cacheOrder.size > maxCacheEntries || decodedBytes > maxDecodedCacheBytes) {
+                                val oldest = cacheOrder.keys.first()
+                                cacheOrder.remove(oldest)
+                                decodedBytes -= decodedCache.remove(oldest)?.memoryBytes ?: 0L
                             }
-                            val encodedCache = (_state.value.cache + (handle to bytes.copyOf())).let { cache ->
-                                if (evicted != null) cache - evicted else cache
-                            }
-                            val decodedCache = (_state.value.decodedCache + (handle to decoded.value)).let { cache ->
-                                if (evicted != null) cache - evicted else cache
-                            }
-                            val decodedMetadata = (
-                                _state.value.decodedMetadata + (handle to media.displayMetadata)
-                            ).let { metadata ->
-                                if (evicted != null) metadata - evicted else metadata
-                            }
+                            val decodedMetadata = (_state.value.decodedMetadata + (handle to media.displayMetadata))
+                                .filterKeys { it in decodedCache }
                             _state.value.copy(
                                 inFlightHandle = null,
-                                loadedHandles = loadedHandles,
+                                loadedHandles = decodedCache.keys.toSet(),
                                 retryableHandles = _state.value.retryableHandles - handle,
                                 cache = encodedCache,
                                 decodedCache = decodedCache,
@@ -442,6 +450,7 @@ class CameraGalleryThumbnailPipeline(
         catalog.catalogGeneration == other.catalog.catalogGeneration
 
     private companion object {
-        const val DEFAULT_CACHE_ENTRIES = 60
+        const val DEFAULT_CACHE_ENTRIES = 1000
+        const val DEFAULT_ENCODED_CACHE_BYTES = 32L * 1024L * 1024L
     }
 }

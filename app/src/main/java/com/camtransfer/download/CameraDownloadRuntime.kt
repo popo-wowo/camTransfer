@@ -42,10 +42,14 @@ class CameraDownloadRuntime(
     private val stopRequests = ConcurrentHashMap<UUID, DownloadStopDisposition>()
     private val _state = MutableStateFlow<DownloadRuntimeState>(DownloadRuntimeState.Idle)
     val state: StateFlow<DownloadRuntimeState> = _state.asStateFlow()
+    private val _progress = MutableStateFlow<CameraDownloadProgress?>(null)
+    val progress: StateFlow<CameraDownloadProgress?> = _progress.asStateFlow()
 
     suspend fun reconcileLocal(batchID: UUID, sink: DownloadSink): LocalDownloadReconcileResult =
         executionMutex.withLock {
             val batch = journal.downloadBatch(batchID) ?: return@withLock LocalDownloadReconcileResult.NoWork
+            _progress.value = CameraDownloadProgress(batchID, batch.cameraID, null, emptyList())
+            refreshProgress(batchID)
             val recovery = journal.runtimeRecovery()?.takeIf { it.activeBatchID == batchID }
             val recoveryContext = if (recovery?.lastSessionID != null) {
                 CameraRuntimeTelemetryContext(
@@ -291,6 +295,10 @@ class CameraDownloadRuntime(
             ),
             items = itemRecords,
         )
+        _progress.value = CameraDownloadProgress(
+            batchID, gateway.identity.cameraID, gateway.identity,
+            request.items.zip(itemRecords).map { (item, record) -> CameraDownloadItemProgress(record, item.media) },
+        )
         _state.value = DownloadRuntimeState.Queued(batchID)
         onAccepted(batchID)
         transitionBatch(batchID, DownloadBatchJournalState.ACTIVE)
@@ -345,6 +353,11 @@ class CameraDownloadRuntime(
                 updatedAtEpochMillis = clock(),
             ),
         ) { "download batch changed while beginning recovery" }
+        _progress.value = CameraDownloadProgress(
+            batch.batchID, gateway.identity.cameraID, gateway.identity,
+            requests.zip(records).map { (item, record) -> CameraDownloadItemProgress(record, item.media) },
+        )
+        refreshProgress(batch.batchID)
         _state.value = DownloadRuntimeState.Queued(batch.batchID)
         onAccepted(batch.batchID)
         transitionBatch(batch.batchID, DownloadBatchJournalState.ACTIVE)
@@ -684,6 +697,7 @@ class CameraDownloadRuntime(
                 )
             }
         }
+        refreshProgress(batchID)
     }
 
     private suspend fun failBatchTerminal(batchID: UUID) {
@@ -714,6 +728,23 @@ class CameraDownloadRuntime(
         check(journal.compareAndSetDownloadItemState(itemID, current.stateVersion, state, bytes, clock())) {
             "download item state changed concurrently: $itemID"
         }
+        refreshProgress(current.batchID)
+    }
+
+    // Publish journal-confirmed item states, including the durable URI only after readback.
+    private suspend fun refreshProgress(batchID: UUID) {
+        val current = _progress.value?.takeIf { it.batchID == batchID } ?: return
+        val mediaByItem = current.items.associate { it.record.itemID to it.media }
+        val items = journal.downloadItems(batchID).map { record ->
+            CameraDownloadItemProgress(
+                record = record,
+                media = mediaByItem[record.itemID],
+                finalUri = if (record.state == DownloadItemJournalState.COMPLETED) {
+                    journal.downloadCommit(record.itemID)?.finalUri
+                } else null,
+            )
+        }
+        _progress.value = current.copy(items = items)
     }
 
     private suspend fun recordDownloaded(

@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.camtransfer.service.CameraBluetoothPermissionPolicy
 import com.camtransfer.service.DiagnosticLog
+import com.camtransfer.runtime.connection.CameraPairingAuthorizationFact
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfigurationPolicy
 import kotlinx.coroutines.*
@@ -36,6 +37,21 @@ class CameraVendorBleHandshake(private val context: Context) {
     private var cameraFirmwareVersion: String? = null
     private var advertisedServices: Set<UUID> = emptySet()
     private var preferredWifiNetwork: CameraVendorWifiNetworkConfiguration? = null
+    @Volatile
+    private var connectionDiagnosticContext = "connectionSessionID=none connectionGeneration=0"
+
+    internal fun recordRememberedConnectionAttempt(
+        sessionID: UUID,
+        generation: Long,
+        authorization: CameraPairingAuthorizationFact?,
+        reuseHandshake: Boolean,
+    ) {
+        connectionDiagnosticContext = CameraVendorBleConnectionDiagnostics.correlation(sessionID, generation)
+        DiagnosticLog.append(
+            context, TAG,
+            CameraVendorBleConnectionDiagnostics.rememberedAttempt(sessionID, generation, authorization, reuseHandshake),
+        )
+    }
 
     var wifiSSID: String? = null
         private set
@@ -45,6 +61,11 @@ class CameraVendorBleHandshake(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.d(TAG, "GATT state=$newState status=$status")
+            DiagnosticLog.append(
+                context, TAG,
+                "GATT connection callback $connectionDiagnosticContext status=$status " +
+                    "newState=$newState currentGatt=${gatt === g}",
+            )
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (!connected.isCompleted) connected.complete(Unit)
@@ -772,16 +793,25 @@ class CameraVendorBleHandshake(private val context: Context) {
         val startedMs = SystemClock.elapsedRealtime()
         var attempt = 0
         var lastState: ByteArray? = null
+        var lastStateSource = "none"
         while (SystemClock.elapsedRealtime() - startedMs < CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS) {
             attempt += 1
-            val state = observedCharacteristicValues[CameraVendorBleProfile.AP_STATE_CHAR]
+            val notificationState = observedCharacteristicValues[CameraVendorBleProfile.AP_STATE_CHAR]
+            val state = notificationState
                 ?: runCatching {
                     readCharAny(
                         CameraVendorBleProfile.AP_STATE_CHAR,
                         timeoutMs = CameraVendorBleTransferActivationPolicy.AP_READY_READ_TIMEOUT_MS,
                     )
                 }.getOrNull()
+            val source = if (notificationState != null) "notification_cache" else if (state != null) "gatt_read" else "unavailable"
+            if (state != null) lastStateSource = source
             if (state != null) lastState = state
+            DiagnosticLog.append(
+                context, TAG,
+                "AP observation $connectionDiagnosticContext attempt=$attempt " +
+                    "apState=${CameraVendorBleConnectionDiagnostics.apStateLabel(state)} source=$source",
+            )
             if (state != null && state.size >= 2) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startedMs
                 val readyToJoinWifi = CameraVendorBleTransferActivationPolicy.isReadyToJoinWifi(state)
@@ -818,6 +848,8 @@ class CameraVendorBleHandshake(private val context: Context) {
             TAG,
             "ReferenceApp AP ready timed out lastStatePresent=${lastState != null} " +
                 "lastStateLength=${lastState?.size ?: 0} " +
+                "apState=${CameraVendorBleConnectionDiagnostics.apStateLabel(lastState)} " +
+                "source=$lastStateSource $connectionDiagnosticContext " +
                 "timeoutMs=${CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS}",
         )
         throw Exception("相机尚未确认配对或 WiFi 未启动，已停止连接 WiFi。请等相机显示配对成功后再继续")

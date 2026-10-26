@@ -576,15 +576,19 @@ object GalleryHeaderActionPolicy {
 object DownloadCenterActionPolicy {
     const val clearDownloadRecordsLabel = "清理记录"
     const val pauseDownloadsLabel = "暂停下载"
+    const val pauseConfirmTitle = "暂停下载并返回相册？"
+    const val pauseConfirmMessage = "已保存的照片会保留，未完成的下载将暂停。"
+    const val pauseConfirmLabel = "暂停并返回"
+    const val continueDownloadsLabel = "继续下载"
 
-    fun canReturnToGallery(activeCount: Int): Boolean =
-        true
+    fun canReturnToGallery(activeCount: Int, isTransferring: Boolean = activeCount > 0): Boolean =
+        !isTransferring
 
-    fun canPauseDownloads(activeCount: Int): Boolean =
-        activeCount > 0
+    fun canPauseDownloads(activeCount: Int, isTransferring: Boolean = activeCount > 0): Boolean =
+        isTransferring
 
-    fun canClearRecords(totalCount: Int, activeCount: Int): Boolean =
-        totalCount > 0 && activeCount == 0
+    fun canClearRecords(totalCount: Int, activeCount: Int, isTransferring: Boolean = activeCount > 0): Boolean =
+        totalCount > 0 && activeCount == 0 && !isTransferring
 }
 
 object GalleryDisconnectPolicy {

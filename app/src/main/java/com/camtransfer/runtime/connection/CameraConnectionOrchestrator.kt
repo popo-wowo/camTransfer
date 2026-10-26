@@ -272,7 +272,11 @@ class CameraConnectionOrchestrator(
         }
         val terminal = lastFailure ?: error("connection plan has no BLE endpoint attempt")
         throw failure(
-            CameraConnectionFailureKind.PAIRING_REJECTED,
+            if (terminal.cause is TimeoutCancellationException) {
+                CameraConnectionFailureKind.TIMEOUT
+            } else {
+                CameraConnectionFailureKind.BLE_CONNECTION_FAILED
+            },
             CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
             terminal.message ?: "all BLE endpoint attempts failed",
             terminal,
@@ -287,7 +291,7 @@ class CameraConnectionOrchestrator(
             cleanupAttemptResources(resources, CameraConnectionBarrier.DISCOVERING, endpointFailure)
         } catch (cleanupFailure: AttemptCleanupException) {
             throw failure(
-                CameraConnectionFailureKind.PAIRING_REJECTED,
+                CameraConnectionFailureKind.CLEANUP_INCOMPLETE,
                 CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
                 endpointFailure.message ?: "BLE endpoint cleanup failed",
                 cleanupFailure,
@@ -949,7 +953,7 @@ class CameraConnectionOrchestrator(
         CameraConnectionBarrier.DISCOVERING,
         -> CameraConnectionFailureKind.BLE_DISCOVERY_FAILED
         CameraConnectionBarrier.IDENTITY_RESOLVED -> CameraConnectionFailureKind.IDENTITY_MISMATCH
-        CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionFailureKind.PAIRING_REJECTED
+        CameraConnectionBarrier.PAIRED_OR_RECONNECTED -> CameraConnectionFailureKind.BLE_CONNECTION_FAILED
         CameraConnectionBarrier.TRANSFER_AUTHORIZED -> CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING
         CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY -> CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT
         CameraConnectionBarrier.WIFI_BOUND -> CameraConnectionFailureKind.WIFI_BINDING_FAILED

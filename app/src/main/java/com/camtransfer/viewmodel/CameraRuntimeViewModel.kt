@@ -8,6 +8,7 @@ import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
 import com.camtransfer.download.DownloadTransferMode
+import com.camtransfer.download.CameraDownloadProgress
 import com.camtransfer.runtime.CameraDownloadState
 import com.camtransfer.runtime.CameraExecutionState
 import com.camtransfer.runtime.CameraRuntimeCommand
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
 
 enum class ConnectionState {
     IDLE,
@@ -261,6 +263,7 @@ data class CameraRuntimeConnectionPresentation(
             CameraConnectionFailureKind.BLE_DISCOVERY_FAILED,
             -> CameraConnectionIssue.cameraPairingModeRequired()
             CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING -> CameraConnectionIssue.pairingAckPending()
+            CameraConnectionFailureKind.BLE_CONNECTION_FAILED -> retryBleConnectionIssue()
             CameraConnectionFailureKind.WIFI_BINDING_FAILED,
             CameraConnectionFailureKind.CAMERA_ACCESS_POINT_TIMEOUT,
             -> CameraConnectionIssue.wifiJoinTimeout()
@@ -295,7 +298,7 @@ data class CameraRuntimeConnectionPresentation(
                 CameraConnectionBarrier.DISCOVERING,
                 CameraConnectionBarrier.IDENTITY_RESOLVED,
                 CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
-                -> CameraConnectionIssue.cameraPairingModeRequired()
+                -> retryBleConnectionIssue()
                 CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY,
                 CameraConnectionBarrier.WIFI_BOUND,
                 -> CameraConnectionIssue.wifiJoinTimeout()
@@ -303,6 +306,16 @@ data class CameraRuntimeConnectionPresentation(
             }
             else -> CameraConnectionIssue.unknown(barrier.toConnectionStep(), detail)
         }
+
+        private fun CameraConnectionFailure.retryBleConnectionIssue() = CameraConnectionIssue(
+            phase = barrier.toConnectionStep().phase,
+            step = barrier.toConnectionStep(),
+            failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
+            title = "蓝牙连接未能建立",
+            detail = "配对记录仍然保留。请确认相机已开启且未被其他设备占用，然后重试连接。",
+            primaryAction = CameraConnectionAction.RetryConnection,
+            secondaryAction = CameraConnectionAction.ExportDiagnosticLog,
+        )
 
         private fun CameraConnectionBarrier.toConnectionStep(): CameraConnectionStep = when (this) {
             CameraConnectionBarrier.DISCOVERING -> CameraConnectionStep.BleScan
@@ -403,7 +416,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     val historyItems: StateFlow<List<TransferItem>> = _historyItems.asStateFlow()
     private val _isTransferring = MutableStateFlow(false)
     val isTransferring: StateFlow<Boolean> = _isTransferring.asStateFlow()
-    private val transferHandlesByBatch = mutableMapOf<UUID, Set<Int>>()
+    private val transferKeysByBatch = mutableMapOf<UUID, Set<String>>()
+    private var pendingDownloadAdmission: CompletableDeferred<Boolean>? = null
 
     init {
         refreshPairedCameras()
@@ -412,6 +426,12 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             client.snapshot.collect { current ->
                 applyDownloadState(current.download)
             }
+        }
+        viewModelScope.launch {
+            combine(client.downloadProgress, client.snapshot) { progress, state -> progress to state }
+                .collect { (progress, state) ->
+                    if (progress != null) applyDownloadProgress(progress, state)
+                }
         }
     }
 
@@ -540,14 +560,21 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         files: List<CameraFile>,
         downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
     ) {
-        val existing = _items.value.associateBy { it.file.info.handle }.toMutableMap()
-        files.forEach { existing[it.info.handle] = TransferItem(it, downloadMode = downloadMode) }
+        val session = (snapshot.value.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity ?: return
+        val existing = _items.value.associateBy { it.presentationKey }.toMutableMap()
+        files.forEach {
+            val item = TransferItem(it, downloadMode = downloadMode, sourceSession = session)
+            existing[item.presentationKey] = item
+        }
         _items.value = existing.values.toList()
     }
 
     fun removePending(files: List<CameraFile>) {
         val handles = files.mapTo(mutableSetOf()) { it.info.handle }
-        _items.value = _items.value.filterNot { it.file.info.handle in handles && it.state == TransferState.PENDING }
+        val session = (snapshot.value.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity
+        _items.value = _items.value.filterNot {
+            it.sourceSession == session && it.file.info.handle in handles && it.state == TransferState.PENDING
+        }
     }
 
     fun startTransfer(
@@ -562,58 +589,94 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
     ) {
         if (_isTransferring.value) return
-        val queued = _items.value.filter { it.state == TransferState.PENDING }
+        val session = (snapshot.value.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity ?: return
+        val queued = _items.value.filter { it.state == TransferState.PENDING && it.sourceSession == session }
         if (queued.isEmpty()) return
         val gallery = galleryPresentation.value.catalog ?: return
         val mediaByHandle = gallery.media.associateBy { it.locator.objectHandle.toInt() }
         val selectedMedia = queued.mapNotNull { mediaByHandle[it.file.info.handle] }
         if (selectedMedia.size != queued.size) return
         val batchID = UUID.randomUUID()
+        val selectedKeys = queued.mapTo(mutableSetOf()) { it.presentationKey }
+        transferKeysByBatch[batchID] = selectedKeys
+        val admission = CompletableDeferred<Boolean>()
+        pendingDownloadAdmission = admission
         _isTransferring.value = true
         _items.value = _items.value.map {
-            if (it.file.info.handle in queued.map { queuedItem -> queuedItem.file.info.handle }.toSet()) {
-                it.copy(state = TransferState.DOWNLOADING, downloadMode = downloadMode)
+            if (it.presentationKey in selectedKeys) {
+                it.copy(state = TransferState.PENDING, downloadMode = downloadMode)
             } else it
         }
         viewModelScope.launch {
-            val result = client.send(
-                CameraRuntimeCommand.StartManualDownload(
-                    batchID,
-                    selectedMedia.map(CameraRuntimeMediaKey::forMedia),
-                    when (downloadMode) {
-                        TransferDownloadMode.ORIGINAL -> DownloadTransferMode.ORIGINAL
-                        TransferDownloadMode.COMPRESSED -> DownloadTransferMode.COMPRESSED
-                    },
-                ),
-                idempotencyKey = "manual-download:$batchID",
-                payloadFingerprint = selectedMedia.joinToString("|") { CameraRuntimeMediaKey.forMedia(it) },
-            )
-            val selectedHandles = queued.mapTo(mutableSetOf()) { it.file.info.handle }
-            if (result is CameraRuntimeCommandResult.Completed) {
-                transferHandlesByBatch[batchID] = selectedHandles
-            } else {
+            try {
+                val result = client.send(
+                    CameraRuntimeCommand.StartManualDownload(
+                        batchID,
+                        selectedMedia.map(CameraRuntimeMediaKey::forMedia),
+                        when (downloadMode) {
+                            TransferDownloadMode.ORIGINAL -> DownloadTransferMode.ORIGINAL
+                            TransferDownloadMode.COMPRESSED -> DownloadTransferMode.COMPRESSED
+                        },
+                    ),
+                    idempotencyKey = "manual-download:$batchID",
+                    payloadFingerprint = selectedMedia.joinToString("|") { CameraRuntimeMediaKey.forMedia(it) },
+                )
+                admission.complete(result is CameraRuntimeCommandResult.Completed)
+                if (result !is CameraRuntimeCommandResult.Completed) {
+                    _items.value = _items.value.map {
+                        if (it.presentationKey in selectedKeys && it.state != TransferState.DONE) {
+                            it.copy(state = TransferState.ERROR, progress = 0f)
+                        } else it
+                    }
+                    _isTransferring.value = false
+                }
+            } catch (error: Exception) {
+                admission.complete(false)
                 _items.value = _items.value.map {
-                    if (it.file.info.handle in selectedHandles) it.copy(state = TransferState.ERROR, progress = 0f) else it
+                    if (it.presentationKey in selectedKeys && it.state != TransferState.DONE) {
+                        it.copy(state = TransferState.ERROR, error = "下载未能启动")
+                    } else it
                 }
                 _isTransferring.value = false
+                if (error is kotlinx.coroutines.CancellationException) throw error
+            } finally {
+                if (pendingDownloadAdmission === admission) pendingDownloadAdmission = null
+                applyDownloadState(snapshot.value.download)
             }
         }
     }
 
-    fun pauseTransfers(onPaused: (() -> Unit)? = null) {
-        val batchID = when (val download = snapshot.value.download) {
-            is CameraDownloadState.Active -> download.batchID
-            is CameraDownloadState.Queued -> download.batchID
-            is CameraDownloadState.Stopping -> download.batchID
-            else -> null
-        } ?: return
+    fun pauseTransfers(onPaused: (() -> Unit)? = null, onFailure: (() -> Unit)? = null) {
         viewModelScope.launch {
-            val result = client.send(
-                CameraRuntimeCommand.PauseDownload(batchID),
-                idempotencyKey = "pause:$batchID",
-                payloadFingerprint = batchID.toString(),
-            )
-            if (result is CameraRuntimeCommandResult.Completed) onPaused?.invoke()
+            try {
+                // Admission owns the media lane before the batch appears in the snapshot.
+                pendingDownloadAdmission?.await()
+                val batchID = when (val download = snapshot.value.download) {
+                    is CameraDownloadState.Active -> download.batchID
+                    is CameraDownloadState.Queued -> download.batchID
+                    is CameraDownloadState.Stopping -> download.batchID
+                    is CameraDownloadState.Recovering -> download.batchID
+                    else -> null
+                }
+                if (batchID == null) {
+                    if (snapshot.value.execution is CameraExecutionState.DownloadAdmitting) onFailure?.invoke()
+                    else onPaused?.invoke()
+                    return@launch
+                }
+                val result = client.send(
+                    CameraRuntimeCommand.PauseDownload(batchID),
+                    idempotencyKey = "pause:$batchID:${UUID.randomUUID()}",
+                    payloadFingerprint = batchID.toString(),
+                )
+                val current = snapshot.value
+                val stopped = !current.download.ownsExclusiveMediaLane &&
+                    current.execution !is CameraExecutionState.DownloadAdmitting &&
+                    current.execution !is CameraExecutionState.Downloading
+                if (result is CameraRuntimeCommandResult.Completed || stopped) onPaused?.invoke() else onFailure?.invoke()
+            } catch (error: Exception) {
+                onFailure?.invoke()
+                if (error is kotlinx.coroutines.CancellationException) throw error
+            }
         }
     }
 
@@ -677,7 +740,7 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             is CameraDownloadState.Cancelled -> download.batchID
             is CameraDownloadState.Failed -> download.batchID
         }
-        val handles = batchID?.let(transferHandlesByBatch::get).orEmpty()
+        val keys = batchID?.let(transferKeysByBatch::get).orEmpty()
         when (download) {
             is CameraDownloadState.Queued,
             is CameraDownloadState.Active,
@@ -685,30 +748,37 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
             is CameraDownloadState.Recovering,
             -> _isTransferring.value = true
             is CameraDownloadState.Completed -> {
-                _items.value = _items.value.map {
-                    if (it.file.info.handle in handles) it.copy(state = TransferState.DONE, progress = 1f) else it
-                }
-                val completed = _items.value.filter { it.file.info.handle in handles }
-                _downloadedItems.value = (_downloadedItems.value + completed).distinctBy { it.file.info.handle }
-                _historyItems.value = (_historyItems.value + completed).distinctBy { it.file.info.handle }
-                transferHandlesByBatch.remove(download.batchID)
+                transferKeysByBatch.remove(download.batchID)
                 _isTransferring.value = false
             }
             is CameraDownloadState.Paused -> {
                 _items.value = TransferPausePolicy.markActiveAndPendingPaused(_items.value)
+                transferKeysByBatch.remove(download.batchID)
                 _isTransferring.value = false
             }
             is CameraDownloadState.Cancelled,
             is CameraDownloadState.Failed,
             -> {
                 _items.value = _items.value.map {
-                    if (it.file.info.handle in handles) it.copy(state = TransferState.ERROR, progress = 0f) else it
+                    if (it.presentationKey in keys && it.state != TransferState.DONE) it.copy(state = TransferState.ERROR, progress = 0f) else it
                 }
-                batchID?.let(transferHandlesByBatch::remove)
+                batchID?.let(transferKeysByBatch::remove)
                 _isTransferring.value = false
             }
-            CameraDownloadState.Idle -> _isTransferring.value = false
+            CameraDownloadState.Idle -> _isTransferring.value = pendingDownloadAdmission?.isCompleted == false ||
+                snapshot.value.execution is CameraExecutionState.DownloadAdmitting
         }
+        if (pendingDownloadAdmission?.isCompleted == false || snapshot.value.execution is CameraExecutionState.DownloadAdmitting) {
+            _isTransferring.value = true
+        }
+    }
+
+    private fun applyDownloadProgress(progress: CameraDownloadProgress, state: CameraRuntimeSnapshot) {
+        val session = (state.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity
+        _items.value = CameraDownloadPresentationPolicy.project(_items.value, progress, session)
+        val completed = _items.value.filter { it.state == TransferState.DONE }
+        _downloadedItems.value = (_downloadedItems.value + completed).distinctBy { it.presentationKey }
+        _historyItems.value = (_historyItems.value + completed).distinctBy { it.presentationKey }
     }
 
     override fun onCleared() {

@@ -790,8 +790,15 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             val resource = BleHandshakeResource(handshake, attempt.fence())
             acquired(resource)
             try {
+                val reuseHandshake = canReuseHandshake()
+                handshake.recordRememberedConnectionAttempt(
+                    sessionID = attempt.expectedIdentity.sessionID,
+                    generation = attempt.expectedIdentity.generation,
+                    authorization = attempt.facts.pairingAuthorization,
+                    reuseHandshake = reuseHandshake,
+                )
                 FujifilmBleStrategyDispatcher.pairing(attempt.plan.pairingStrategy) {
-                    if (!canReuseHandshake()) {
+                    if (!reuseHandshake) {
                         when (val endpoint = resolved.endpoint) {
                             is DirectDeviceHandle -> handshake.performHandshake(
                                 endpoint.device,

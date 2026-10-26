@@ -2,6 +2,7 @@ package com.camtransfer.runtime
 
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryPresentation
+import com.camtransfer.download.CameraDownloadProgress
 import java.io.Closeable
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 private val EmptyGalleryPresentationFlow = MutableStateFlow(CameraGalleryPresentation.empty())
 private val EmptyGalleryIntentFlow = MutableStateFlow<CameraGalleryIntentGateway?>(null)
 private val EmptyNavigationEffectFlow = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
+private val EmptyDownloadProgressFlow = MutableStateFlow<CameraDownloadProgress?>(null)
 
 sealed interface CameraRuntimeCommandResult {
     data class Completed(
@@ -46,6 +48,8 @@ interface CameraSessionRuntime : Closeable {
         get() = EmptyGalleryIntentFlow
     val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?>
         get() = EmptyNavigationEffectFlow
+    val downloadProgress: StateFlow<CameraDownloadProgress?>
+        get() = EmptyDownloadProgressFlow
     fun requestConnectionCancellation()
     fun bindWifiTransport(binding: CameraWifiTransportBinding)
     fun notifyTransportLost(binding: CameraWifiTransportBinding)

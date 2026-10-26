@@ -75,3 +75,47 @@ APK `67ecba3f97c199b2bcc77f55c19bbc0a04035f3e31264800ce5216bcd8e77117` 真机验
 
 完整 JPEG framing、RAW preview variant/capability 以及最终帧耗时/内存预算仍按集成审计中的独立工作推进。
 本次针对已证实的提交、所有权和投影缺陷；不得将代码修复、模拟测试或安装成功表述为全部真机问题已解决。
+
+## 第二次验收反馈：重连、逐张状态、缓存、暂停
+
+用户反馈：安装后需重配、下载状态不逐张更新、回滚重复加载、下载页缺少明确暂停/返回确认。
+
+| 问题 | 本轮证据和处理 | 尚需真机证明 |
+| --- | --- | --- |
+| 重配后才可连接 | 覆盖安装后配对记录与 terminal 身份仍存在；remembered BLE 成功后实时 AP 读取始终未 ready。修正 GATT133/timeout 被误报 PAIRING_REJECTED，并增加脱敏关联日志；不重放未经证实的安全写入 | AP 未就绪根因尚未确认。须保留 bond/记录冷启动重连；不能宣称已解决。详见同目录 remembered-reconnect-evidence 文档 |
+| 下载一张应更新一张 | 20:57 的 20 张 batch 已逐项传输成功，旧 UI 却只消费整批终态。DownloadRuntime 现从 journal 发布逐项进度，沿 Runtime/Client 到 VM；COMPLETED 且有 durable finalUri 才显示 DONE，另一项失败不覆盖已完成项 | 下载 3 张以上，第一张保存后、末张仍在下载时，下载页与相册状态必须已更新 |
+| 滚回重复加载 | 同 session/catalog 的 handle4584 在 61 次其他读取后再次请求相机，吻合原 60 项耦合 LRU。编码和解码缓存独立，各限32MiB/1000项；DecodeRuntime 也按 allocationByteCount 限32MiB | 滚过60张再回滚；缓存预算内不再重复读取。超预算后允许从编码缓存重新解码，全部超预算才重新取相机 |
+| 暂停/返回 | 参照 iOS 共用退出确认，但 Android 保留 journal 暂停语义。新增明确暂停按钮，系统/顶部返回统一确认；继续下载不退出，暂停等 admission 完成、任务取消及媒体访问释放后才返回；失败留页可重试 | 下载开始即返回、下载中返回、确认时刚好自然完成、取消确认、暂停后恢复再暂停 |
+
+新增的行状态携带 sourceSession，提交、进度投影和相册显示均校验会话；历史去重及 Compose key
+使用 session+generation+handle，避免新旧相机复用 handle 导致串行或重复 key。Client 在命令返回前
+同步 reducer fence 后的 snapshot/progress，并保留 binder/generation 检查，防止 admission 与返回竞争。
+
+缓存三层独立引用的保守上限约96MiB，通常共享引用更低；不含既有HD缓存及瞬时解码分配。
+当前不会声称“滚动任何数量永远不重载”，也未取得本轮帧耗时/峰值内存真机数据。
+
+回归证据：原61项缓存回归、逐项保存中断点回归、暂停返回策略、GATT分类四项及旧会话同handle
+投影回归，均先在旧行为实际失败后验证修复。另有预算/URI/失败保留/确认幂等及历史键测试。
+新增诊断与分类未改动官方握手写入顺序、bond或配对存储。
+
+### 本轮候选验证与安装
+
+- 最终门禁 `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` exit0，46秒；
+  127 suites /1046 tests /0failures /0errors /0skipped。lint0error、34warning、4information。
+- 复审发现的旧会话行污染已补齐，新增回归先失败；选择性复查未再发现实质问题。
+  首次全量运行仅旧源码邻接字符串断言因新增诊断失败，已改为资源注册先于握手的顺序断言；
+  最终全量结果如上。测试、构建和静态检查不能替代相机验收。
+- APK35,688,077bytes，SHA256 `bf84772d88ec3acf2047837b6c5b873ba2e830422ebcf7d38c36b69d46aa49de`。
+- 21:38覆盖安装Xiaomi1272698e，`install -r` Success；回读设备base.apk核对相同SHA。
+  配对prefs和terminal身份prefs安装前后SHA分别完全一致，未清数据、未解除bond、未重新配对。
+- `MainActivity`冷启动Status ok，505ms；仍需解锁后真实相机验收，未宣称四项全部修复通过。
+- 新日志分段为原capture目录的 `logcat-round2-2129.log` 和 `diagnostic-round2-live.log`，
+  对应exec sessions38074/12185；使用 `ROUND2_bf84772d88ec_INSTALL_BEGIN` 与
+  `ROUND2_bf84772d88ec_ACCEPTANCE_READY` 标记。旧collector仍在但原logcat停在21:00，
+  本轮不依赖其继续采集；旧文件未覆盖。
+- 安装前诊断快照 `diagnostic-before-round2-bf84772d88ec.log`，设备回读APK
+  `installed-round2-bf84772d88ec.apk`；均保存在未跟踪的tmp验收目录。
+- main保持`c42e8b0174bfb19ae0ea602f37eeb59def9c2b23`；候选仅留Android集成分支，不推送/合并main。
+
+下一次验收先直接连接已有相机，不删除记录或进入新配对；若失败立即按本轮关联日志区分GATT和AP。
+随后下载至少3张观察逐张DONE，滚动超过60张再回滚，下载中返回并分别验证继续下载、暂停返回。

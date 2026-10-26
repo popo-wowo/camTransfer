@@ -29,6 +29,9 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,6 +58,49 @@ class CameraDownloadRuntimeTest {
 
     @After
     fun tearDown() = database.close()
+
+    @Test
+    fun publishesFirstSavedItemWhileSecondTransferIsStillBlocked() = runBlocking {
+        val identity = sessionIdentity()
+        val events = mutableListOf<String>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val runtime = CameraDownloadRuntime(journal)
+        val delegate = RecordingDownloadGateway(identity, events)
+        val gateway = object : DownloadMediaGateway by delegate {
+            override suspend fun writeOriginal(media: CameraMediaReference, sink: CameraDownloadSink): Long {
+                if (media.locator.objectHandle == 2L) {
+                    secondStarted.complete(Unit)
+                    gate.await()
+                }
+                return delegate.writeOriginal(media, sink)
+            }
+        }
+        val batchID = UUID.randomUUID()
+        val download = async {
+            runtime.execute(gateway, DownloadBatchRequest(
+                origin = DownloadBatchOrigin.GALLERY_MANUAL,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                entitlementLeaseID = "test",
+                items = listOf(1L, 2L).map { DownloadItemRequest(media(identity, it), DownloadTransferMode.ORIGINAL) },
+                batchID = batchID,
+            ), RecordingDownloadSink(events))
+        }
+        try {
+            withTimeout(2_000) { secondStarted.await() }
+            val progress = requireNotNull(runtime.progress.value)
+            assertEquals(batchID, progress.batchID)
+            assertEquals(identity, progress.session)
+            assertEquals(listOf(DownloadItemJournalState.COMPLETED, DownloadItemJournalState.TRANSFERRING), progress.items.map { it.record.state })
+            assertTrue(requireNotNull(progress.items.first().finalUri).startsWith("content://final/"))
+            assertEquals(3L, progress.items.first().record.bytesTransferred)
+            assertEquals(2L, progress.items[1].media?.locator?.objectHandle)
+            assertFalse(download.isCompleted)
+        } finally {
+            gate.complete(Unit)
+            download.await()
+        }
+    }
 
     @Test
     fun actualSubmissionPathEmitsAcceptedAndTransferVerifiedWithSessionCorrelations() = runBlocking {

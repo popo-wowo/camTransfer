@@ -81,4 +81,8 @@ data class TransferItem(
     val progress: Float = 0f,
     val error: String? = null,
     val downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
-)
+    val sourceSession: com.camtransfer.runtime.CameraSessionIdentity? = null,
+) {
+    val presentationKey: String
+        get() = "${sourceSession?.sessionID ?: "legacy"}:${sourceSession?.generation ?: 0}:${file.info.handle}"
+}

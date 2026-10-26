@@ -621,9 +621,10 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             "src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt",
         ).readText()
 
-        assertTrue(
-            productionSource.indexOf("acquired(resource)\n            try {\n                FujifilmBleStrategyDispatcher.pairing") >= 0,
-        )
+        val bleResourceAcquired = productionSource.indexOf("val resource = BleHandshakeResource(handshake, attempt.fence())\n            acquired(resource)")
+        val pairingAttempted = productionSource.indexOf("FujifilmBleStrategyDispatcher.pairing", bleResourceAcquired)
+        assertTrue(bleResourceAcquired >= 0)
+        assertTrue(pairingAttempted > bleResourceAcquired)
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            lateinit var network: Network") >= 0,
         )

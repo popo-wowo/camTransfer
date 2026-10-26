@@ -95,6 +95,23 @@ class CameraGalleryDecodeRuntimeTest {
     }
 
     @Test
+    fun decodedCacheUsesMemoryBudgetEvenBelowEntryLimit() = runBlocking {
+        val identity = catalogIdentity()
+        val runtime = CameraGalleryDecodeRuntime(
+            decoder = { _, _ -> CameraDecodedImage(ByteArray(1024 * 1024)) },
+            isCurrentCatalog = { true },
+        )
+
+        for (handle in 1L..40L) {
+            runtime.decode(identity, handle, CameraPreviewVariant.THUMBNAIL, jpeg(handle.toInt()))
+        }
+
+        assertNull(runtime.cached(identity, 1, CameraPreviewVariant.THUMBNAIL))
+        assertTrue(runtime.cached(identity, 40, CameraPreviewVariant.THUMBNAIL) != null)
+        runtime.cancelAndJoin()
+    }
+
+    @Test
     fun displayMetadataChangeRebuildsDecodedArtifactWithoutChangingCatalogIdentity() = runBlocking {
         val identity = catalogIdentity()
         var transforms = 0

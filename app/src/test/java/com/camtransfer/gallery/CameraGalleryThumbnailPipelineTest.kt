@@ -181,6 +181,83 @@ class CameraGalleryThumbnailPipelineTest {
     }
 
     @Test
+    fun scrollingPastSixtySmallThumbnailsKeepsEarlierArtifactAndAvoidsCameraReread() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val gateway = RecordingGateway(session) { jpeg(it) }
+        val pipeline = pipeline(gateway, currentFence = { it == fence })
+
+        pipeline.submitViewport(fence, (1L..61L).map { media(session, it) })
+        await { 61L in pipeline.state.value.loadedHandles }
+
+        // The captured device reread its first thumbnail after just 61 other
+        // reads, despite the encoded payloads fitting comfortably in memory.
+        assertTrue(1L in pipeline.state.value.decodedCache)
+        pipeline.submitViewport(fence, listOf(media(session, 1)))
+        await { pipeline.state.value.inFlightHandle == null }
+
+        assertEquals((1L..61L).toList(), gateway.reads)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
+    fun encodedBudgetEvictionPreservesSmallDecodedArtifacts() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val gateway = RecordingGateway(session) { handle ->
+            ByteArray(1024 * 1024).also { payload ->
+                payload[0] = 0xFF.toByte()
+                payload[1] = 0xD8.toByte()
+                payload[2] = handle.toByte()
+                payload[payload.lastIndex - 1] = 0xFF.toByte()
+                payload[payload.lastIndex] = 0xD9.toByte()
+            }
+        }
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { _, _ -> CameraDecodedImage(ByteArray(4)) },
+                isCurrentCatalog = { true },
+            ),
+        )
+
+        pipeline.submitViewport(fence, (1L..40L).map { media(session, it) })
+        await { 40L in pipeline.state.value.loadedHandles }
+
+        assertTrue(pipeline.state.value.cache.values.sumOf { it.size.toLong() } <= 32L * 1024 * 1024)
+        assertEquals((1L..40L).toSet(), pipeline.state.value.decodedCache.keys)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
+    fun decodedBudgetEvictionRetainsEncodedBytesForReturnWithoutCameraReread() = runBlocking {
+        val session = session()
+        val fence = fence(session)
+        val gateway = RecordingGateway(session) { jpeg(it) }
+        val pipeline = CameraGalleryThumbnailPipeline(
+            gateway = gateway,
+            scope = scope,
+            isFenceCurrent = { it == fence },
+            decodeRuntime = CameraGalleryDecodeRuntime(
+                decoder = { _, _ -> CameraDecodedImage(ByteArray(1024 * 1024)) },
+                isCurrentCatalog = { true },
+            ),
+        )
+
+        pipeline.submitViewport(fence, (1L..40L).map { media(session, it) })
+        await { 40L in pipeline.state.value.loadedHandles }
+
+        assertTrue(pipeline.state.value.decodedCache.size <= 32)
+        assertEquals((1L..40L).toSet(), pipeline.state.value.cache.keys)
+        pipeline.submitViewport(fence, listOf(media(session, 1)))
+        await { 1L in pipeline.state.value.loadedHandles }
+        assertEquals((1L..40L).toList(), gateway.reads)
+        pipeline.cancelAndJoin()
+    }
+
+    @Test
     fun loadedThumbnailCachesUseBoundedLru() = runBlocking {
         val session = session()
         val fence = fence(session)

@@ -265,6 +265,8 @@ class CameraRuntimeViewModelTest {
     fun pairingAuthorizationCancellationAndStaleFailuresHaveIntentionalActions() {
         val expected = mapOf(
             CameraConnectionFailureKind.PAIRING_REJECTED to com.camtransfer.service.CameraConnectionAction.ConfirmCameraPairingMode,
+            CameraConnectionFailureKind.BLE_CONNECTION_FAILED to com.camtransfer.service.CameraConnectionAction.RetryConnection,
+            CameraConnectionFailureKind.TIMEOUT to com.camtransfer.service.CameraConnectionAction.RetryConnection,
             CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING to com.camtransfer.service.CameraConnectionAction.ConfirmCameraReady,
             CameraConnectionFailureKind.CANCELLED to com.camtransfer.service.CameraConnectionAction.RetryStep,
             CameraConnectionFailureKind.STALE_GENERATION to com.camtransfer.service.CameraConnectionAction.ResetConnection,

@@ -12,6 +12,7 @@ import com.camtransfer.runtime.CameraRuntimeSnapshot
 import com.camtransfer.runtime.CameraRuntimeNavigationEffect
 import com.camtransfer.gallery.CameraGalleryIntentGateway
 import com.camtransfer.gallery.CameraGalleryPresentation
+import com.camtransfer.download.CameraDownloadProgress
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +41,8 @@ class CameraRuntimeClient(
     val galleryIntents: StateFlow<CameraGalleryIntentGateway?> = _galleryIntents.asStateFlow()
     private val _navigationEffect = MutableStateFlow<CameraRuntimeNavigationEffect?>(null)
     val navigationEffect: StateFlow<CameraRuntimeNavigationEffect?> = _navigationEffect.asStateFlow()
+    private val _downloadProgress = MutableStateFlow<CameraDownloadProgress?>(null)
+    val downloadProgress: StateFlow<CameraDownloadProgress?> = _downloadProgress.asStateFlow()
     private var binder: CameraRuntimeService.RuntimeBinder? = null
     private val bindingLifecycle = CameraRuntimeClientBindingLifecycle()
     @Volatile
@@ -48,6 +51,7 @@ class CameraRuntimeClient(
     private var galleryPresentationCollector: Job? = null
     private var galleryIntentCollector: Job? = null
     private var navigationEffectCollector: Job? = null
+    private var downloadProgressCollector: Job? = null
     private var collectorGeneration = 0L
 
     private val connection = object : ServiceConnection {
@@ -63,19 +67,23 @@ class CameraRuntimeClient(
             val previousGalleryPresentationCollector = galleryPresentationCollector
             val previousGalleryIntentCollector = galleryIntentCollector
             val previousNavigationEffectCollector = navigationEffectCollector
+            val previousDownloadProgressCollector = downloadProgressCollector
             previousSnapshotCollector?.cancel()
             previousGalleryPresentationCollector?.cancel()
             previousGalleryIntentCollector?.cancel()
             previousNavigationEffectCollector?.cancel()
+            previousDownloadProgressCollector?.cancel()
             snapshotCollector = null
             galleryPresentationCollector = null
             galleryIntentCollector = null
             navigationEffectCollector = null
+            downloadProgressCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
                 previousGalleryPresentationCollector?.cancelAndJoin()
                 previousGalleryIntentCollector?.cancelAndJoin()
                 previousNavigationEffectCollector?.cancelAndJoin()
+                previousDownloadProgressCollector?.cancelAndJoin()
                 if (generation != collectorGeneration || binder !== runtimeBinder) return@launch
                 snapshotCollector = launch {
                     runtimeBinder.runtime.snapshot.collect {
@@ -97,6 +105,11 @@ class CameraRuntimeClient(
                         if (generation == collectorGeneration) _navigationEffect.value = it
                     }
                 }
+                downloadProgressCollector = launch {
+                    runtimeBinder.runtime.downloadProgress.collect {
+                        if (generation == collectorGeneration) _downloadProgress.value = it
+                    }
+                }
             }
         }
 
@@ -108,24 +121,29 @@ class CameraRuntimeClient(
             val previousGalleryPresentationCollector = galleryPresentationCollector
             val previousGalleryIntentCollector = galleryIntentCollector
             val previousNavigationEffectCollector = navigationEffectCollector
+            val previousDownloadProgressCollector = downloadProgressCollector
             previousSnapshotCollector?.cancel()
             previousGalleryPresentationCollector?.cancel()
             previousGalleryIntentCollector?.cancel()
             previousNavigationEffectCollector?.cancel()
+            previousDownloadProgressCollector?.cancel()
             snapshotCollector = null
             galleryPresentationCollector = null
             galleryIntentCollector = null
             navigationEffectCollector = null
+            downloadProgressCollector = null
             scope.launch {
                 previousSnapshotCollector?.cancelAndJoin()
                 previousGalleryPresentationCollector?.cancelAndJoin()
                 previousGalleryIntentCollector?.cancelAndJoin()
                 previousNavigationEffectCollector?.cancelAndJoin()
+                previousDownloadProgressCollector?.cancelAndJoin()
             }
             _snapshot.value = CameraRuntimeSnapshot.initial()
             _galleryPresentation.value = CameraGalleryPresentation.empty()
             _galleryIntents.value = null
             _navigationEffect.value = null
+            _downloadProgress.value = null
         }
     }
 
@@ -168,6 +186,7 @@ class CameraRuntimeClient(
         }
         bind()
         val runtime = requireNotNull(binder).runtime
+        val generation = collectorGeneration
         return try {
             if (command is CameraRuntimeCommand.Disconnect) runtime.requestConnectionCancellation()
             runtime.send(
@@ -177,7 +196,14 @@ class CameraRuntimeClient(
                     payloadFingerprint = payloadFingerprint,
                     command = command,
                 ),
-            )
+            ).also {
+                // Runtime.send waits for its event reducer; its collectors may
+                // still be queued when the command caller resumes.
+                if (generation == collectorGeneration && binder?.runtime === runtime) {
+                    _snapshot.value = runtime.snapshot.value
+                    _downloadProgress.value = runtime.downloadProgress.value
+                }
+            }
         } finally {
             runCatching { controller.stopIfIdle() }
         }
@@ -197,10 +223,13 @@ class CameraRuntimeClient(
         galleryPresentationCollector?.cancel()
         galleryIntentCollector?.cancel()
         navigationEffectCollector?.cancel()
+        downloadProgressCollector?.cancel()
         snapshotCollector = null
         galleryPresentationCollector = null
         galleryIntentCollector = null
         navigationEffectCollector = null
+        downloadProgressCollector = null
+        _downloadProgress.value = null
         scope.cancel()
         controller.stopIfIdle()
     }
