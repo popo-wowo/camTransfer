@@ -20,6 +20,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 
@@ -83,7 +84,7 @@ class MediaStoreDownloadSink internal constructor(
             throw error
         }
         if (row != null && !row.pending && row.size == intent.expectedBytes &&
-            normalizedName(row.displayName) == normalizedName(intent.displayName) && compatibleMime(intent.mimeType, row.mimeType)
+            compatibleDisplayName(intent.displayName, row.displayName) && compatibleMime(intent.mimeType, row.mimeType)
         ) {
             emit(
                 intent,
@@ -188,7 +189,7 @@ class MediaStoreDownloadSink internal constructor(
             }
             emit(CameraRuntimeEvent.MEDIA_STORE_PUBLISHED, CameraRuntimeOutcome.SUCCESS, expectedBytes)
             val row = try {
-                provider.read(uri)
+                readbackWithRetry(uri, expectedBytes)
             } catch (error: Throwable) {
                 emitFailure("READBACK_QUERY")
                 throw DownloadCommitException(
@@ -196,19 +197,33 @@ class MediaStoreDownloadSink internal constructor(
                     expectedBytes, null, "MediaStore readback query failed", error,
                 )
             }
-            if (row == null || row.pending || row.size != expectedBytes ||
-                normalizedName(row.displayName) != normalizedName(intent.displayName) || !compatibleMime(intent.mimeType, row.mimeType)
-            ) {
+            if (!isCompatibleReadback(row, expectedBytes)) {
                 emitFailure("READBACK_MISMATCH")
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.READBACK_VERIFIED, uri, updateCount,
                     expectedBytes, row?.size, "MediaStore readback verification failed",
                 )
             }
-            emit(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED, CameraRuntimeOutcome.SUCCESS, row.size)
+            val verifiedRow = requireNotNull(row)
+            emit(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED, CameraRuntimeOutcome.SUCCESS, verifiedRow.size)
             readbackVerified = true
-            return DownloadCommitResult(uri, row.size, null)
+            return DownloadCommitResult(uri, verifiedRow.size, null)
         }
+
+        private suspend fun readbackWithRetry(uri: String, expectedBytes: Long): MediaStoreRow? {
+            var row: MediaStoreRow? = null
+            repeat(READBACK_ATTEMPTS) { attempt ->
+                row = provider.read(uri)
+                if (isCompatibleReadback(row, expectedBytes)) return row
+                if (attempt + 1 < READBACK_ATTEMPTS) delay(READBACK_RETRY_DELAY_MS)
+            }
+            return row
+        }
+
+        private fun isCompatibleReadback(row: MediaStoreRow?, expectedBytes: Long): Boolean =
+            row != null && !row.pending && row.size == expectedBytes &&
+                compatibleDisplayName(intent.displayName, row.displayName) &&
+                compatibleMime(intent.mimeType, row.mimeType)
 
         override suspend fun cleanupVerified() {
             staging.delete()
@@ -339,6 +354,9 @@ class MediaStoreDownloadSink internal constructor(
     }
 
     private companion object {
+        const val READBACK_ATTEMPTS = 20
+        const val READBACK_RETRY_DELAY_MS = 100L
+
         fun emit(
             intent: DownloadSinkIntent,
             event: CameraRuntimeEvent,
@@ -357,8 +375,31 @@ class MediaStoreDownloadSink internal constructor(
                 ),
             )
         }
-        fun compatibleMime(expected: String, actual: String): Boolean = expected.trim().lowercase() == actual.trim().lowercase()
+        fun compatibleMime(expected: String, actual: String): Boolean {
+            val normalizedExpected = expected.trim().lowercase()
+            val normalizedActual = actual.trim().lowercase()
+            if (normalizedExpected == normalizedActual) return true
+            return normalizedExpected in HEIF_MIME_TYPES && normalizedActual in HEIF_MIME_TYPES
+        }
         fun normalizedName(value: String): String = value.trim()
+        fun compatibleDisplayName(expected: String, actual: String): Boolean {
+            val expectedName = normalizedName(expected)
+            val actualName = normalizedName(actual)
+            if (expectedName == actualName) return true
+            val dot = expectedName.lastIndexOf('.')
+            val base = if (dot > 0) expectedName.substring(0, dot) else expectedName
+            val extension = if (dot > 0) expectedName.substring(dot) else ""
+            if (extension.lowercase() in HEIF_EXTENSIONS &&
+                actualName.equals("$expectedName.heif", ignoreCase = true)
+            ) {
+                return true
+            }
+            return actualName.matches(
+                Regex("${Regex.escape(base)} \\([1-9][0-9]*\\)${Regex.escape(extension)}"),
+            )
+        }
+        private val HEIF_EXTENSIONS = setOf(".heic", ".heif", ".hif")
+        private val HEIF_MIME_TYPES = setOf("image/heif", "image/heic")
     }
 }
 

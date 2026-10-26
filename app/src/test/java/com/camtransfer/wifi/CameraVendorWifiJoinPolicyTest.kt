@@ -7,6 +7,69 @@ import org.junit.Test
 
 class CameraVendorWifiJoinPolicyTest {
     @Test
+    fun redactedSsidDoesNotHideAVisibleWrongBssid() {
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "<unknown ssid>", networkBssid = "66:55:44:33:22:11",
+            deliveredByExactRequest = true,
+        ))
+    }
+    @Test
+    fun ssidCaseDifferenceIsNotTheTargetEvenWithExactRequest() {
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = null,
+            networkSsid = "camera-ssid", networkBssid = null,
+            deliveredByExactRequest = true,
+        ))
+    }
+    @Test
+    fun perNetworkIdentityRejectsDifferentCameraEvenWithExactRequestProvenance() {
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "OTHER-CAMERA", networkBssid = "00:11:22:33:44:55",
+            deliveredByExactRequest = true,
+        ))
+    }
+
+    @Test
+    fun missingPerNetworkIdentityAllowsExactRequestFallbackButNotUnprovenReuse() {
+        assertTrue(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = null,
+            networkSsid = null, networkBssid = null,
+            deliveredByExactRequest = true,
+        ))
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = null,
+            networkSsid = null, networkBssid = null,
+            deliveredByExactRequest = false,
+        ))
+    }
+
+    @Test
+    fun hiddenNetworkBssidCanUseExactRequestWithoutIgnoringKnownWrongBssid() {
+        assertTrue(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "CAMERA-SSID", networkBssid = null,
+            deliveredByExactRequest = true,
+        ))
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "CAMERA-SSID", networkBssid = "66:55:44:33:22:11",
+            deliveredByExactRequest = true,
+        ))
+        assertTrue(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "CAMERA-SSID", networkBssid = "02:00:00:00:00:00",
+            deliveredByExactRequest = false, trustedCurrentNetwork = true,
+        ))
+        assertFalse(CameraVendorWifiJoinEvidencePolicy.matchesNetworkIdentity(
+            expectedSsid = "CAMERA-SSID", expectedBssid = "00:11:22:33:44:55",
+            networkSsid = "CAMERA-SSID", networkBssid = "02:00:00:00:00:00",
+            deliveredByExactRequest = false, trustedCurrentNetwork = false,
+        ))
+    }
+
+    @Test
     fun exactJoinEvidenceRequiresTargetIdentityRouteAndBoundNetwork() {
         assertTrue(
             CameraVendorWifiJoinEvidencePolicy.isExactTargetEvidence(

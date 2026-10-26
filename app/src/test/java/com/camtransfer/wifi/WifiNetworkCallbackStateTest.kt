@@ -13,6 +13,44 @@ import java.net.InetAddress
 
 class WifiNetworkCallbackStateTest {
     @Test
+    fun routeAndAvailabilityMustWaitForTargetCapabilityEvidence() {
+        val state = WifiNetworkCallbackState()
+        state.onAvailable(51L)
+        state.onLinkPropertiesChanged(51L, true)
+        assertFalse(state.isReady(51L))
+        assertTrue(state.onCapabilitiesChanged(51L, matchesTarget = true))
+        assertTrue(state.isReady(51L))
+        assertFalse(state.onCapabilitiesChanged(51L, matchesTarget = false))
+        assertFalse(state.isReady(51L))
+    }
+
+    @Test
+    fun capabilityAndRouteBeforeAvailabilityCanCompleteTheSameNetwork() {
+        val state = WifiNetworkCallbackState()
+        assertFalse(state.onCapabilitiesChanged(52L, matchesTarget = true))
+        state.onLinkPropertiesChanged(52L, true)
+        state.onAvailable(52L)
+        assertTrue(state.isReady(52L))
+        assertFalse(state.isReady(53L))
+        state.onLost(52L)
+        assertFalse(state.isReady(52L))
+    }
+
+    @Test
+    fun retiringRequestIgnoresEveryLateCallback() {
+        val state = WifiNetworkCallbackState()
+        state.onAvailable(54L)
+        state.onCapabilitiesChanged(54L, matchesTarget = true)
+        state.onLinkPropertiesChanged(54L, true)
+        state.close()
+        assertFalse(state.onAvailable(54L))
+        assertFalse(state.onCapabilitiesChanged(54L, matchesTarget = true))
+        assertFalse(state.onLinkPropertiesChanged(54L, true))
+        assertFalse(state.isReady(54L))
+        assertFalse(state.hasCurrentNetwork())
+        assertNull(state.onLost(54L))
+    }
+    @Test
     fun linkPropertiesArrivingBeforeAvailableAreRetainedForTheSameNetwork() {
         val state = WifiNetworkCallbackState()
 
@@ -33,6 +71,8 @@ class WifiNetworkCallbackStateTest {
         val state = WifiNetworkCallbackState()
         val identity = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 3)
         state.onAvailable(networkHandle = 43L)
+        state.onCapabilitiesChanged(43L, true)
+        state.onLinkPropertiesChanged(43L, true)
         assertEquals(
             CameraWifiTransportBinding(identity, 43L),
             state.bindTransport(identity, networkHandle = 43L),

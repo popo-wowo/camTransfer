@@ -200,6 +200,88 @@ class MediaStoreDownloadSinkTest {
     }
 
     @Test
+    fun mediaStoreProviderCollisionSuffixIsAcceptedAfterPublish() = runBlocking {
+        val row = MediaStoreRow(
+            Uri.parse(PROVIDER_URI),
+            "DSCF0001 (4).RAF",
+            "image/x-fuji-raf",
+            false,
+            3,
+        )
+        val allocation = sink(FakeMediaStoreProvider(readback = row)).acquire(intent())
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        allocation.copyToProvider()
+
+        assertEquals(3, allocation.publishAndReadback(3).verifiedSize)
+    }
+
+    @Test
+    fun mediaStoreHeifProviderExtensionIsAcceptedAfterPublish() = runBlocking {
+        val heifIntent = intent().copy(
+            displayName = "DSCF8128.HEIC",
+            mimeType = "image/heif",
+        )
+        val row = MediaStoreRow(
+            Uri.parse(PROVIDER_URI),
+            "DSCF8128.HEIC.heif",
+            "image/heif",
+            false,
+            3,
+        )
+        val allocation = sink(FakeMediaStoreProvider(readback = row)).acquire(heifIntent)
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        allocation.copyToProvider()
+
+        assertEquals(3, allocation.publishAndReadback(3).verifiedSize)
+    }
+
+    @Test
+    fun mediaStoreHeifProviderMimeAliasIsAcceptedAfterPublish() = runBlocking {
+        val heifIntent = intent().copy(displayName = "DSCF8128.HEIC", mimeType = "image/heif")
+        val row = MediaStoreRow(
+            Uri.parse(PROVIDER_URI),
+            "DSCF8128.HEIC.heif",
+            "image/heic",
+            false,
+            3,
+        )
+        val allocation = sink(FakeMediaStoreProvider(readback = row)).acquire(heifIntent)
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        allocation.copyToProvider()
+
+        assertEquals(3, allocation.publishAndReadback(3).verifiedSize)
+    }
+
+    @Test
+    fun mediaStoreReadbackRetriesTransientProviderMetadataBeforeFailing() = runBlocking {
+        val valid = MediaStoreRow(
+            Uri.parse(PROVIDER_URI),
+            "DSCF0001 (1).RAF",
+            "image/x-fuji-raf",
+            false,
+            3,
+        )
+        val provider = FakeMediaStoreProvider(
+            readbackSequence = ArrayDeque(
+                listOf(
+                    valid.copy(displayName = ".camtransfer-batch-a-0-DSCF0001.RAF.part"),
+                    valid,
+                ),
+            ),
+        )
+        val allocation = sink(provider).acquire(intent())
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        allocation.copyToProvider()
+
+        assertEquals(3, allocation.publishAndReadback(3).verifiedSize)
+        assertEquals(2, provider.readCount)
+    }
+
+    @Test
     fun abortAfterCancelledCopyDeletesPendingRowPartialBytesAndAppStagingIdempotently() = runBlocking {
         val provider = FakeMediaStoreProvider(copyFailure = CancellationException("cancelled"))
         val allocation = sink(provider).acquire(intent())
@@ -324,6 +406,7 @@ class MediaStoreDownloadSinkTest {
         private val publishFailure: Throwable? = null,
         private val readFailure: Throwable? = null,
         private val findFailure: Throwable? = null,
+        private val readbackSequence: ArrayDeque<MediaStoreRow>? = null,
         private val writeDelayMillis: Long = 0,
         private val firstProviderWrite: CompletableDeferred<Unit>? = null,
     ) : MediaStoreProvider {
@@ -332,6 +415,7 @@ class MediaStoreDownloadSinkTest {
         var pending = false
         var deleted = false
         var deleteCount = 0
+        var readCount = 0
         override fun insert(intent: DownloadSinkIntent): Uri {
             insertFailure?.let { throw it }
             insertedUri = PROVIDER_URI
@@ -364,6 +448,8 @@ class MediaStoreDownloadSinkTest {
         }
         override fun read(uri: String): MediaStoreRow {
             readFailure?.let { throw it }
+            readCount += 1
+            readbackSequence?.removeFirstOrNull()?.let { return it }
             return readback
         }
         override fun deleteIfPending(uri: String?) {

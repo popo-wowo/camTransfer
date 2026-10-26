@@ -33,7 +33,7 @@ object CameraVendorBlePairingPolicy {
             identificationNumber[0],
             identificationNumber[1],
             identificationNumber[2],
-            0x20,
+            (identificationNumber[3].toInt() or 0x20).toByte(),
         )
     }
 
