@@ -44,6 +44,121 @@ class BrowseViewModelSnapshotTest {
     @After fun tearDown() = Dispatchers.resetMain()
 
     @Test
+    fun viewportRequestedBeforeIntentBindingIsReplayedWhenBindingArrives() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        viewModel.attach(presentation, null)
+        viewModel.loadVisibleThumbnails(listOf(1))
+        advanceUntilIdle()
+        viewModel.attach(presentation, intents)
+        advanceUntilIdle()
+        assertEquals(listOf(1L), intents.viewportHandles)
+    }
+
+    @Test
+    fun fullscreenPreviewUsesFullscreenRuntimeFocus() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        viewModel.attach(presentation, intents)
+        viewModel.loadPreviewImage(viewModel.files.value.single())
+        advanceUntilIdle()
+        assertEquals(CameraGalleryHDPreviewMode.FULLSCREEN, intents.hdMode)
+    }
+
+    @Test
+    fun fullscreenPreviewSubmitsNeighborsInDisplayedOrder() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        viewModel.attach(presentation.copy(catalog = presentation.catalog!!.copy(
+            media = (1L..5L).map { item.copy(locator = item.locator.copy(objectHandle = it)) },
+        )), intents)
+        val displayed = listOf(4, 2, 1).map { handle -> viewModel.files.value.first { it.info.handle == handle } }
+        viewModel.loadPreviewImage(displayed[1], displayed)
+        advanceUntilIdle()
+        assertEquals(listOf(4L, 2L, 1L), intents.hdHandles)
+    }
+
+    @Test
+    fun hdListSubmitsAllVisiblePhotosInListMode() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        viewModel.attach(presentation.copy(catalog = presentation.catalog!!.copy(
+            media = (1L..4L).map { item.copy(locator = item.locator.copy(objectHandle = it)) },
+        )), intents)
+        viewModel.prioritizeHighDefinitionPreviewVisibleHandles(listOf(4, 2))
+        advanceUntilIdle()
+        assertEquals(listOf(4L, 2L), intents.hdHandles)
+        assertEquals(CameraGalleryHDPreviewMode.LIST, intents.hdMode)
+    }
+
+    @Test
+    fun thumbnailPublicationsDoNotTraverseCatalogAgain() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        var reads = 0
+        val trackedMedia = object : AbstractList<CameraMediaReference>() {
+            override val size = 3534
+            override fun get(index: Int): CameraMediaReference {
+                reads++
+                return item.copy(locator = item.locator.copy(objectHandle = index.toLong()))
+            }
+        }
+        val catalog = requireNotNull(presentation.catalog).copy(media = trackedMedia)
+        val viewModel = BrowseViewModel()
+        viewModel.attach(presentation.copy(catalog = catalog), RecordingGalleryIntents())
+        reads = 0
+
+        viewModel.attach(presentation.copy(
+            catalog = catalog,
+            thumbnails = CameraGalleryThumbnailPipelineState(cache = mapOf(1L to byteArrayOf(9))),
+        ), RecordingGalleryIntents())
+
+        assertEquals("image progress must not reproject thousands of catalog entries", 0, reads)
+    }
+
+    @Test
+    fun missingCatalogIsLoadingUntilAuthoritativeEmptyCatalogArrives() = runTest(dispatcher) {
+        val viewModel = BrowseViewModel()
+        viewModel.attach(CameraGalleryPresentation.empty(), null)
+        assertTrue(viewModel.isLoading.value)
+        val (presentation, _) = presentation()
+        viewModel.attach(presentation.copy(catalog = presentation.catalog!!.copy(media = emptyList())), RecordingGalleryIntents())
+        assertFalse(viewModel.isLoading.value)
+        assertTrue(viewModel.files.value.isEmpty())
+    }
+
+    @Test
+    fun metadataExpansionRefreshesHdItemsWithoutLeavingPreviewMode() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        val viewModel = BrowseViewModel()
+        viewModel.attach(presentation, RecordingGalleryIntents())
+        viewModel.setHighDefinitionPreviewDate(java.time.LocalDate.of(2026, 8, 13))
+        viewModel.setBrowseMode(com.camtransfer.viewmodel.gallery.GalleryBrowseMode.HD_PREVIEW)
+        val updated = presentation.catalog!!.copy(
+            media = listOf(item, item.copy(locator = item.locator.copy(objectHandle = 2))), metadataRevision = 1,
+        )
+        viewModel.attach(presentation.copy(catalog = updated), RecordingGalleryIntents())
+        assertEquals(listOf(1, 2), viewModel.highDefinitionPreviewItems.value.map { it.previewFile.info.handle })
+    }
+
+    @Test
+    fun exitingHdClearsPresentationOfSuspendedPreviewWork() = runTest(dispatcher) {
+        val (presentation, _) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        viewModel.attach(presentation.copy(hd = CameraGalleryHDPreviewSnapshot(
+            catalogIdentity = presentation.catalog!!.identity,
+            entries = mapOf(1L to CameraGalleryHDPreviewLoadState.Loading),
+        )), intents)
+        assertTrue(1 in viewModel.loadingPreviewHandles.value)
+        viewModel.attach(presentation, intents)
+        assertTrue(viewModel.loadingPreviewHandles.value.isEmpty())
+    }
+
+    @Test
     fun immutablePresentationProjectsCatalogAndCachedThumbnailsWithoutCameraSession() = runTest(dispatcher) {
         val session = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 1)
         val first = media(session, 1, "DSCF0001.JPG")
@@ -166,10 +281,9 @@ class BrowseViewModelSnapshotTest {
     fun metadataRevisionKeepsExistingThumbnailAndHdCaches() = runTest(dispatcher) {
         val (presentation, media) = presentation()
         val viewModel = BrowseViewModel()
+        val thumbnails = CameraGalleryThumbnailPipelineState(cache = mapOf(1L to byteArrayOf(9)))
         viewModel.attach(
-            presentation.copy(
-                thumbnails = CameraGalleryThumbnailPipelineState(cache = mapOf(1L to byteArrayOf(9))),
-            ),
+            presentation.copy(thumbnails = thumbnails),
             RecordingGalleryIntents(),
         )
         val revised = requireNotNull(presentation.catalog).copy(
@@ -181,7 +295,7 @@ class BrowseViewModelSnapshotTest {
         viewModel.attach(
             presentation.copy(
                 catalog = revised,
-                thumbnails = CameraGalleryThumbnailPipelineState(),
+                thumbnails = thumbnails,
             ),
             RecordingGalleryIntents(),
         )
@@ -229,6 +343,8 @@ class BrowseViewModelSnapshotTest {
         var viewportHandles = emptyList<Long>()
         var viewportRevision = 0L
         var exitCalls = 0
+        var hdHandles = emptyList<Long>()
+        var hdMode: CameraGalleryHDPreviewMode? = null
 
         override suspend fun submitViewport(handles: List<Long>, revision: Long): Boolean {
             viewportHandles = handles
@@ -236,7 +352,16 @@ class BrowseViewModelSnapshotTest {
             return viewportAccepted
         }
 
-        override suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode): Boolean = hdAccepted
+        override suspend fun activateHd(currentHandle: Long, mode: CameraGalleryHDPreviewMode, fullscreenHandles: List<Long>?): Boolean {
+            hdHandles = fullscreenHandles ?: listOf(currentHandle)
+            hdMode = mode
+            return hdAccepted
+        }
+        override suspend fun submitHdViewport(handles: List<Long>): Boolean {
+            hdHandles = handles
+            hdMode = CameraGalleryHDPreviewMode.LIST
+            return hdAccepted
+        }
         override suspend fun exitHd(): Boolean {
             exitCalls += 1
             exitFailure?.let { throw it }

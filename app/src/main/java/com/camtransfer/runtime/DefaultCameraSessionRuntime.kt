@@ -20,7 +20,7 @@ import com.camtransfer.download.DownloadTerminalOutcomeRouter
 import com.camtransfer.download.DownloadTerminalRoute
 import com.camtransfer.download.DownloadTransferMode
 import com.camtransfer.download.LocalDownloadReconcileResult
-import com.camtransfer.download.StableCameraDownloadRequest
+import com.camtransfer.download.CameraDownloadRequest
 import com.camtransfer.gallery.CameraGallerySession
 import com.camtransfer.gallery.CameraGalleryHDPreviewFocusPolicy
 import com.camtransfer.gallery.CameraGalleryHDPreviewMode
@@ -293,6 +293,8 @@ class DefaultCameraSessionRuntime(
         data class ActivateHd(
             val currentHandle: Long,
             val mode: CameraGalleryHDPreviewMode,
+            val visibleHandles: List<Long> = emptyList(),
+            val fullscreenHandles: List<Long>? = null,
         ) : GalleryIntentOperation
 
         data object ExitHd : GalleryIntentOperation
@@ -650,10 +652,12 @@ class DefaultCameraSessionRuntime(
             CameraGalleryHDPreviewMode.FULLSCREEN -> CameraGalleryHDPreviewFocusPolicy.fullscreen(
                 state.gallery.snapshot.media,
                 operation.currentHandle,
+                operation.fullscreenHandles,
             )
             CameraGalleryHDPreviewMode.LIST -> CameraGalleryHDPreviewFocusPolicy.list(
                 state.gallery.snapshot.media,
                 operation.currentHandle,
+                operation.visibleHandles,
             )
         } ?: return false
         state.modeTransitionInProgress = true
@@ -1066,39 +1070,43 @@ class DefaultCameraSessionRuntime(
             publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
             throw error
         }
-        val hydrated = try {
-            catalogRuntime.hydrateSelectedMedia(
-                gatewayIdentity = access.gateway.identity,
-                readObjectInfo = access.gateway::readObjectInfo,
-                snapshot = gallery,
-                orderedHandles = selected.map { it.locator.objectHandle },
+        var handedOff = false
+        try {
+            val hydrated =
+                catalogRuntime.hydrateSelectedMedia(
+                    gatewayIdentity = access.gateway.identity,
+                    readObjectInfo = access.gateway::readObjectInfo,
+                    snapshot = gallery,
+                    orderedHandles = selected.map { it.locator.objectHandle },
+                )
+            val submission = CameraDownloadSubmission(
+                submissionID = command.batchID,
+                rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
+                attemptKind = DownloadAttemptKind.NORMAL,
+                requests = hydrated.map { CameraDownloadRequest(it.locator, it.identity, command.mode) },
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+                target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
+                priorGalleryIdentity = gallery.identity,
+                entitlementLeaseID = "manual:${command.batchID}",
             )
-        } catch (error: Throwable) {
-            runCatching { releaseDownloadAccess(session, access) }
-            publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
-            throw error
+            handedOff = true
+            return launchDownload(
+                batchID = command.batchID,
+                rootOrigin = submission.rootOrigin,
+                completionPolicy = submission.completionPolicy,
+                recovery = false,
+                reloadGalleryAfterCompletion = false,
+                previousGallery = gallery.identity,
+                onFinished = { releaseDownloadAccess(session, access) },
+            ) { onAccepted ->
+                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+            }.toString()
+        } finally {
+            if (!handedOff) withContext(NonCancellable) {
+                releaseDownloadAccess(session, access)
+                publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+            }
         }
-        val submission = CameraDownloadSubmission(
-            submissionID = command.batchID,
-            rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
-            attemptKind = DownloadAttemptKind.NORMAL,
-            requests = hydrated.map { StableCameraDownloadRequest(it.identity, command.mode) },
-            completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
-            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
-            priorGalleryIdentity = gallery.identity,
-            entitlementLeaseID = "manual:${command.batchID}",
-        )
-        return launchDownload(
-            batchID = command.batchID,
-            rootOrigin = submission.rootOrigin,
-            completionPolicy = submission.completionPolicy,
-            recovery = false,
-            reloadGalleryAfterCompletion = false,
-            previousGallery = gallery.identity,
-            onFinished = { releaseDownloadAccess(session, access) },
-        ) { onAccepted ->
-            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
-        }.toString()
     }
 
     private suspend fun startQuickDownload(
@@ -1170,44 +1178,49 @@ class DefaultCameraSessionRuntime(
         }
         publish(CameraRuntimeEvent.DownloadAdmissionStarted(command.batchID))
         val access = acquireDownloadAccess(session, command.batchID)
-        val hydrated = try {
-            catalogRuntime.hydrateSelectedMedia(
-                gatewayIdentity = access.gateway.identity,
-                readObjectInfo = access.gateway::readObjectInfo,
-                resolution = selection.resolution,
-                orderedHandles = selection.media.map { it.locator.objectHandle },
+        var handedOff = false
+        try {
+            val hydrated =
+                catalogRuntime.hydrateSelectedMedia(
+                    gatewayIdentity = access.gateway.identity,
+                    readObjectInfo = access.gateway::readObjectInfo,
+                    resolution = selection.resolution,
+                    orderedHandles = selection.media.map { it.locator.objectHandle },
+                )
+            val submission = CameraDownloadSubmission(
+                submissionID = command.batchID,
+                rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
+                attemptKind = DownloadAttemptKind.NORMAL,
+                requests = hydrated.map { CameraDownloadRequest(it.locator, it.identity, command.mode) },
+                completionPolicy = command.completionPolicy,
+                target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
+                priorGalleryIdentity = previousGallery,
+                entitlementLeaseID = "quick:${command.batchID}",
             )
-        } catch (error: Throwable) {
-            access.release()
-            throw error
+            handedOff = true
+            return launchDownload(
+                batchID = command.batchID,
+                rootOrigin = submission.rootOrigin,
+                completionPolicy = submission.completionPolicy,
+                recovery = false,
+                reloadGalleryAfterCompletion = false,
+                previousGallery = previousGallery,
+                onFinished = {
+                    if (command.completionPolicy == DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY) {
+                        releaseDownloadAccess(session, access)
+                    } else {
+                        access.release()
+                    }
+                },
+            ) { onAccepted ->
+                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+            }.toString()
+        } finally {
+            if (!handedOff) withContext(NonCancellable) {
+                releaseDownloadAccess(session, access)
+                publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+            }
         }
-        val submission = CameraDownloadSubmission(
-            submissionID = command.batchID,
-            rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
-            attemptKind = DownloadAttemptKind.NORMAL,
-            requests = hydrated.map { StableCameraDownloadRequest(it.identity, command.mode) },
-            completionPolicy = command.completionPolicy,
-            target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(session.identity)),
-            priorGalleryIdentity = previousGallery,
-            entitlementLeaseID = "quick:${command.batchID}",
-        )
-        return launchDownload(
-            batchID = command.batchID,
-            rootOrigin = submission.rootOrigin,
-            completionPolicy = submission.completionPolicy,
-            recovery = false,
-            reloadGalleryAfterCompletion = false,
-            previousGallery = previousGallery,
-            onFinished = {
-                if (command.completionPolicy == DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY) {
-                    releaseDownloadAccess(session, access)
-                } else {
-                    access.release()
-                }
-            },
-        ) { onAccepted ->
-            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
-        }.toString()
     }
 
     private suspend fun pauseDownload(batchID: UUID): String {
@@ -1277,45 +1290,51 @@ class DefaultCameraSessionRuntime(
             item to media
         }
         val matched = matchedPairs.map { it.second }
-        val hydrated = try {
-            catalogRuntime.hydrateSelectedMedia(
-                gatewayIdentity = access.gateway.identity,
-                readObjectInfo = access.gateway::readObjectInfo,
-                resolution = resolution,
-                orderedHandles = matched.map { it.locator.objectHandle },
-            )
-        } catch (error: Throwable) {
-            access.release()
-            throw error
-        }
-        val submission = CameraDownloadSubmission(
-            submissionID = batchID,
-            rootOrigin = DownloadBatchOrigin.valueOf(batch.rootOrigin),
-            attemptKind = DownloadAttemptKind.RECOVERY,
-            requests = matchedPairs.zip(hydrated).map { (pair, media) ->
-                val item = pair.first
-                StableCameraDownloadRequest(
-                    identity = media.identity,
-                    mode = DownloadTransferMode.valueOf(item.transferMode),
+        var handedOff = false
+        try {
+            val hydrated =
+                catalogRuntime.hydrateSelectedMedia(
+                    gatewayIdentity = access.gateway.identity,
+                    readObjectInfo = access.gateway::readObjectInfo,
+                    resolution = resolution,
+                    orderedHandles = matched.map { it.locator.objectHandle },
                 )
-            },
-            completionPolicy = completionPolicy,
-            target = CameraDownloadTarget.CameraSessionTarget(
-                fence = CameraSessionFence.from(session.identity),
-                persistedBatchID = batchID,
-            ),
-            entitlementLeaseID = batch.entitlementLeaseID,
-        )
-        launchDownload(
-            batchID,
-            submission.rootOrigin,
-            completionPolicy,
-            recovery = true,
-            reloadGalleryAfterCompletion = false,
-            previousGallery = null,
-            onFinished = { access.release() },
-        ) { onAccepted ->
-            downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+            val submission = CameraDownloadSubmission(
+                submissionID = batchID,
+                rootOrigin = DownloadBatchOrigin.valueOf(batch.rootOrigin),
+                attemptKind = DownloadAttemptKind.RECOVERY,
+                requests = matchedPairs.zip(hydrated).map { (pair, media) ->
+                    val item = pair.first
+                    CameraDownloadRequest(
+                        locator = media.locator,
+                        identity = media.identity,
+                        mode = DownloadTransferMode.valueOf(item.transferMode),
+                    )
+                },
+                completionPolicy = completionPolicy,
+                target = CameraDownloadTarget.CameraSessionTarget(
+                    fence = CameraSessionFence.from(session.identity),
+                    persistedBatchID = batchID,
+                ),
+                entitlementLeaseID = batch.entitlementLeaseID,
+            )
+            handedOff = true
+            launchDownload(
+                batchID,
+                submission.rootOrigin,
+                completionPolicy,
+                recovery = true,
+                reloadGalleryAfterCompletion = false,
+                previousGallery = null,
+                onFinished = { access.release() },
+            ) { onAccepted ->
+                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+            }
+        } finally {
+            if (!handedOff) withContext(NonCancellable) {
+                releaseDownloadAccess(session, access)
+                publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+            }
         }
         return batchID.toString()
     }
@@ -1635,6 +1654,7 @@ class DefaultCameraSessionRuntime(
     private suspend fun startMetadataExpansion(gateway: com.camtransfer.media.GalleryMediaGateway) {
         cancelMetadataExpansion()
         val gallery = _gallerySession.value ?: return
+        if (gallery.currentMode != CameraGalleryMode.THUMBNAILS) return
         val snapshot = gallery.currentSnapshot.value
         if (snapshot.media.none { !it.metadataResolved }) return
         metadataExpansionJob = catalogRuntime.startMetadataExpansion(
@@ -1685,8 +1705,19 @@ class DefaultCameraSessionRuntime(
             override suspend fun activateHd(
                 currentHandle: Long,
                 mode: CameraGalleryHDPreviewMode,
+                fullscreenHandles: List<Long>?,
             ): Boolean {
-                return dispatchGalleryIntent(state, GalleryIntentOperation.ActivateHd(currentHandle, mode))
+                return dispatchGalleryIntent(state, GalleryIntentOperation.ActivateHd(
+                    currentHandle, mode, fullscreenHandles = fullscreenHandles?.toList(),
+                ))
+            }
+
+            override suspend fun submitHdViewport(handles: List<Long>): Boolean {
+                val visible = handles.distinct()
+                val current = visible.firstOrNull() ?: return false
+                return dispatchGalleryIntent(state, GalleryIntentOperation.ActivateHd(
+                    current, CameraGalleryHDPreviewMode.LIST, visible,
+                ))
             }
 
             override suspend fun exitHd(): Boolean {

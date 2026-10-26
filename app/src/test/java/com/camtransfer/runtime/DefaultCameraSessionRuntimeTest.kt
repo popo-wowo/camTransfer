@@ -1179,6 +1179,183 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
+    fun hdListViewportLoadsEveryVisibleHandleWithoutCatalogNeighbors() = runBlocking {
+        val operations = FakeOperations().apply {
+            catalogMedia = (1L..4L).map { unresolvedMedia(it).copy(metadataResolved = true) }
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "hd-list-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "hd-list-gallery", "all"))
+            val intents = requireNotNull(runtime.galleryIntents.value)
+            assertTrue(intents.submitHdViewport(listOf(4L, 2L)))
+            withTimeout(2_000) {
+                runtime.galleryPresentation.first { state ->
+                    listOf(4L, 2L).all { state.hd?.entries?.get(it) is com.camtransfer.gallery.CameraGalleryHDPreviewLoadState.Loaded }
+                }
+            }
+            assertEquals(listOf(4L, 2L), operations.previewReadHandles)
+            assertFalse(intents.submitHdViewport(listOf(4L, 999L)))
+            assertTrue(intents.exitHd())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun fullscreenUsesDisplayedNeighborsAndRejectsHandlesOutsideCatalog() = runBlocking {
+        val operations = FakeOperations().apply {
+            catalogMedia = (1L..5L).map { unresolvedMedia(it).copy(metadataResolved = true) }
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "hd-focus-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "hd-focus-gallery", "all"))
+            val intents = requireNotNull(runtime.galleryIntents.value)
+            assertTrue(intents.activateHd(2L, com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN, listOf(4L, 2L, 1L)))
+            withTimeout(2_000) {
+                runtime.galleryPresentation.first { state ->
+                    listOf(2L, 1L, 4L).all { state.hd?.entries?.get(it) is com.camtransfer.gallery.CameraGalleryHDPreviewLoadState.Loaded }
+                }
+            }
+            assertEquals(listOf(2L, 1L, 4L), operations.previewReadHandles)
+            assertFalse(intents.activateHd(2L, com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN, listOf(2L, 999L)))
+            assertFalse(intents.activateHd(2L, com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN, listOf(1L, 3L)))
+            assertEquals(listOf(2L, 1L, 4L), operations.previewReadHandles)
+            assertTrue(intents.exitHd())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun manualDownloadFromHdResumesHdOwnerWithoutStartingThumbnailWorker() = runBlocking {
+        val metadataStarted = CompletableDeferred<Unit>()
+        val operations = FakeOperations().apply {
+            catalogMedia = listOf(
+                unresolvedMedia(1).let { it.copy(
+                    identity = it.identity.copy(filename = "selected.JPG", format = 0x3801, size = 3),
+                    metadataResolved = true,
+                ) },
+                unresolvedMedia(2),
+            )
+            objectInfoGate = CompletableDeferred()
+            objectInfoStarted = metadataStarted
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "hd-download-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "hd-download-gallery", "all"))
+            withTimeout(2_000) { metadataStarted.await() }
+            val intents = requireNotNull(runtime.galleryIntents.value)
+            assertTrue(intents.submitViewport(listOf(1L), 1))
+            assertTrue(withTimeout(2_000) { intents.activateHd(1L, com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN) })
+            val readsBeforeDownload = operations.objectInfoReads
+            operations.objectInfoGate = CompletableDeferred()
+            operations.objectInfoGatedHandles = setOf(2L)
+            val previousNavigationID = requireNotNull(runtime.navigationEffect.value).effectID
+            val catalog = requireNotNull(runtime.galleryPresentation.value.catalog)
+            val batchID = UUID.randomUUID()
+            val result = runtime.send(envelope(
+                CameraRuntimeCommand.StartManualDownload(batchID, listOf(CameraRuntimeMediaKey.forMedia(catalog.media.first())), DownloadTransferMode.ORIGINAL),
+                "hd-download", batchID.toString(),
+            ))
+            assertTrue(result is CameraRuntimeCommandResult.Completed)
+            awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+            withTimeout(2_000) { runtime.navigationEffect.first { it != null && it.effectID > previousNavigationID } }
+            val presentation = runtime.galleryPresentation.value
+            assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, presentation.mode)
+            assertTrue("HD presentation must retain thumbnail suspension", presentation.thumbnails.isSuspended)
+            assertFalse(requireNotNull(presentation.hd).suspended)
+            assertEquals("only selected download hydration may read ObjectInfo in HD", readsBeforeDownload + 1, operations.objectInfoReads)
+            operations.objectInfoGate?.complete(Unit)
+            assertTrue(intents.exitHd())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun rejectedEmptyManualSubmissionReleasesExclusiveAccessAndResumesGallery() = runBlocking {
+        val operations = FakeOperations()
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "empty-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "empty-gallery", "all"))
+            val intents = withTimeout(2_000) { runtime.galleryIntents.first { it != null }!! }
+            assertTrue(intents.submitViewport(listOf(1L), 1))
+            val result = runtime.send(envelope(
+                CameraRuntimeCommand.StartManualDownload(UUID.randomUUID(), emptyList(), DownloadTransferMode.ORIGINAL),
+                "empty-download", "empty",
+            ))
+            assertTrue(result is CameraRuntimeCommandResult.Failed)
+            assertTrue("rejected submission must restore Gallery admission", intents.submitViewport(listOf(1L), 2))
+            withTimeout(2_000) {
+                while (1L !in runtime.galleryPresentation.value.thumbnails.loadedHandles) delay(1)
+            }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun manualDownloadAcceptsCurrentSessionObjectWithoutCrossSessionIdentity() = runBlocking {
+        val operations = FakeOperations().apply {
+            catalogMedia = listOf(CameraMediaReference(
+                identity = CameraMediaIdentity(
+                    cameraID = "camera-a", storageIdentity = null, persistentObjectUID = null,
+                    parentPathFingerprint = null, format = 0x3812, size = 3,
+                    captureDate = "", filename = "DSCF4516.HEIF",
+                    strength = CameraMediaIdentityStrength.ATTRIBUTE_CANDIDATE,
+                ),
+                locator = CameraMediaLocator(UUID.randomUUID(), 1, 4516),
+            ))
+        }
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, operations) }),
+            sink = NoOpSink,
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "session-object-connect", "camera-a"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "session-object-gallery", "all"))
+            val gallery = withTimeout(2_000) { runtime.galleryPresentation.first { it.catalog != null }.catalog!! }
+            val batchID = UUID.randomUUID()
+            val result = runtime.send(envelope(
+                CameraRuntimeCommand.StartManualDownload(batchID, gallery.media.map(CameraRuntimeMediaKey::forMedia), DownloadTransferMode.ORIGINAL),
+                "session-object-download", batchID.toString(),
+            ))
+            assertTrue("live-session media must download without a recovery key: $result", result is CameraRuntimeCommandResult.Completed)
+            awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
+            assertEquals(1, operations.originalWrites)
+            assertNull(journal.downloadItems(batchID).single().stableMediaKey)
+            assertEquals(gallery.identity, runtime.galleryPresentation.value.catalog?.identity)
+            assertTrue(requireNotNull(runtime.galleryIntents.value).submitViewport(listOf(4516L), 1))
+            withTimeout(2_000) {
+                while (4516L !in runtime.galleryPresentation.value.thumbnails.loadedHandles) delay(1)
+            }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
     fun manualDownloadKeepSessionReusesPublishedGalleryWithoutCatalogReload() = runBlocking {
         val operations = FakeOperations()
         val runtime = DefaultCameraSessionRuntime(
@@ -1933,18 +2110,18 @@ class DefaultCameraSessionRuntimeTest {
         try {
             runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "mode-connect", "camera-a"))
             runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "mode-gallery", "all"))
-            metadataStarted.await()
+            withTimeout(2_000) { metadataStarted.await() }
             val intents = requireNotNull(runtime.galleryIntents.value)
 
             assertTrue(intents.submitViewport(listOf(1L), revision = 1L))
             assertTrue(intents.submitViewport(listOf(2L), revision = 2L))
             assertTrue(
-                intents.activateHd(
+                withTimeout(2_000) { intents.activateHd(
                     1L,
                     com.camtransfer.gallery.CameraGalleryHDPreviewMode.FULLSCREEN,
-                ),
+                ) },
             )
-            requireNotNull(operations.previewStarted).await()
+            withTimeout(2_000) { requireNotNull(operations.previewStarted).await() }
 
             assertTrue(runtime.galleryPresentation.value.thumbnails.isSuspended)
             assertTrue(operations.objectInfoCancelled > 0)
@@ -1954,12 +2131,12 @@ class DefaultCameraSessionRuntimeTest {
             operations.thumbnailStarted = CompletableDeferred()
             operations.objectInfoGate = null
             val presentationAtCompletion = withContext(Dispatchers.Unconfined) {
-                assertTrue(intents.exitHd())
+                assertTrue(withTimeout(2_000) { intents.exitHd() })
                 runtime.galleryPresentation.value
             }
             assertEquals(CameraGalleryMode.THUMBNAILS, presentationAtCompletion.mode)
             assertFalse(presentationAtCompletion.thumbnails.isSuspended)
-            requireNotNull(operations.thumbnailStarted).await()
+            withTimeout(2_000) { requireNotNull(operations.thumbnailStarted).await() }
             assertEquals(CameraGalleryMode.THUMBNAILS, runtime.galleryPresentation.value.mode)
             assertEquals(listOf(2L), operations.thumbnailReadHandles)
         } finally {
@@ -2596,6 +2773,7 @@ class DefaultCameraSessionRuntimeTest {
         var thumbnailFailure: Throwable? = null
         val thumbnailReadHandles = mutableListOf<Long>()
         var previewStarted: CompletableDeferred<Unit>? = null
+        val previewReadHandles = mutableListOf<Long>()
         var originalWrites = 0
         var compressedWrites = 0
         var queryCount = 0
@@ -2605,6 +2783,7 @@ class DefaultCameraSessionRuntimeTest {
         val catalogGates = mutableMapOf<Int, CompletableDeferred<Unit>>()
         var catalogMedia: List<CameraMediaReference>? = null
         var objectInfoGate: CompletableDeferred<Unit>? = null
+        var objectInfoGatedHandles: Set<Long>? = null
         var objectInfoStarted: CompletableDeferred<Unit>? = null
         var objectInfoReads = 0
         var objectInfoResolved = 0
@@ -2672,7 +2851,7 @@ class DefaultCameraSessionRuntimeTest {
             objectInfoReads += 1
             objectInfoStarted?.complete(Unit)
             try {
-                objectInfoGate?.await()
+                if (objectInfoGatedHandles?.contains(media.locator.objectHandle) != false) objectInfoGate?.await()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 objectInfoCancelled += 1
                 objectInfoGate = null
@@ -2682,6 +2861,7 @@ class DefaultCameraSessionRuntimeTest {
             CameraObjectDetails("resolved-${media.locator.objectHandle}.JPG", 10, format = 0x3801)
         }
         override suspend fun readPreview(context: CameraCommandContext, media: CameraMediaReference): ByteArray = call {
+            previewReadHandles += media.locator.objectHandle
             previewStarted?.complete(Unit)
             jpeg(7)
         }

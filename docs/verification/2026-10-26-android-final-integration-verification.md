@@ -2,6 +2,14 @@
 
 日期：2026-10-26。分支：`codex/android-final-integration`。
 
+**真机验收失败（16:54，APK 67ecba3f97c1）：禁止作为稳定版本或合入 main。**
+用户报告相册闪空、缩略图停载/卡顿、全部下载失败、高清切换异常。
+下面的 1008 tests 仅为该候选的历史自动化记录，未覆盖这些实际缺陷。
+失败日志已独立保存，后续修复及重新验证见 `2026-10-26-android-media-acceptance-repair.md`。
+
+17:58 已安装修复候选 APK `7e07da91ba79`，设备回读 SHA 一致；最终自动化 1026 tests 全通过、
+assemble/lint 成功。真实相机尚未重新验收，旧包失败结论不撤销，main 合入门禁仍未通过。
+
 工作树：`/Users/g01d-01-1224/.codex/worktrees/android-final-integration/camtransfer`。
 
 ## 源码与合入关系
@@ -25,7 +33,8 @@
 | `:app:lintDebug` | exit 0，0 Error/Fatal；34 Warning，4 Information |
 | `git diff --check` / staged diff check | 通过 |
 | 来源 WIP hash 再验证 | f6df、8502、旧 terminal、当前 iOS 工作树均未变化 |
-| 安装/启动/真实 RED 或 Legacy 相机 | 本轮未执行，保持未验证 |
+| 安装/启动 | 已安装 Xiaomi 1272698e，原数据保留，启动成功 |
+| 用户真实相机验收 | 失败：Gallery/HD/下载存在阻断缺陷；未获得通过 |
 
 相关最终 suite：`WifiConnectorLifecycleTest` 10，`WifiNetworkCallbackStateTest` 9，`CameraVendorWifiJoinPolicyTest` 13，`CameraCurrentWifiMatchPolicyTest` 4，`CameraVendorBlePairingPolicyTest` 9，`MediaStoreDownloadSinkTest` 16，均 0 failures/errors。API 29/31 的 Robolectric 场景属于模拟平台行为证据。
 

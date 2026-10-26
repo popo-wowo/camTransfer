@@ -26,6 +26,18 @@ class GalleryPreviewStore(
     fun hasPreview(handle: Int): Boolean =
         synchronized(cacheLock) { previewImageCache.containsKey(handle) }
 
+    fun replaceSnapshot(images: Map<Int, ByteArray>, loading: Set<Int>, failed: Set<Int>) {
+        synchronized(cacheLock) {
+            previewImageCache.clear()
+            previewImageCache.putAll(images)
+            trimToLimit(emptySet())
+            _previewImages.value = previewImageCache.toMap()
+            _loadedHandles.value = previewImageCache.keys.toSet()
+        }
+        _loadingHandles.value = loading
+        _failedHandles.value = failed
+    }
+
     fun markLoading(handle: Int) {
         _loadingHandles.value = _loadingHandles.value + handle
     }

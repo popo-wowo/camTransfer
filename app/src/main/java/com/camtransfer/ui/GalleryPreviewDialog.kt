@@ -106,7 +106,6 @@ internal fun PhotoPreviewDialog(
     preferCompressedDownloads: Boolean,
     canChangeTransferMode: Boolean = true,
     onDismiss: () -> Unit,
-    onPreviewVisible: (List<Int>) -> Unit,
     onPreviewImageVisible: (CameraFile) -> Unit,
     onToggleSelection: (CameraFile) -> Unit,
     onPreferenceChanged: (Boolean) -> Unit = {},
@@ -124,15 +123,6 @@ internal fun PhotoPreviewDialog(
     var previewVisible by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         previewVisible = true
-    }
-    val previewThumbnailHandles = remember(files, pagerState.currentPage) {
-        GalleryPreviewThumbnailPolicy.handlesToRequest(
-            files = files,
-            currentPage = pagerState.currentPage,
-        )
-    }
-    LaunchedEffect(previewThumbnailHandles) {
-        onPreviewVisible(previewThumbnailHandles)
     }
     LaunchedEffect(currentFile.info.handle) {
         onPreviewImageVisible(currentFile)

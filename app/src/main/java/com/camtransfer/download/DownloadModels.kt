@@ -1,6 +1,7 @@
 package com.camtransfer.download
 
 import com.camtransfer.media.CameraMediaIdentity
+import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraSessionFence
@@ -32,16 +33,11 @@ data class DownloadItemRequest(
     val mode: DownloadTransferMode,
 )
 
-data class StableCameraDownloadRequest(
+data class CameraDownloadRequest(
+    val locator: CameraMediaLocator,
     val identity: CameraMediaIdentity,
     val mode: DownloadTransferMode,
-) {
-    init {
-        require(DownloadRecoveryPolicy.stableMediaKey(identity) != null) {
-            "download submission requires stable media identity"
-        }
-    }
-}
+)
 
 sealed interface CameraDownloadTarget {
     val persistedBatchID: UUID?
@@ -60,7 +56,7 @@ data class CameraDownloadSubmission(
     val submissionID: UUID,
     val rootOrigin: DownloadBatchOrigin,
     val attemptKind: DownloadAttemptKind,
-    val requests: List<StableCameraDownloadRequest>,
+    val requests: List<CameraDownloadRequest>,
     val completionPolicy: DownloadCompletionPolicy,
     val target: CameraDownloadTarget,
     val priorGalleryIdentity: CameraCatalogIdentity? = null,
@@ -68,18 +64,29 @@ data class CameraDownloadSubmission(
 ) {
     init {
         require(requests.isNotEmpty()) { "download submission must not be empty" }
-        require(requests.map { DownloadRecoveryPolicy.stableMediaKey(it.identity) }.distinct().size == requests.size) {
-            "download submission contains duplicate stable media identity"
-        }
         require(entitlementLeaseID.isNotBlank()) { "download entitlement lease must not be blank" }
         when (attemptKind) {
-            DownloadAttemptKind.NORMAL -> require(
-                target is CameraDownloadTarget.CameraSessionTarget && target.persistedBatchID == null,
-            ) {
-                "normal download requires a new camera session target"
+            DownloadAttemptKind.NORMAL -> {
+                require(target is CameraDownloadTarget.CameraSessionTarget && target.persistedBatchID == null) {
+                    "normal download requires a new camera session target"
+                }
+                require(requests.all { it.locator.sessionID == target.fence.sessionID }) {
+                    "normal download submission contains stale media locators"
+                }
+                require(requests.map { it.locator }.distinct().size == requests.size) {
+                    "normal download submission contains duplicate media locators"
+                }
             }
-            DownloadAttemptKind.RECOVERY -> require(target.persistedBatchID != null) {
-                "recovery download target requires persistedBatchID"
+            DownloadAttemptKind.RECOVERY -> {
+                require(target.persistedBatchID != null) { "recovery download target requires persistedBatchID" }
+                val keys = requests.map {
+                    requireNotNull(DownloadRecoveryPolicy.stableMediaKey(it.identity)) {
+                        "recovery download requires stable media identity"
+                    }
+                }
+                require(keys.distinct().size == requests.size) {
+                    "recovery download submission contains duplicate stable media identity"
+                }
             }
         }
     }

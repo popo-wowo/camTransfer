@@ -131,8 +131,8 @@ internal class CameraGallerySession(
 
     suspend fun activateOnlyHighDefinition(focus: CameraGalleryHDPreviewFocus) {
         mode = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
-        hdPreviewPipeline.resume()
         hdPreviewPipeline.activate(focus)
+        hdPreviewPipeline.resume()
     }
 
     suspend fun resumeLatestThumbnailViewport() {
@@ -146,7 +146,12 @@ internal class CameraGallerySession(
         }
     }
 
-    suspend fun resumeMediaPipelines() = resumeLatestThumbnailViewport()
+    suspend fun resumeMediaPipelines() {
+        when (mode) {
+            CameraGalleryMode.THUMBNAILS -> resumeLatestThumbnailViewport()
+            CameraGalleryMode.HIGH_DEFINITION_PREVIEW -> hdPreviewPipeline.resume()
+        }
+    }
 
     suspend fun cancelMediaPipelines() {
         thumbnailPipeline.cancelAndJoin()

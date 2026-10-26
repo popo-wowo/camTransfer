@@ -15,9 +15,10 @@ data class CameraGalleryHDPreviewFocus(
     val current: CameraMediaReference,
     val next: CameraMediaReference? = null,
     val previous: CameraMediaReference? = null,
+    val visible: List<CameraMediaReference> = emptyList(),
 ) {
     fun priority(): List<CameraMediaReference> = when (mode) {
-        CameraGalleryHDPreviewMode.LIST -> listOf(current)
+        CameraGalleryHDPreviewMode.LIST -> listOf(current) + visible
         CameraGalleryHDPreviewMode.FULLSCREEN -> listOfNotNull(current, next, previous)
     }.distinctBy { it.locator.objectHandle }
 }
@@ -26,23 +27,34 @@ object CameraGalleryHDPreviewFocusPolicy {
     fun fullscreen(
         catalog: List<CameraMediaReference>,
         currentHandle: Long,
+        displayedHandles: List<Long>? = null,
     ): CameraGalleryHDPreviewFocus? {
-        val index = catalog.indexOfFirst { it.locator.objectHandle == currentHandle }
+        val displayed = if (displayedHandles == null) catalog else {
+            if (displayedHandles.size > 3 || displayedHandles.distinct().size != displayedHandles.size) return null
+            val byHandle = catalog.associateBy { it.locator.objectHandle }
+            displayedHandles.map { byHandle[it] ?: return null }
+        }
+        val index = displayed.indexOfFirst { it.locator.objectHandle == currentHandle }
         if (index < 0) return null
         return CameraGalleryHDPreviewFocus(
             mode = CameraGalleryHDPreviewMode.FULLSCREEN,
-            current = catalog[index],
-            next = catalog.getOrNull(index + 1),
-            previous = catalog.getOrNull(index - 1),
+            current = displayed[index],
+            next = displayed.getOrNull(index + 1),
+            previous = displayed.getOrNull(index - 1),
         )
     }
 
     fun list(
         catalog: List<CameraMediaReference>,
         currentHandle: Long,
+        visibleHandles: List<Long> = emptyList(),
     ): CameraGalleryHDPreviewFocus? = catalog.firstOrNull {
         it.locator.objectHandle == currentHandle
-    }?.let { CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, it) }
+    }?.let { current ->
+        val byHandle = catalog.associateBy { it.locator.objectHandle }
+        val visible = visibleHandles.distinct().map { byHandle[it] ?: return null }
+        CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, current, visible = visible)
+    }
 }
 
 sealed interface CameraGalleryHDPreviewLoadState {

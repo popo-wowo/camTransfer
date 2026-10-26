@@ -65,7 +65,7 @@ class CameraDownloadRuntimeTest {
             submissionID = UUID.randomUUID(),
             rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
             attemptKind = DownloadAttemptKind.NORMAL,
-            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            requests = listOf(CameraDownloadRequest(selected.locator, selected.identity, DownloadTransferMode.ORIGINAL)),
             completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
             target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
         )
@@ -130,7 +130,7 @@ class CameraDownloadRuntimeTest {
             submissionID = UUID.randomUUID(),
             rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
             attemptKind = DownloadAttemptKind.NORMAL,
-            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            requests = listOf(CameraDownloadRequest(selected.locator, selected.identity, DownloadTransferMode.ORIGINAL)),
             completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
             target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
         )
@@ -338,7 +338,7 @@ class CameraDownloadRuntimeTest {
             submissionID = UUID.randomUUID(),
             rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
             attemptKind = DownloadAttemptKind.NORMAL,
-            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            requests = listOf(CameraDownloadRequest(selected.locator, selected.identity, DownloadTransferMode.ORIGINAL)),
             completionPolicy = DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
             target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
             entitlementLeaseID = "quick-lease",
@@ -396,7 +396,7 @@ class CameraDownloadRuntimeTest {
             submissionID = UUID.randomUUID(),
             rootOrigin = DownloadBatchOrigin.QUICK_DOWNLOAD,
             attemptKind = DownloadAttemptKind.NORMAL,
-            requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+            requests = listOf(CameraDownloadRequest(selected.locator, selected.identity, DownloadTransferMode.ORIGINAL)),
             completionPolicy = DownloadCompletionPolicy.DISCONNECT_AFTER_COMPLETION,
             target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
         )
@@ -417,7 +417,7 @@ class CameraDownloadRuntimeTest {
                 submissionID = UUID.randomUUID(),
                 rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
                 attemptKind = DownloadAttemptKind.RECOVERY,
-                requests = listOf(StableCameraDownloadRequest(selected.identity, DownloadTransferMode.ORIGINAL)),
+                requests = listOf(CameraDownloadRequest(selected.locator, selected.identity, DownloadTransferMode.ORIGINAL)),
                 completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
                 target = CameraDownloadTarget.CameraSessionTarget(CameraSessionFence.from(identity)),
             )
@@ -516,7 +516,7 @@ class CameraDownloadRuntimeTest {
             submissionID = UUID.randomUUID(),
             rootOrigin = DownloadBatchOrigin.GALLERY_MANUAL,
             attemptKind = DownloadAttemptKind.RECOVERY,
-            requests = listOf(StableCameraDownloadRequest(oldMedia.identity, DownloadTransferMode.ORIGINAL)),
+            requests = listOf(CameraDownloadRequest(oldMedia.locator, oldMedia.identity, DownloadTransferMode.ORIGINAL)),
             completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
             target = CameraDownloadTarget.CameraSessionTarget(
                 fence = CameraSessionFence.from(newIdentity),

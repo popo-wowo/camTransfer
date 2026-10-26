@@ -5,13 +5,13 @@ class RecordingCameraRuntimeTelemetrySink : CameraRuntimeTelemetrySink {
     var onEmit: (CameraRuntimeLogEvent) -> Unit = { }
 
     val events: List<CameraRuntimeLogEvent>
-        get() = recorded.toList()
+        get() = synchronized(recorded) { recorded.toList() }
 
     override fun emit(event: CameraRuntimeLogEvent) {
-        recorded += event
+        synchronized(recorded) { recorded += event }
         onEmit(event)
     }
 
     fun events(event: CameraRuntimeEvent): List<CameraRuntimeLogEvent> =
-        recorded.filter { it.event == event }
+        events.filter { it.event == event }
 }

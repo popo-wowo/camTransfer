@@ -183,7 +183,7 @@ class CameraDownloadRuntime(
         }
         return when (submission.attemptKind) {
             DownloadAttemptKind.NORMAL -> {
-                val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
+                val resolvedItems = resolveRequests(gateway, submission, hydratedMedia)
                 executeWithAttempt(
                     gateway = gateway,
                     request = DownloadBatchRequest(
@@ -204,7 +204,7 @@ class CameraDownloadRuntime(
             DownloadAttemptKind.RECOVERY -> {
                 val batchID = requireNotNull(target.persistedBatchID)
                 try {
-                    val resolvedItems = resolveStableRequests(gateway, submission.requests, hydratedMedia)
+                    val resolvedItems = resolveRequests(gateway, submission, hydratedMedia)
                     val batch = requireNotNull(journal.downloadBatch(batchID)) {
                         "recovery batch no longer exists: $batchID"
                     }
@@ -776,11 +776,12 @@ class CameraDownloadRuntime(
         }
     }
 
-    private fun resolveStableRequests(
+    private fun resolveRequests(
         gateway: DownloadMediaGateway,
-        requests: List<StableCameraDownloadRequest>,
+        submission: CameraDownloadSubmission,
         hydratedMedia: List<CameraMediaReference>,
     ): List<DownloadItemRequest> {
+        val requests = submission.requests
         require(requests.size == hydratedMedia.size) {
             "hydrated media count does not match download submission"
         }
@@ -791,10 +792,15 @@ class CameraDownloadRuntime(
             require(media.locator.sessionID == gateway.identity.sessionID) {
                 "hydrated download media locator is stale"
             }
-            val requestedKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(request.identity))
-            if (!DownloadRecoveryPolicy.matchesStableIdentity(requestedKey, media.identity)) {
+            val matches = when (submission.attemptKind) {
+                DownloadAttemptKind.NORMAL -> request.locator == media.locator && request.identity == media.identity
+                DownloadAttemptKind.RECOVERY -> DownloadRecoveryPolicy.matchesStableIdentity(
+                    requireNotNull(DownloadRecoveryPolicy.stableMediaKey(request.identity)), media.identity,
+                )
+            }
+            if (!matches) {
                 throw DownloadStableIdentityMismatchException(
-                    "hydrated download media identity does not match submission: $requestedKey",
+                    "hydrated download media identity does not match submission",
                 )
             }
             DownloadItemRequest(media, request.mode)

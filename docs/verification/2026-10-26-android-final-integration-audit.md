@@ -92,7 +92,7 @@
 | 两份 RAW preview source | 不原样导入 | `handle+1` 候选及标准缩略图 fallback 不能直接作为通用 HD 能力；需 capability、关联身份和 variant 语义 |
 | 8502 remembered secure authorization | 不原样导入 | 仅存在 characteristic 就重跑 secure handshake，缺少当前 Plan 的授权事实，违背 remembered 不默认重放 pairing write |
 | 8502 AP state fresh read | 保留待独立证明 | 方向有价值，需验证 read/notify 时序、取消传播和 barrier budget，不能连同 remembered 授权补丁整体搬入 |
-| 8502 normal locator / stable recovery identity | 保留需求，暂不迁移 | 是 submission 身份契约变化；必须明确哪些持久任务可恢复，不能靠删 stable-key 校验解决。新架构当前仍要求稳定身份 |
+| 8502 normal locator / stable recovery identity | 初次候选暂缓；真机失败后定向实施 | 67ecba3f 候选把 NORMAL 也限制成稳定身份，真实照片被拒绝。修订规范并区分 NORMAL 当前 locator 与 RECOVERY 稳定身份，保留 stale fence/identity 校验及恢复限制；见媒体验收修复记录 |
 | 8502 Runtime download presentation、progress、recovery UI | 保留待拆分 | 需求有效，但与上述身份、discard、新导航接线耦合；需 current Runtime tests，不能整文件覆盖 |
 | 8502 DAO 删除状态限制 | 拒绝原样迁移 | 无状态条件的 DELETE 扩大 recoverable discard 权限，破坏 journal 防线 |
 | 8502 HD 30 项预取 | 延后 | 与 current/next/previous 有界预取及内存预算有关；先保留终态已实现 pipeline，不扩大未经实测的预取窗口 |

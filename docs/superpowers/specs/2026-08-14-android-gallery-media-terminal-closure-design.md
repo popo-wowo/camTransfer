@@ -187,6 +187,11 @@ HD mode
 join 它持有的 metadata job，并命令 `CameraGallerySession` join Thumbnail/HD child work，最后发放新 mode
 lease。`CameraGallerySession.activateHighDefinitionFocus()` 不能单独完成权威 mode 切换。
 
+2026-10-26 验收修订：HD LIST 使用当前可见 handle 的有序、去重集合；FULLSCREEN 使用 pager 当前排序及
+筛选结果中的 previous/current/next，最多三项。UI 仅提交 handle intent，Runtime 校验当前 Catalog membership
+并生成 media focus，禁止用原始 Catalog 邻居替代用户实际下一页。下载释放时按原 mode 恢复 child pipeline；
+所有 metadata 重启入口统一检查 THUMBNAILS，terminal routing 不得绕过此约束。
+
 ### 6.2 Catalog replacement
 
 ```text
@@ -453,7 +458,7 @@ data class CameraDownloadSubmission(
     val submissionID: UUID,
     val rootOrigin: DownloadBatchOrigin,
     val attemptKind: DownloadAttemptKind,
-    val requests: List<StableCameraDownloadRequest>,
+    val requests: List<CameraDownloadRequest>,
     val completionPolicy: CameraDownloadCompletionPolicy,
     val sessionFence: CameraSessionFence?,
 )
@@ -467,14 +472,23 @@ data class CameraDownloadSubmission(
 ```text
 submitDownload(CameraDownloadSubmission)
 -> validate/admit
--> hydrate current session locator from stable media identity
+-> NORMAL: validate current session locator and fresh ObjectInfo
+-> RECOVERY: resolve and validate stable media identity in the new session
 -> persist rootOrigin + attemptKind(NORMAL|RECOVERY) + completion route
 -> execute transfer or local commit reconcile
 -> routeTerminalOutcome
 ```
 
-Manual、Quick 和 Recovery 不得各自绕过该入口构造并直接执行 `DownloadBatchRequest`。持久化身份使用稳定
-camera/media identity；session-local handle 只能是本次 attempt locator。存在 recoverable batch 时，新 submission
+Manual、Quick 和 Recovery 不得各自绕过该入口构造并直接执行 `DownloadBatchRequest`。
+
+2026-10-26 真机验收修订：普通下载不要求相机提供 persistent UID 或可验证的 storage/path 身份。
+`CameraDownloadRequest` 同时携带本次 locator 和已刷新 identity；NORMAL 必须校验目标 session/generation、
+cameraID、locator 和 hydrated identity 一致，不得把 ATTRIBUTE_CANDIDATE 伪装为稳定身份。
+批内 session-only identity 可以持久化以记录当前传输及本地 commit；其 stableMediaKey 为 null，
+不具备跨会话自动恢复或跨会话已下载历史资格。RECOVERY 仍必须使用稳定身份重新定位；完整 staging
+优先执行不访问相机的 local commit reconcile，不得因普通下载放宽了入口就恢复旧 handle。
+
+session-local handle 只能是本次 attempt locator。存在 recoverable batch 时，新 submission
 必须拒绝、先 reconcile，或等待用户明确 discard；禁止为了开始新下载而隐式删除旧 staging/commit 证据。
 
 统一流程：
@@ -482,7 +496,7 @@ camera/media identity；session-local handle 只能是本次 attempt locator。�
 ```text
 submission
 -> exclusive admission
--> stable identity validation
+-> NORMAL session locator validation / RECOVERY stable identity validation
 -> persist batch + items
 -> per-item transfer mode preparation
 -> fresh ObjectInfo / expected bytes

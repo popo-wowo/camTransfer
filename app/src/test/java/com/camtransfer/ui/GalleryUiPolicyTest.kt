@@ -1096,21 +1096,14 @@ class GalleryUiPolicyTest {
     }
 
     @Test
-    fun cameraGalleryKeepsPinchColumnsAndThumbnailPrefetchUsesCurrentColumnCount() {
+    fun cameraGalleryPersistsPinchColumnPreference() {
         val source = listOf(
             File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
             File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
         ).first { it.exists() }.readText()
-        val thumbnailRequestBlock = source.substring(
-            source.indexOf("val thumbnailRequestHandles"),
-            source.indexOf("val selectableFilteredHandles"),
-        )
-
         assertTrue(source.contains("var columnCount by remember"))
         assertTrue(source.contains("prefs.getInt(\"columnCount\""))
         assertTrue(source.contains("prefs.edit().putInt(\"columnCount\", newCount).apply()"))
-        assertTrue(thumbnailRequestBlock.contains("columnCount = columnCount"))
-        assertFalse(thumbnailRequestBlock.contains("GalleryColumnLayoutPolicy.DEFAULT_COLUMNS"))
     }
 
     @Test

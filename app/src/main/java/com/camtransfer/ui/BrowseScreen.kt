@@ -109,7 +109,6 @@ import com.camtransfer.service.DownloadFolderSettingsStore
 import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.viewmodel.BrowseViewModel
 import com.camtransfer.viewmodel.gallery.GalleryBrowseMode
-import com.camtransfer.viewmodel.gallery.GalleryCatalogMergePolicy
 import com.camtransfer.viewmodel.gallery.HighDefinitionPreviewSessionPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -147,7 +146,6 @@ fun BrowseScreen(
     val downloadFolderSettingsStore = remember(context) { DownloadFolderSettingsStore(context) }
     val appCacheSettingsStore = remember(context) { AppCacheSettingsStore(context) }
     val catalogFiles by viewModel.files.collectAsState()
-    val objectInfoByHandle by viewModel.objectInfoByHandle.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isLoadingHiddenFormats by viewModel.isLoadingHiddenFormats.collectAsState()
     val browseModeState by viewModel.browseModeState.collectAsState()
@@ -159,14 +157,7 @@ fun BrowseScreen(
     val runtimeDecodedThumbnails by viewModel.runtimeDecodedThumbnails.collectAsState()
     val runtimeDecodedPreviews by viewModel.runtimeDecodedPreviews.collectAsState()
     val error by viewModel.error.collectAsState()
-    val files by remember(catalogFiles, objectInfoByHandle) {
-        derivedStateOf {
-            GalleryCatalogMergePolicy.displayFiles(
-                catalogFiles = catalogFiles,
-                objectInfoByHandle = objectInfoByHandle,
-            )
-        }
-    }
+    val files = catalogFiles
     val hasGalleryFiles = catalogFiles.isNotEmpty()
     val cacheUsageLabel by produceState<String?>(initialValue = null, context, cacheRefreshToken, hasGalleryFiles, isLoading) {
         if (!GalleryCacheUsageUiPolicy.shouldScanCacheUsage(hasFiles = hasGalleryFiles, isLoading = isLoading)) {
@@ -255,15 +246,8 @@ fun BrowseScreen(
                 .mapNotNull { it.key as? Int }
         }
     }
-    val thumbnailRequestHandles by remember {
-        derivedStateOf {
-            GalleryThumbnailRequestWindowPolicy.handlesToRequest(
-                orderedHandles = sortedFiles.map { it.info.handle },
-                visibleHandles = visibleGridHandles,
-                columnCount = columnCount,
-            )
-        }
-    }
+    val orderedThumbnailHandles = remember(sortedFiles) { sortedFiles.map { it.info.handle } }
+    val thumbnailRequestHandles = rememberGalleryThumbnailViewport(orderedThumbnailHandles, visibleGridHandles, columnCount)
     val selectableFilteredHandles = remember(sortedFiles, downloadStates) {
         sortedFiles
             .filter { GalleryDownloadUiPolicy.canSelect(downloadStates[it.info.handle]) }
@@ -373,8 +357,8 @@ fun BrowseScreen(
             }
         }
     }
-    LaunchedEffect(thumbnailRequestHandles, isTransferring) {
-        if (!isTransferring && browseModeState.mode == GalleryBrowseMode.THUMBNAIL) {
+    LaunchedEffect(thumbnailRequestHandles, isTransferring, browseModeState.mode, previewFile == null) {
+        if (!isTransferring && previewFile == null && browseModeState.mode == GalleryBrowseMode.THUMBNAIL) {
             delay(GalleryThumbnailRequestWindowPolicy.REQUEST_DEBOUNCE_MS)
             viewModel.loadVisibleThumbnails(thumbnailRequestHandles)
         }
@@ -495,11 +479,8 @@ fun BrowseScreen(
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = canChangeTransferMode,
             onDismiss = { viewModel.dismissPreview { previewFile = null } },
-            onPreviewVisible = { handles ->
-                viewModel.loadPreviewThumbnails(handles)
-            },
             onPreviewImageVisible = { currentFile ->
-                viewModel.loadPreviewImage(currentFile)
+                viewModel.loadPreviewImage(currentFile, sortedFiles)
             },
             onToggleSelection = { currentFile ->
                 if (GalleryDownloadUiPolicy.canSelect(downloadStates[currentFile.info.handle])) {
