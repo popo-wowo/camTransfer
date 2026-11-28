@@ -128,11 +128,11 @@ actor CameraGalleryCatalogRuntime {
           repository.snapshotID == snapshotID,
           let installedMembershipIntent,
           installedMembershipIntent.hasSameCameraMembership(as: currentIntent) else { return }
-    currentPresentation = makeReadyPresentation()
     guard downloadSuspensionCount == 0 else {
       downloadedProjectionNeedsPublish = true
       return
     }
+    currentPresentation = makeReadyPresentation()
     downloadedProjectionNeedsPublish = false
     await publishCurrentPresentation()
   }
@@ -563,10 +563,15 @@ actor CameraGalleryCatalogRuntime {
           let snapshotID = repository.snapshotID else {
       return CameraGalleryPresentation.unavailable
     }
-    let candidates = repository.items.map {
-      CameraMediaFilterCandidate(
-        handle: $0.handle,
-        captureDate: CameraFilterEngine.parseCaptureDate($0.captureDate)
+    let candidates = repository.entries.map { entry in
+      let captureDate: Date?
+      switch entry.summary.captureDate {
+      case .confirmed(let date): captureDate = date
+      case .unknown: captureDate = nil
+      }
+      return CameraMediaFilterCandidate(
+        handle: entry.summary.handle,
+        captureDate: captureDate
       )
     }
     let projectedHandles = Set(CameraFilterEngine.project(

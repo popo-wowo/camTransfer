@@ -256,10 +256,6 @@ struct CameraVendorEncryptionRecoveryPolicy {
     return .requireManualCameraPairingMode
   }
 
-  func shouldRequireSystemBluetoothCleanupAfterRetryExhausted() -> Bool {
-    hasRetriedAfterEncryptionFailure
-  }
-
   mutating func reset() {
     hasRetriedAfterEncryptionFailure = false
     isAwaitingReconnect = false

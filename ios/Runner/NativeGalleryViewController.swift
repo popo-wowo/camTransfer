@@ -416,29 +416,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     }
     return 3
   }()
-  private let pinchHintBubble: UIView = {
-    let view = UIView()
-    view.translatesAutoresizingMaskIntoConstraints = false
-    view.backgroundColor = NativeLuxuryTheme.ink.withAlphaComponent(0.86)
-    view.layer.cornerRadius = 16
-    view.alpha = 0
-    view.layer.shadowColor = UIColor.black.cgColor
-    view.layer.shadowOpacity = 0.18
-    view.layer.shadowRadius = 14
-    view.layer.shadowOffset = CGSize(width: 0, height: 8)
-    return view
-  }()
-  private let pinchHintBubbleLabel: UILabel = {
-    let label = UILabel()
-    label.translatesAutoresizingMaskIntoConstraints = false
-    label.text = "双指捏合调整每行张数"
-    label.font = .systemFont(ofSize: 11, weight: .semibold)
-    label.textColor = NativeLuxuryTheme.cardBackground
-    return label
-  }()
-  private var hasTriggeredPinchOnce = false
-  private var hasShownPinchHint = false
-  private var pinchHintTrailingConstraint: NSLayoutConstraint?
 
   private let bottomDownloadBar: UIView = {
     let view = UIView()
@@ -770,6 +747,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
+    CamTransferProAccessController.shared.startTrialIfNeeded(for: .wireless)
     updateNavigationLock()
     updateIdleTimerProtection()
     scheduleVisibleThumbnailRefresh(after: 0)
@@ -998,21 +976,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
     ])
 
-    if NativeGalleryAndroidParityLayoutPolicy.shouldShowPinchHintBubble {
-      view.addSubview(pinchHintBubble)
-      pinchHintBubble.addSubview(pinchHintBubbleLabel)
-      let trailing = pinchHintBubble.leadingAnchor.constraint(equalTo: view.trailingAnchor)
-      pinchHintTrailingConstraint = trailing
-      NSLayoutConstraint.activate([
-        pinchHintBubble.topAnchor.constraint(equalTo: galleryToolRow.bottomAnchor, constant: 12),
-        trailing,
-        pinchHintBubble.heightAnchor.constraint(equalToConstant: 32),
-
-        pinchHintBubbleLabel.leadingAnchor.constraint(equalTo: pinchHintBubble.leadingAnchor, constant: 14),
-        pinchHintBubbleLabel.trailingAnchor.constraint(equalTo: pinchHintBubble.trailingAnchor, constant: -14),
-        pinchHintBubbleLabel.centerYAnchor.constraint(equalTo: pinchHintBubble.centerYAnchor),
-      ])
-    }
   }
 
   private var hasActiveCameraCommunication: Bool {
@@ -1133,53 +1096,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     }
   }
 
-  private func showPinchHintIfNeeded() {
-    guard NativeGalleryAndroidParityLayoutPolicy.shouldShowPinchHintBubble else { return }
-    guard !hasShownPinchHint, !hasTriggeredPinchOnce else { return }
-    hasShownPinchHint = true
-    view.layoutIfNeeded()
-    let bubbleWidth = pinchHintBubble.systemLayoutSizeFitting(
-      UIView.layoutFittingCompressedSize
-    ).width
-    pinchHintTrailingConstraint?.constant = -bubbleWidth - 16
-    UIView.animate(withDuration: 0.42, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.4, options: [.curveEaseOut]) {
-      self.pinchHintBubble.alpha = 1
-      self.view.layoutIfNeeded()
-    }
-    runColumnDemoAnimation()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-      self?.hidePinchHint()
-    }
-  }
-
-  /// Briefly nudge the column count up & back to silently demonstrate the
-  /// pinch gesture. Only runs when the hint is being shown for the first
-  /// time so we never disturb users who already know the gesture.
-  private func runColumnDemoAnimation() {
-    let original = currentColumnCount
-    let demoTarget = original < 5 ? original + 1 : original - 1
-    UIView.animate(withDuration: 0.35, delay: 0.55, options: [.curveEaseInOut], animations: {
-      self.currentColumnCount = demoTarget
-      self.collectionView.collectionViewLayout.invalidateLayout()
-      self.collectionView.layoutIfNeeded()
-    }, completion: { _ in
-      UIView.animate(withDuration: 0.35, delay: 0.45, options: [.curveEaseInOut], animations: {
-        self.currentColumnCount = original
-        self.collectionView.collectionViewLayout.invalidateLayout()
-        self.collectionView.layoutIfNeeded()
-      })
-    })
-  }
-
-  private func hidePinchHint() {
-    guard pinchHintBubble.alpha > 0 else { return }
-    pinchHintTrailingConstraint?.constant = 0
-    UIView.animate(withDuration: 0.36, delay: 0, options: [.curveEaseIn]) {
-      self.pinchHintBubble.alpha = 0
-      self.view.layoutIfNeeded()
-    }
-  }
-
   @objc private func handleGalleryPinch(_ pinch: UIPinchGestureRecognizer) {
     guard pinch.state == .changed else { return }
     let scale = pinch.scale
@@ -1198,10 +1114,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     currentColumnCount = target
     UserDefaults.standard.set(target, forKey: "camtransfer.galleryColumnCount")
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    if !hasTriggeredPinchOnce {
-      hasTriggeredPinchOnce = true
-      hidePinchHint()
-    }
     UIView.animate(withDuration: 0.26, delay: 0, options: [.curveEaseInOut]) {
       self.collectionView.collectionViewLayout.invalidateLayout()
       self.collectionView.layoutIfNeeded()
@@ -1386,6 +1298,9 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       UIAction(title: "现场分享", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
         self?.localProofingTapped()
       },
+      UIAction(title: "购买与试用", image: UIImage(systemName: "checkmark.seal")) { [weak self] _ in
+        self?.presentCamTransferPaywall(connection: .wireless)
+      },
       UIAction(title: "下载中心", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
         self?.showDownloadListForCurrentTasks()
       },
@@ -1451,6 +1366,11 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
 
   private func switchBrowseMode(_ mode: NativeGalleryBrowseMode) {
     guard mode != browseMode else { return }
+    guard mode != .highDefinition || CamTransferProAccessController.shared.canModify(.wireless) else {
+      browseModeControl.selectedSegmentIndex = browseMode == .thumbnail ? 0 : 1
+      presentCamTransferPaywall(connection: .wireless, reason: .trialEnded(.wireless))
+      return
+    }
     guard NativeGalleryDownloadModePresentationPolicy.canInteractWithGallery(isDownloading: runtime.isDownloading) else {
       browseModeControl.selectedSegmentIndex = browseMode == .thumbnail ? 0 : 1
       showToast("正在下载，无法切换浏览模式")
@@ -2160,11 +2080,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       } else {
         scheduleVisibleThumbnailRefresh(after: 0)
       }
-      if !presentation.items.isEmpty {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-          self?.showPinchHintIfNeeded()
-        }
-      }
     }
   }
 
@@ -2225,6 +2140,10 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   }
 
   private func openDownloadCenter(for handles: [Int]) {
+    guard CamTransferProAccessController.shared.canModify(.wireless) else {
+      presentCamTransferPaywall(connection: .wireless, reason: .trialEnded(.wireless))
+      return
+    }
     guard NativeGalleryDownloadModePresentationPolicy.canInteractWithGallery(isDownloading: runtime.isDownloading) else {
       showDownloadListForCurrentTasks()
       return

@@ -145,11 +145,22 @@ protocol CameraCatalogQuerySource: AnyObject {
   func loadInitialExpandedCatalog() async throws -> CameraGalleryCatalogSnapshot
   func loadExactCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot
   func loadSubtractBaselineCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot
+  func loadSubtractBaselineCatalog(
+    for format: CameraMediaFormat,
+    baseline: CameraGalleryCatalogSnapshot
+  ) async throws -> CameraGalleryCatalogSnapshot
   func loadInitialExactCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot
   func loadInitialSubtractBaselineCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot
 }
 
 extension CameraCatalogQuerySource {
+  func loadSubtractBaselineCatalog(
+    for format: CameraMediaFormat,
+    baseline: CameraGalleryCatalogSnapshot
+  ) async throws -> CameraGalleryCatalogSnapshot {
+    try await loadSubtractBaselineCatalog(for: format)
+  }
+
   func loadInitialExpandedCatalog() async throws -> CameraGalleryCatalogSnapshot {
     try await loadExpandedCatalog()
   }

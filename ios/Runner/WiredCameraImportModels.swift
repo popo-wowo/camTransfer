@@ -1,6 +1,21 @@
 import Foundation
 import UIKit
 
+struct WiredCameraImportHeaderLayoutMetrics: Equatable {
+  let permissionTopSpacing: CGFloat
+  let permissionButtonHeight: CGFloat
+  let filterTopSpacing: CGFloat
+}
+
+enum WiredCameraImportHeaderLayoutPolicy {
+  static func metrics(needsAuthorization: Bool) -> WiredCameraImportHeaderLayoutMetrics {
+    if needsAuthorization {
+      return .init(permissionTopSpacing: 10, permissionButtonHeight: 38, filterTopSpacing: 10)
+    }
+    return .init(permissionTopSpacing: 0, permissionButtonHeight: 0, filterTopSpacing: 8)
+  }
+}
+
 struct WiredCameraImportDevice: Codable, Equatable {
   let id: String
   let name: String
@@ -154,12 +169,12 @@ struct WiredCameraImportState {
 
   var importableItems: [WiredCameraImportItem] {
     guard isLiveCatalogReady else { return [] }
-    return items.filter { $0.isImportable && !importedItemIDs.contains($0.id) }
+    return items.filter(\.isImportable)
   }
 
   var selectedImportableItems: [WiredCameraImportItem] {
     guard isLiveCatalogReady else { return [] }
-    return items.filter { selectedItemIDs.contains($0.id) && $0.isImportable && !importedItemIDs.contains($0.id) }
+    return items.filter { selectedItemIDs.contains($0.id) && $0.isImportable }
   }
 
   func filteredItems(
@@ -181,7 +196,7 @@ struct WiredCameraImportState {
     calendar: Calendar = Calendar(identifier: .gregorian)
   ) -> [WiredCameraImportItem] {
     guard isLiveCatalogReady else { return [] }
-    return filteredItems(now: now, calendar: calendar).filter { $0.isImportable && !importedItemIDs.contains($0.id) }
+    return filteredItems(now: now, calendar: calendar).filter(\.isImportable)
   }
 
   func selectedFilteredImportableItems(
@@ -223,7 +238,7 @@ struct WiredCameraImportState {
   }
 
   mutating func toggleSelection(for item: WiredCameraImportItem) {
-    guard isLiveCatalogReady, item.isImportable, !importedItemIDs.contains(item.id) else { return }
+    guard isLiveCatalogReady, item.isImportable else { return }
     if selectedItemIDs.contains(item.id) {
       selectedItemIDs.remove(item.id)
     } else {
@@ -231,8 +246,19 @@ struct WiredCameraImportState {
     }
   }
 
+  mutating func toggleSelection(for items: [WiredCameraImportItem]) {
+    guard isLiveCatalogReady else { return }
+    let selectableIDs = Set(items.filter(\.isImportable).map(\.id))
+    guard !selectableIDs.isEmpty else { return }
+    if selectableIDs.isSubset(of: selectedItemIDs) {
+      selectedItemIDs.subtract(selectableIDs)
+    } else {
+      selectedItemIDs.formUnion(selectableIDs)
+    }
+  }
+
   mutating func setSelection(_ shouldSelect: Bool, for item: WiredCameraImportItem) {
-    guard isLiveCatalogReady, item.isImportable, !importedItemIDs.contains(item.id) else { return }
+    guard isLiveCatalogReady, item.isImportable else { return }
     if shouldSelect {
       selectedItemIDs.insert(item.id)
     } else {
@@ -285,32 +311,133 @@ struct WiredCameraImportState {
     selectedItemIDs.remove(itemID)
   }
 
-  mutating func applyCache(_ snapshot: WiredCameraImportCacheSnapshot) {
-    if selectedDeviceID == nil {
-      selectedDeviceID = snapshot.device.id
-    }
-    replaceItems(snapshot.items, isLiveCatalog: false)
-    importedItemIDs = snapshot.importedItemIDs
-  }
-
   mutating func clearSelection() {
     selectedItemIDs.removeAll()
   }
 }
 
+enum WiredCameraCatalogPublicationPolicy {
+  static let minimumInterval: TimeInterval = 0.2
+
+  static func delay(now: Date, lastPublishedAt: Date?) -> TimeInterval {
+    guard let lastPublishedAt else { return 0 }
+    return max(0, minimumInterval - now.timeIntervalSince(lastPublishedAt))
+  }
+}
+
+enum WiredCameraCatalogCompletionPolicy {
+  static let quietInterval: TimeInterval = 1
+}
+
+enum WiredCameraCatalogMergePolicy {
+  static func merged<Key: Hashable, Value>(
+    existing: [Key: Value],
+    snapshot: [Key: Value]
+  ) -> [Key: Value] {
+    existing.merging(snapshot) { _, snapshotValue in snapshotValue }
+  }
+}
+
+enum WiredCameraImportActivityPolicy {
+  static func snapshot(
+    sessionID: UUID,
+    cameraName: String,
+    galleryItemCount: Int,
+    completedCount: Int,
+    totalCount: Int,
+    completedBytes: Int64,
+    totalBytes: Int64,
+    isBackground: Bool
+  ) -> CameraSessionRuntimeActivitySnapshot {
+    CameraSessionRuntimeActivitySnapshot(
+      sessionID: sessionID,
+      cameraName: "\(cameraName) · USB",
+      galleryItemCount: galleryItemCount,
+      downloadCompletedCount: completedCount,
+      downloadTotalCount: totalCount,
+      downloadCompletedBytes: completedBytes,
+      downloadTotalBytes: totalBytes,
+      isBackground: isBackground,
+      isShowingDownloadProgress: totalCount > 0 && completedCount < totalCount
+    )
+  }
+}
+
 enum WiredCameraDeletePolicy {
-  static func selectedItem(
+  static func selectedItems(
     from state: WiredCameraImportState,
     isDeleting: Bool
-  ) -> WiredCameraImportItem? {
-    guard state.isLiveCatalogReady, !state.isImporting, !isDeleting else { return nil }
-    let selectedItems = state.items.filter {
+  ) -> [WiredCameraImportItem] {
+    guard state.isLiveCatalogReady, !state.isImporting, !isDeleting else { return [] }
+    return state.items.filter {
       state.selectedItemIDs.contains($0.id) &&
-        $0.isImportable &&
-        !state.importedItemIDs.contains($0.id)
+        $0.isImportable
     }
-    guard selectedItems.count == 1 else { return nil }
-    return selectedItems[0]
+  }
+
+}
+
+struct WiredCameraDeleteResult {
+  let requestedItemIDs: [String]
+  let successfulItemIDs: [String]
+  let failedItemIDs: [String]
+  let unknownItemIDs: [String]
+  let error: Error?
+
+  static func classify(
+    requestedItemIDs: [String],
+    successfulItemIDs: Set<String>,
+    failedItemIDs: Set<String>,
+    error: Error? = nil
+  ) -> WiredCameraDeleteResult {
+    let requested = orderedUnique(requestedItemIDs)
+    let requestedSet = Set(requested)
+    let successfulSet = successfulItemIDs.intersection(requestedSet)
+    let effectiveFailedSet = failedItemIDs.intersection(requestedSet).subtracting(successfulSet)
+    let unknownSet = requestedSet.subtracting(successfulSet).subtracting(effectiveFailedSet)
+    return WiredCameraDeleteResult(
+      requestedItemIDs: requested,
+      successfulItemIDs: requested.filter(successfulSet.contains),
+      failedItemIDs: requested.filter(effectiveFailedSet.contains),
+      unknownItemIDs: requested.filter(unknownSet.contains),
+      error: error
+    )
+  }
+
+  private static func orderedUnique(_ values: [String]) -> [String] {
+    var seen = Set<String>()
+    return values.filter { seen.insert($0).inserted }
+  }
+}
+
+enum WiredCameraDeleteCopy {
+  static func confirmationTitle(for items: [WiredCameraImportItem]) -> String {
+    if items.count == 1 {
+      return "从相机删除这张照片？"
+    }
+    return "从相机删除 \(items.count) 个文件？"
+  }
+
+  static func confirmationMessage(
+    for items: [WiredCameraImportItem],
+    importedItemIDs: Set<String>
+  ) -> String {
+    if let item = items.first, items.count == 1 {
+      return "\(item.name) · \(item.fileSizeText)\n\n只删除相机存储卡中的文件，不会删除已经导入 iPhone 系统相册的副本。此操作无法撤销。"
+    }
+    let importedCount = items.filter { importedItemIDs.contains($0.id) }.count
+    let notImportedCount = items.count - importedCount
+    return "将从相机存储卡删除 \(items.count) 个文件，其中 \(importedCount) 个已导入手机、\(notImportedCount) 个尚未导入。\n\n此操作不会删除已经导入 iPhone 系统相册的副本，且无法撤销。"
+  }
+
+  static func completionMessage(for result: WiredCameraDeleteResult) -> String {
+    let successfulCount = result.successfulItemIDs.count
+    let failedCount = result.failedItemIDs.count
+    let unknownCount = result.unknownItemIDs.count
+    if successfulCount == result.requestedItemIDs.count {
+      return "已从相机删除 \(successfulCount) 个文件"
+    }
+    return "删除完成：成功 \(successfulCount) 个，失败 \(failedCount) 个，结果未知 \(unknownCount) 个"
   }
 }
 
@@ -318,9 +445,26 @@ enum WiredCameraThumbnailQueuePolicy {
   static func shouldStartRequest(
     isDeleteInFlight: Bool,
     isForegroundOperationInFlight: Bool = false,
+    isCatalogComplete: Bool = true,
     hasActiveThumbnailRequest: Bool
   ) -> Bool {
-    !isDeleteInFlight && !isForegroundOperationInFlight && !hasActiveThumbnailRequest
+    !isDeleteInFlight &&
+      !isForegroundOperationInFlight &&
+      isCatalogComplete &&
+      !hasActiveThumbnailRequest
+  }
+
+  static func shouldEnqueue(
+    itemID: String,
+    resolvedItemIDs: Set<String>,
+    failedItemIDs: Set<String>,
+    activeItemID: String?,
+    queuedItemIDs: Set<String>
+  ) -> Bool {
+    !resolvedItemIDs.contains(itemID) &&
+      !failedItemIDs.contains(itemID) &&
+      activeItemID != itemID &&
+      !queuedItemIDs.contains(itemID)
   }
 }
 
@@ -329,9 +473,61 @@ enum WiredCameraPreviewPolicy {
   static let maximumPixelSize = 1_536
 }
 
+enum WiredCameraImageReadPurpose {
+  case gridThumbnail
+  case highDefinitionPreview
+}
+
+enum WiredCameraImageReadPolicy {
+  static let thumbnailNotAvailableErrorCode = -21_000
+  private static let megabyte: Int64 = 1_048_576
+  private static let gridCheckpoints: [Int64] = [1 * megabyte, 4 * megabyte, 12 * megabyte]
+  private static let maximumWholePhotoBytes: Int64 = 64 * megabyte
+
+  static func cumulativeReadLengths(
+    fileSize: Int64,
+    mediaType: CameraVendorDownloadedMediaType,
+    purpose: WiredCameraImageReadPurpose
+  ) -> [Int64] {
+    guard fileSize > 0, mediaType != .video else { return [] }
+    switch purpose {
+    case .highDefinitionPreview:
+      return [fileSize]
+    case .gridThumbnail:
+      var lengths = gridCheckpoints.filter { $0 < fileSize }
+      if mediaType == .photo, fileSize <= maximumWholePhotoBytes {
+        lengths.append(fileSize)
+      }
+      return lengths.isEmpty ? [fileSize] : lengths
+    }
+  }
+}
+
 enum WiredCameraImportSortPolicy {
   static func newestFirst(_ items: [WiredCameraImportItem]) -> [WiredCameraImportItem] {
     items.sorted(by: shouldPlaceBefore)
+  }
+
+  static func sorted(
+    _ items: [WiredCameraImportItem],
+    mode: NativeGallerySortMode,
+    importedItemIDs: Set<String>
+  ) -> [WiredCameraImportItem] {
+    items.sorted { left, right in
+      switch mode {
+      case .newest:
+        return shouldPlaceBefore(left, right)
+      case .oldest:
+        return shouldPlaceBefore(right, left)
+      case .notDownloaded:
+        let leftImported = importedItemIDs.contains(left.id)
+        let rightImported = importedItemIDs.contains(right.id)
+        if leftImported != rightImported {
+          return !leftImported && rightImported
+        }
+        return shouldPlaceBefore(left, right)
+      }
+    }
   }
 
   private static func shouldPlaceBefore(
@@ -354,6 +550,12 @@ enum WiredCameraImportSortPolicy {
       }
       return left.id > right.id
     }
+  }
+}
+
+enum WiredCameraLoadingPresentationPolicy {
+  static func showsBlockingOverlay(isLoading: Bool, itemCount: Int) -> Bool {
+    isLoading && itemCount == 0
   }
 }
 
@@ -563,13 +765,6 @@ enum WiredCameraImportFilterPolicy {
   }
 }
 
-struct WiredCameraImportCacheSnapshot: Codable, Equatable {
-  let device: WiredCameraImportDevice
-  let items: [WiredCameraImportItem]
-  let importedItemIDs: Set<String>
-  let cachedAt: Date
-}
-
 enum WiredCameraDownloadResolutionPolicy {
   static func resolvedURL(
     savedFilename: String?,
@@ -592,50 +787,6 @@ enum WiredCameraDownloadResolutionPolicy {
   }
 }
 
-struct WiredCameraImportCacheStore {
-  let rootDirectory: URL
-  private let fileManager: FileManager
-
-  init(
-    rootDirectory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("CamTransferWiredImportCacheV3", isDirectory: true),
-    fileManager: FileManager = .default
-  ) {
-    self.rootDirectory = rootDirectory
-    self.fileManager = fileManager
-  }
-
-  func save(_ snapshot: WiredCameraImportCacheSnapshot) throws {
-    try fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
-    let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
-    let data = try encoder.encode(snapshot)
-    try data.write(to: url(forDeviceID: snapshot.device.id), options: [.atomic])
-  }
-
-  func load(deviceID: String) throws -> WiredCameraImportCacheSnapshot? {
-    let url = url(forDeviceID: deviceID)
-    guard fileManager.fileExists(atPath: url.path) else { return nil }
-    let data = try Data(contentsOf: url)
-    let decoder = JSONDecoder()
-    decoder.dateDecodingStrategy = .iso8601
-    return try decoder.decode(WiredCameraImportCacheSnapshot.self, from: data)
-  }
-
-  private func url(forDeviceID deviceID: String) -> URL {
-    rootDirectory.appendingPathComponent("\(cacheKey(for: deviceID)).json", isDirectory: false)
-  }
-
-  private func cacheKey(for value: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-    let scalars = value.unicodeScalars.map { scalar -> Character in
-      allowed.contains(scalar) ? Character(scalar) : "-"
-    }
-    let key = String(scalars).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    return key.isEmpty ? "camera" : key
-  }
-}
-
 enum WiredCameraImportHistoryStore {
   private static let storageKey = "camtransfer.wiredImportHistory.v3"
 
@@ -650,48 +801,6 @@ enum WiredCameraImportHistoryStore {
     existing.insert(itemID)
     dict[deviceID] = Array(existing).sorted()
     UserDefaults.standard.set(dict, forKey: storageKey)
-  }
-}
-
-struct WiredCameraThumbnailCacheStore {
-  let rootDirectory: URL
-  private let fileManager: FileManager
-
-  init(
-    rootDirectory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("CamTransferWiredThumbnailCacheV3", isDirectory: true),
-    fileManager: FileManager = .default
-  ) {
-    self.rootDirectory = rootDirectory
-    self.fileManager = fileManager
-  }
-
-  func loadThumbnail(deviceID: String, itemID: String) -> UIImage? {
-    let url = url(deviceID: deviceID, itemID: itemID)
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    return UIImage(data: data)
-  }
-
-  func saveThumbnail(_ image: UIImage, deviceID: String, itemID: String) {
-    guard let data = image.jpegData(compressionQuality: 0.78) else { return }
-    let url = url(deviceID: deviceID, itemID: itemID)
-    try? fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: [.atomic])
-  }
-
-  private func url(deviceID: String, itemID: String) -> URL {
-    rootDirectory
-      .appendingPathComponent(cacheKey(for: deviceID), isDirectory: true)
-      .appendingPathComponent("\(cacheKey(for: itemID)).jpg", isDirectory: false)
-  }
-
-  private func cacheKey(for value: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-    let scalars = value.unicodeScalars.map { scalar -> Character in
-      allowed.contains(scalar) ? Character(scalar) : "-"
-    }
-    let key = String(scalars).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    return key.isEmpty ? "item" : key
   }
 }
 

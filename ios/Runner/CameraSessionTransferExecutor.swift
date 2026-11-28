@@ -334,6 +334,70 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
     }
   }
 
+  func loadSubtractBaselineCatalog(
+    for format: CameraMediaFormat,
+    baseline: CameraGalleryCatalogSnapshot
+  ) async throws -> CameraGalleryCatalogSnapshot {
+    try generationFence.checkActive()
+    let query = subtractBaselineCatalogQuery(for: format)
+    do {
+      // The caller already owns a validated baseline in this catalog resolution.
+      // Read only the broad format directory; the direct transaction still
+      // backs up and restores SearchMode before returning.
+      let snapshot = try await transport.fetchCameraCatalog(query: CameraVendorCatalogQuery(
+        conditions: query.conditions,
+        label: query.label,
+        membershipPolicy: .direct
+      ))
+      try generationFence.checkActive()
+      guard let isolatedHandles = CameraVendorSubtractBaselineValidationPolicy.isolatedHandles(
+        baseline: CameraVendorSpecifiedObjectSnapshot(
+          declaredCount: UInt32(baseline.orderedHandles.count),
+          dateGroups: baseline.dateGroups,
+          handles: baseline.orderedHandles
+        ),
+        format: CameraVendorSpecifiedObjectSnapshot(
+          declaredCount: UInt32(snapshot.orderedHandles.count),
+          dateGroups: snapshot.dateGroups,
+          handles: snapshot.orderedHandles
+        )
+      ) else {
+        throw NSError(
+          domain: "CameraVendorPtpSession",
+          code: NSURLErrorCannotParseResponse,
+          userInfo: [NSLocalizedDescriptionKey: "相机返回的格式目录无法证明 subtract-baseline 成员关系"]
+        )
+      }
+      let isolatedHandleSet = Set(isolatedHandles)
+      var cursor = 0
+      let dateGroups = snapshot.dateGroups.compactMap { group -> CameraGalleryDateGroup? in
+        let end = cursor + Int(group.objectCount)
+        let count = snapshot.orderedHandles[cursor..<end].filter { isolatedHandleSet.contains($0) }.count
+        cursor = end
+        return count > 0 ? CameraGalleryDateGroup(dateText: group.dateText, objectCount: UInt32(count)) : nil
+      }
+      return CameraGalleryCatalogSnapshot(
+        snapshotID: CameraGallerySnapshotID(),
+        dateGroups: dateGroups,
+        orderedHandles: isolatedHandles,
+        items: formatTaggedItems(
+          snapshot.items.filter { isolatedHandleSet.contains(UInt32($0.handle)) },
+          format: format
+        )
+      )
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch let failure as CameraGalleryCatalogTransactionFailure {
+      throw failure
+    } catch {
+      throw CameraGalleryCatalogTransactionFailure(
+        primaryMessage: error.localizedDescription,
+        restorationMessage: nil,
+        provesTransportLost: false
+      )
+    }
+  }
+
   func loadInitialSubtractBaselineCatalog(
     for format: CameraMediaFormat
   ) async throws -> CameraGalleryCatalogSnapshot {
@@ -626,6 +690,16 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
 
         // Generate thumbnail from downloaded file before saving to Photo Library
         self.generateAndCacheThumbnail(handle: handle, fileURL: file.fileURL)
+        if let metadata = CameraVendorPhotoMetadataReader.read(from: file.fileURL) {
+          diagnosticHandler?("[OBS] PHOTO_METADATA handle=0x\(String(format: "%08X", handle)) " +
+            "mode=\(file.downloadModeLabel) make=\(metadata.make ?? "none") " +
+            "model=\(metadata.model ?? "none") lens=\(metadata.lensModel ?? "none") " +
+            "focal=\(metadata.focalLength ?? "none") aperture=\(metadata.fNumber ?? "none") " +
+            "exposure=\(metadata.exposureTime ?? "none") iso=\(metadata.iso ?? "none")")
+        } else {
+          diagnosticHandler?("[OBS] PHOTO_METADATA handle=0x\(String(format: "%08X", handle)) " +
+            "mode=\(file.downloadModeLabel) status=unavailable")
+        }
 
         let photoSaveStartedAt = Date()
         do {

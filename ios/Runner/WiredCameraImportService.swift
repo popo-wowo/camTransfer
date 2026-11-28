@@ -1,12 +1,17 @@
 import Foundation
 import ImageCaptureCore
+import ImageIO
 import UIKit
 
 protocol WiredCameraImportServiceDelegate: AnyObject {
   func wiredCameraImportServiceDidUpdateAuthorization(_ service: WiredCameraImportService, isAuthorized: Bool)
   func wiredCameraImportServiceDidUpdateDevices(_ service: WiredCameraImportService, devices: [WiredCameraImportDevice])
   func wiredCameraImportServiceDidStartLoadingItems(_ service: WiredCameraImportService)
-  func wiredCameraImportService(_ service: WiredCameraImportService, didUpdateItems items: [WiredCameraImportItem])
+  func wiredCameraImportService(
+    _ service: WiredCameraImportService,
+    didUpdateItems items: [WiredCameraImportItem],
+    isCompleteCatalog: Bool
+  )
   func wiredCameraImportService(_ service: WiredCameraImportService, didUpdateThumbnailFor itemID: String, thumbnail: UIImage)
   func wiredCameraImportService(_ service: WiredCameraImportService, didFailWith message: String)
 }
@@ -25,8 +30,15 @@ final class WiredCameraImportService: NSObject {
   private var queuedThumbnailItemIDs: [String] = []
   private var queuedThumbnailItemIDSet: Set<String> = []
   private var resolvedThumbnailItemIDs: Set<String> = []
+  private var failedThumbnailItemIDs: Set<String> = []
   private var thumbnailIdleWaiters: [CheckedContinuation<Void, Never>] = []
   private var activeDownloadProgressObservation: NSKeyValueObservation?
+  private var pendingCatalogPublication: DispatchWorkItem?
+  private var pendingCatalogFinalization: DispatchWorkItem?
+  private var lastCatalogPublishedAt: Date?
+  private var catalogStartedAt: Date?
+  private var isCompleteCatalog = false
+  private var receivedCompleteCatalogSignal = false
 
   override init() {
     super.init()
@@ -71,6 +83,15 @@ final class WiredCameraImportService: NSObject {
     queuedThumbnailItemIDs.removeAll()
     queuedThumbnailItemIDSet.removeAll()
     resolvedThumbnailItemIDs.removeAll()
+    failedThumbnailItemIDs.removeAll()
+    pendingCatalogPublication?.cancel()
+    pendingCatalogPublication = nil
+    pendingCatalogFinalization?.cancel()
+    pendingCatalogFinalization = nil
+    lastCatalogPublishedAt = nil
+    catalogStartedAt = nil
+    isCompleteCatalog = false
+    receivedCompleteCatalogSignal = false
     resumeThumbnailIdleWaiters()
   }
 
@@ -82,10 +103,20 @@ final class WiredCameraImportService: NSObject {
 
     activeCamera = camera
     camera.delegate = self
+    pendingCatalogPublication?.cancel()
+    pendingCatalogPublication = nil
+    pendingCatalogFinalization?.cancel()
+    pendingCatalogFinalization = nil
+    lastCatalogPublishedAt = nil
+    catalogStartedAt = Date()
+    isCompleteCatalog = false
+    receivedCompleteCatalogSignal = false
+    filesByID.removeAll()
     delegate?.wiredCameraImportServiceDidStartLoadingItems(self)
 
     if camera.hasOpenSession {
-      refreshItems(from: camera)
+      mergeFilesAndPublish(from: camera, source: "already-open")
+      scheduleCatalogFinalizationIfSystemCatalogIsComplete(camera)
       return
     }
 
@@ -96,7 +127,8 @@ final class WiredCameraImportService: NSObject {
           self.delegate?.wiredCameraImportService(self, didFailWith: "打开相机会话失败：\(error.localizedDescription)")
           return
         }
-        self.refreshItems(from: camera)
+        self.mergeFilesAndPublish(from: camera, source: "session-open")
+        self.scheduleCatalogFinalizationIfSystemCatalogIsComplete(camera)
       }
     }
   }
@@ -110,9 +142,13 @@ final class WiredCameraImportService: NSObject {
     }
     guard !isDeleteRequestInFlight,
           !isForegroundOperationInFlight,
-          !resolvedThumbnailItemIDs.contains(itemID),
-          activeThumbnailRequestItemID != itemID,
-          !queuedThumbnailItemIDSet.contains(itemID) else { return }
+          WiredCameraThumbnailQueuePolicy.shouldEnqueue(
+            itemID: itemID,
+            resolvedItemIDs: resolvedThumbnailItemIDs,
+            failedItemIDs: failedThumbnailItemIDs,
+            activeItemID: activeThumbnailRequestItemID,
+            queuedItemIDs: queuedThumbnailItemIDSet
+          ) else { return }
     queuedThumbnailItemIDs.append(itemID)
     queuedThumbnailItemIDSet.insert(itemID)
     startNextThumbnailRequestIfNeeded()
@@ -122,8 +158,13 @@ final class WiredCameraImportService: NSObject {
     guard !isDeleteRequestInFlight, !isForegroundOperationInFlight else { return }
     let requestedIDs = priorityOrder.reduce(into: [String]()) { result, itemID in
       guard !result.contains(itemID),
-            itemID != activeThumbnailRequestItemID,
-            !resolvedThumbnailItemIDs.contains(itemID),
+            WiredCameraThumbnailQueuePolicy.shouldEnqueue(
+              itemID: itemID,
+              resolvedItemIDs: resolvedThumbnailItemIDs,
+              failedItemIDs: failedThumbnailItemIDs,
+              activeItemID: activeThumbnailRequestItemID,
+              queuedItemIDs: []
+            ),
             let file = filesByID[itemID],
             file.thumbnail == nil else {
         return
@@ -139,7 +180,14 @@ final class WiredCameraImportService: NSObject {
     startNextThumbnailRequestIfNeeded()
   }
 
+  func retryFailedThumbnails() {
+    failedThumbnailItemIDs.removeAll()
+  }
+
   func downloadFile(for itemID: String) async throws -> WiredCameraDownloadedFile {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      throw CamTransferProStoreError.trialEnded
+    }
     guard let file = filesByID[itemID] else {
       throw NSError(
         domain: "WiredCameraImportService",
@@ -225,6 +273,9 @@ final class WiredCameraImportService: NSObject {
   }
 
   func requestPreview(for itemID: String) async throws -> UIImage {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      throw CamTransferProStoreError.trialEnded
+    }
     guard let file = filesByID[itemID] else {
       throw NSError(
         domain: "WiredCameraImportService.Preview",
@@ -236,21 +287,23 @@ final class WiredCameraImportService: NSObject {
     try await beginForegroundOperation(named: "preview")
     defer { finishForegroundOperation(named: "preview") }
 
-    let message = "CamTransferWired preview begin item=\(itemID) maxPixel=\(WiredCameraPreviewPolicy.maximumPixelSize)"
+    let message = "CamTransferWired preview begin item=\(itemID) source=original maxPixel=\(WiredCameraPreviewPolicy.maximumPixelSize)"
     print(message)
     CameraVendorFileLogger.log(message)
     return try await withCheckedThrowingContinuation { continuation in
-      file.requestThumbnailData(options: [
-        .imageSourceThumbnailMaxPixelSize: WiredCameraPreviewPolicy.maximumPixelSize,
-      ]) { data, error in
+      requestImageByReadingFile(
+        file,
+        purpose: .highDefinitionPreview,
+        maximumPixelSize: WiredCameraPreviewPolicy.maximumPixelSize
+      ) { image, byteCount, error in
         DispatchQueue.main.async {
           if let error {
             let message = "CamTransferWired preview failed item=\(itemID) error=\(error)"
             print(message)
             CameraVendorFileLogger.log(message)
             continuation.resume(throwing: error)
-          } else if let data, let image = UIImage(data: data) {
-            let message = "CamTransferWired preview succeeded item=\(itemID) bytes=\(data.count) size=\(Int(image.size.width))x\(Int(image.size.height))"
+          } else if let image {
+            let message = "CamTransferWired preview succeeded item=\(itemID) bytes=\(byteCount) size=\(Int(image.size.width))x\(Int(image.size.height))"
             print(message)
             CameraVendorFileLogger.log(message)
             continuation.resume(returning: image)
@@ -270,26 +323,57 @@ final class WiredCameraImportService: NSObject {
     }
   }
 
-  func deleteFile(
-    for itemID: String,
-    completion: @escaping (Result<Void, Error>) -> Void
+  func deleteFiles(
+    for itemIDs: [String],
+    completion: @escaping (Result<WiredCameraDeleteResult, Error>) -> Void
   ) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      completion(.failure(CamTransferProStoreError.trialEnded))
+      return
+    }
     guard let camera = activeCamera, camera.hasOpenSession else {
       completion(.failure(deleteError(code: 10, message: "相机会话未打开，请重新连接后再试")))
       return
     }
-    guard let file = filesByID[itemID] else {
-      completion(.failure(deleteError(code: 11, message: "相机文件已不可用，请刷新后重试")))
+    var seenItemIDs = Set<String>()
+    let requestedItemIDs = itemIDs.filter { seenItemIDs.insert($0).inserted }
+    guard !requestedItemIDs.isEmpty else {
+      completion(.failure(deleteError(code: 11, message: "请先选择要从相机删除的文件")))
       return
+    }
+    guard !isDeleteRequestInFlight else {
+      completion(.failure(deleteError(code: 12, message: "相机正在执行删除，请稍后再试")))
+      return
+    }
+    var files: [ICCameraFile] = []
+    for itemID in requestedItemIDs {
+      guard let file = filesByID[itemID] else {
+        completion(.failure(deleteError(code: 13, message: "相机文件已不可用，请刷新后重试：\(itemID)")))
+        return
+      }
+      files.append(file)
     }
 
     let capability = ICDeviceCapability.cameraDeviceCanDeleteOneFile.rawValue
     let advertisesSingleDelete = camera.capabilities.contains(capability)
-    let filename = file.originalFilename ?? file.name ?? "camera-file"
-    let handle = file.ptpObjectHandle
+    let requestedIDsByObject = Dictionary(
+      uniqueKeysWithValues: zip(files, requestedItemIDs).map { (ObjectIdentifier($0.0), $0.1) }
+    )
+    var requestedIDsByHandle: [UInt32: String] = [:]
+    for (file, itemID) in zip(files, requestedItemIDs) where file.ptpObjectHandle != 0 {
+      requestedIDsByHandle[file.ptpObjectHandle] = itemID
+    }
+    func requestedID(for item: ICCameraItem) -> String? {
+      requestedIDsByObject[ObjectIdentifier(item)] ?? requestedIDsByHandle[item.ptpObjectHandle]
+    }
     isDeleteRequestInFlight = true
     Task { [weak self, weak camera] in
-      guard let self, let camera else { return }
+      guard let self else { return }
+      guard let camera else {
+        self.isDeleteRequestInFlight = false
+        completion(.failure(self.deleteError(code: 14, message: "相机已断开，删除结果无法确认")))
+        return
+      }
       do {
         try await self.beginForegroundOperation(named: "delete")
       } catch {
@@ -304,42 +388,48 @@ final class WiredCameraImportService: NSObject {
           "transport=\(camera.transportType ?? "unknown") " +
           "advertisesSingleDelete=\(advertisesSingleDelete) " +
           "capabilities=\(camera.capabilities.sorted()) " +
-          "item=\(itemID) filename=\(filename) handle=0x\(String(format: "%08X", handle)) " +
+          "items=\(requestedItemIDs.count) ids=\(requestedItemIDs.joined(separator: ",")) " +
           "thumbnailActive=\(self.activeThumbnailRequestItemID ?? "none") thumbnailDiscarded=\(discardedThumbnailCount)"
       )
 
       _ = camera.requestDeleteFiles(
-        [file],
+        files,
         deleteFailed: { [weak self] failures in
           let details = failures.map { key, item in
             "error=\(key.rawValue) filename=\(item.name ?? "unknown") handle=0x\(String(format: "%08X", item.ptpObjectHandle))"
           }.sorted().joined(separator: ";")
-          self?.logDelete("deleteFailed item=\(itemID) details=\(details)")
+          self?.logDelete("deleteFailed requested=\(requestedItemIDs.count) details=\(details)")
         },
         completion: { [weak self, weak camera] result, error in
           DispatchQueue.main.async {
             guard let self else { return }
-            let successfulCount = result[.successful]?.count ?? 0
-            let failedCount = result[.failed]?.count ?? 0
+            let successfulItemIDs = Set((result[.successful] ?? []).compactMap(requestedID(for:)))
+            let failedItemIDs = Set((result[.failed] ?? []).compactMap(requestedID(for:)))
+            let deleteResult = WiredCameraDeleteResult.classify(
+              requestedItemIDs: requestedItemIDs,
+              successfulItemIDs: successfulItemIDs,
+              failedItemIDs: failedItemIDs,
+              error: error
+            )
             self.isDeleteRequestInFlight = false
             self.finishForegroundOperation(named: "delete")
             if let error {
               let nsError = error as NSError
               self.logDelete(
-                "completion failed item=\(itemID) successCount=\(successfulCount) failedCount=\(failedCount) " +
+                "completion error requested=\(requestedItemIDs.count) successCount=\(deleteResult.successfulItemIDs.count) " +
+                  "failedCount=\(deleteResult.failedItemIDs.count) unknownCount=\(deleteResult.unknownItemIDs.count) " +
                   "domain=\(nsError.domain) code=\(nsError.code) description=\(nsError.localizedDescription)"
               )
-              completion(.failure(error))
-              return
+            } else {
+              self.logDelete(
+                "completion requested=\(requestedItemIDs.count) successCount=\(deleteResult.successfulItemIDs.count) " +
+                  "failedCount=\(deleteResult.failedItemIDs.count) unknownCount=\(deleteResult.unknownItemIDs.count)"
+              )
             }
-
-            self.logDelete(
-              "completion succeeded item=\(itemID) successCount=\(successfulCount) failedCount=\(failedCount)"
-            )
             if let camera {
-              self.refreshItems(from: camera)
+              self.replaceFilesAndPublish(from: camera, source: "delete-completion", force: true)
             }
-            completion(.success(()))
+            completion(.success(deleteResult))
           }
         }
       )
@@ -372,12 +462,95 @@ final class WiredCameraImportService: NSObject {
     delegate?.wiredCameraImportServiceDidUpdateDevices(self, devices: cameras.map(summary(for:)))
   }
 
-  private func refreshItems(from camera: ICCameraDevice) {
+  private func replaceFilesAndPublish(from camera: ICCameraDevice, source: String, force: Bool = false) {
     let files = camera.mediaFiles?.compactMap { $0 as? ICCameraFile } ?? []
     filesByID = Dictionary(uniqueKeysWithValues: files.map { (itemID(for: $0), $0) })
+    scheduleCatalogPublication(source: source, force: force)
+  }
+
+  private func mergeFilesAndPublish(from camera: ICCameraDevice, source: String, force: Bool = false) {
+    let files = camera.mediaFiles?.compactMap { $0 as? ICCameraFile } ?? []
+    let snapshot = Dictionary(uniqueKeysWithValues: files.map { (itemID(for: $0), $0) })
+    filesByID = WiredCameraCatalogMergePolicy.merged(existing: filesByID, snapshot: snapshot)
+    scheduleCatalogPublication(source: source, force: force)
+  }
+
+  private func addFilesAndPublish(_ items: [ICCameraItem], source: String) {
+    for file in items.compactMap({ $0 as? ICCameraFile }) {
+      filesByID[itemID(for: file)] = file
+    }
+    if receivedCompleteCatalogSignal || (activeCamera?.contentCatalogPercentCompleted ?? 0) >= 100 {
+      receivedCompleteCatalogSignal = true
+      isCompleteCatalog = false
+      scheduleCatalogFinalization()
+    }
+    scheduleCatalogPublication(source: source)
+  }
+
+  private func scheduleCatalogFinalization() {
+    pendingCatalogFinalization?.cancel()
+    let workItem = DispatchWorkItem { [weak self] in
+      guard let self, let camera = self.activeCamera else { return }
+      self.pendingCatalogFinalization = nil
+      self.isCompleteCatalog = true
+      self.mergeFilesAndPublish(from: camera, source: "settled-complete", force: true)
+      self.startNextThumbnailRequestIfNeeded()
+    }
+    pendingCatalogFinalization = workItem
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + WiredCameraCatalogCompletionPolicy.quietInterval,
+      execute: workItem
+    )
+  }
+
+  private func scheduleCatalogFinalizationIfSystemCatalogIsComplete(_ camera: ICCameraDevice) {
+    guard camera.contentCatalogPercentCompleted >= 100 else { return }
+    receivedCompleteCatalogSignal = true
+    isCompleteCatalog = false
+    scheduleCatalogFinalization()
+  }
+
+  private func scheduleCatalogPublication(source: String, force: Bool = false) {
+    let now = Date()
+    let delay = force ? 0 : WiredCameraCatalogPublicationPolicy.delay(
+      now: now,
+      lastPublishedAt: lastCatalogPublishedAt
+    )
+    if delay <= 0 {
+      pendingCatalogPublication?.cancel()
+      pendingCatalogPublication = nil
+      publishCatalogSnapshot(source: source)
+      return
+    }
+    guard pendingCatalogPublication == nil else { return }
+    let workItem = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.pendingCatalogPublication = nil
+      self.publishCatalogSnapshot(source: "coalesced-\(source)")
+    }
+    pendingCatalogPublication = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+  }
+
+  private func publishCatalogSnapshot(source: String) {
+    if filesByID.isEmpty && !isCompleteCatalog {
+      return
+    }
     resolvedThumbnailItemIDs.formIntersection(Set(filesByID.keys))
-    let items = WiredCameraImportSortPolicy.newestFirst(files.map(item(for:)))
-    delegate?.wiredCameraImportService(self, didUpdateItems: items)
+    failedThumbnailItemIDs.formIntersection(Set(filesByID.keys))
+    let items = WiredCameraImportSortPolicy.newestFirst(filesByID.values.map(item(for:)))
+    lastCatalogPublishedAt = Date()
+    let elapsed = catalogStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+    let newest = items.first?.createdAt.map { String(format: "%.0f", $0.timeIntervalSince1970) } ?? "none"
+    let oldest = items.last?.createdAt.map { String(format: "%.0f", $0.timeIntervalSince1970) } ?? "none"
+    let message = "CamTransferWired catalog publish source=\(source) count=\(items.count) complete=\(isCompleteCatalog) progress=\(activeCamera?.contentCatalogPercentCompleted ?? 0) newest=\(newest) oldest=\(oldest) elapsed=\(String(format: "%.3f", elapsed))s"
+    print(message)
+    CameraVendorFileLogger.log(message)
+    delegate?.wiredCameraImportService(
+      self,
+      didUpdateItems: items,
+      isCompleteCatalog: isCompleteCatalog
+    )
   }
 
   private func summary(for camera: ICCameraDevice) -> WiredCameraImportDevice {
@@ -428,6 +601,7 @@ final class WiredCameraImportService: NSObject {
     guard WiredCameraThumbnailQueuePolicy.shouldStartRequest(
       isDeleteInFlight: isDeleteRequestInFlight,
       isForegroundOperationInFlight: isForegroundOperationInFlight,
+      isCatalogComplete: isCompleteCatalog,
       hasActiveThumbnailRequest: activeThumbnailRequestItemID != nil
     ) else { return }
 
@@ -436,31 +610,166 @@ final class WiredCameraImportService: NSObject {
       queuedThumbnailItemIDSet.remove(itemID)
       guard let file = filesByID[itemID],
             file.thumbnail == nil,
-            !resolvedThumbnailItemIDs.contains(itemID) else { continue }
+            WiredCameraThumbnailQueuePolicy.shouldEnqueue(
+              itemID: itemID,
+              resolvedItemIDs: resolvedThumbnailItemIDs,
+              failedItemIDs: failedThumbnailItemIDs,
+              activeItemID: nil,
+              queuedItemIDs: []
+            ) else { continue }
       activeThumbnailRequestItemID = itemID
       file.requestThumbnailData(options: [
         .imageSourceThumbnailMaxPixelSize: WiredCameraPreviewPolicy.gridMaximumPixelSize,
       ]) { [weak self] data, error in
         DispatchQueue.main.async {
           guard let self else { return }
-          self.completeActiveThumbnailRequest()
-          if let error {
-            let message = "CamTransferWired thumbnail request failed item=\(itemID) error=\(error)"
-            print(message)
-            CameraVendorFileLogger.log(message)
-          } else if let data, let image = UIImage(data: data) {
-            self.resolvedThumbnailItemIDs.insert(itemID)
-            self.delegate?.wiredCameraImportService(self, didUpdateThumbnailFor: itemID, thumbnail: image)
-          } else {
-            let message = "CamTransferWired thumbnail request returned empty data item=\(itemID)"
-            print(message)
-            CameraVendorFileLogger.log(message)
+          if let data, let image = self.decodeImage(data, maximumPixelSize: WiredCameraPreviewPolicy.gridMaximumPixelSize) {
+            self.finishThumbnailRequest(itemID: itemID, image: image, source: "camera-thumbnail", byteCount: data.count)
+            return
           }
-          self.startNextThumbnailRequestIfNeeded()
+          let nsError = error as NSError?
+          guard nsError?.code == WiredCameraImageReadPolicy.thumbnailNotAvailableErrorCode || error == nil else {
+            self.finishThumbnailRequest(itemID: itemID, error: error)
+            return
+          }
+          guard CamTransferProAccessController.shared.canModify(.wired) else {
+            self.finishThumbnailRequest(itemID: itemID, error: CamTransferProStoreError.trialEnded)
+            return
+          }
+          let message = "CamTransferWired thumbnail unavailable item=\(itemID) fallback=original-read"
+          print(message)
+          CameraVendorFileLogger.log(message)
+          self.requestImageByReadingFile(
+            file,
+            purpose: .gridThumbnail,
+            maximumPixelSize: WiredCameraPreviewPolicy.gridMaximumPixelSize
+          ) { [weak self] image, byteCount, fallbackError in
+            DispatchQueue.main.async {
+              self?.finishThumbnailRequest(
+                itemID: itemID,
+                image: image,
+                source: "original-read",
+                byteCount: byteCount,
+                error: fallbackError
+              )
+            }
+          }
         }
       }
       return
     }
+  }
+
+  private func finishThumbnailRequest(
+    itemID: String,
+    image: UIImage? = nil,
+    source: String = "camera-thumbnail",
+    byteCount: Int = 0,
+    error: Error? = nil
+  ) {
+    completeActiveThumbnailRequest()
+    if let image {
+      resolvedThumbnailItemIDs.insert(itemID)
+      let message = "CamTransferWired thumbnail succeeded item=\(itemID) source=\(source) bytes=\(byteCount)"
+      print(message)
+      CameraVendorFileLogger.log(message)
+      delegate?.wiredCameraImportService(self, didUpdateThumbnailFor: itemID, thumbnail: image)
+    } else {
+      failedThumbnailItemIDs.insert(itemID)
+      let message = "CamTransferWired thumbnail failed item=\(itemID) source=\(source) error=\(String(describing: error))"
+      print(message)
+      CameraVendorFileLogger.log(message)
+    }
+    startNextThumbnailRequestIfNeeded()
+  }
+
+  private func requestImageByReadingFile(
+    _ file: ICCameraFile,
+    purpose: WiredCameraImageReadPurpose,
+    maximumPixelSize: Int,
+    completion: @escaping (UIImage?, Int, Error?) -> Void
+  ) {
+    let filename = file.originalFilename ?? file.name ?? "camera-file"
+    let mediaType = WiredCameraImportPolicy.mediaType(filename: filename, uti: file.uti)
+    let lengths = WiredCameraImageReadPolicy.cumulativeReadLengths(
+      fileSize: Int64(file.fileSize),
+      mediaType: mediaType,
+      purpose: purpose
+    )
+    guard !lengths.isEmpty else {
+      completion(nil, 0, NSError(
+        domain: "WiredCameraImportService.ImageRead",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "该媒体不支持原文件预览回退"]
+      ))
+      return
+    }
+
+    func readNext(index: Int, accumulated: Data) {
+      guard lengths.indices.contains(index) else {
+        completion(nil, accumulated.count, NSError(
+          domain: "WiredCameraImportService.ImageRead",
+          code: 2,
+          userInfo: [NSLocalizedDescriptionKey: "相机文件数据无法解码为图片"]
+        ))
+        return
+      }
+      let targetLength = lengths[index]
+      let offset = Int64(accumulated.count)
+      let requestedLength = targetLength - offset
+      guard requestedLength > 0 else {
+        readNext(index: index + 1, accumulated: accumulated)
+        return
+      }
+      file.requestReadData(atOffset: off_t(offset), length: off_t(requestedLength)) { [weak self] data, error in
+        guard let self else { return }
+        if let error {
+          completion(nil, accumulated.count, error)
+          return
+        }
+        guard let data, !data.isEmpty else {
+          completion(nil, accumulated.count, NSError(
+            domain: "WiredCameraImportService.ImageRead",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "相机没有返回文件数据"]
+          ))
+          return
+        }
+        var combined = accumulated
+        combined.append(data)
+        let isComplete = Int64(combined.count) >= Int64(file.fileSize)
+        if let image = self.decodeImage(
+          combined,
+          maximumPixelSize: maximumPixelSize,
+          isFinal: isComplete || index == lengths.count - 1
+        ) {
+          completion(image, combined.count, nil)
+        } else {
+          readNext(index: index + 1, accumulated: combined)
+        }
+      }
+    }
+
+    readNext(index: 0, accumulated: Data())
+  }
+
+  private func decodeImage(
+    _ data: Data,
+    maximumPixelSize: Int,
+    isFinal: Bool = true
+  ) -> UIImage? {
+    let source = CGImageSourceCreateIncremental(nil)
+    CGImageSourceUpdateData(source, data as CFData, isFinal)
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+      kCGImageSourceShouldCacheImmediately: true,
+    ]
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+      return nil
+    }
+    return UIImage(cgImage: image)
   }
 
   private func beginForegroundOperation(named name: String) async throws {
@@ -529,9 +838,11 @@ extension WiredCameraImportService: ICDeviceBrowserDelegate {
 
   func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
     if let camera = device as? ICCameraDevice, deviceID(for: camera) == activeCamera.map(deviceID(for:)) {
+      pendingCatalogFinalization?.cancel()
+      pendingCatalogFinalization = nil
       activeCamera = nil
       filesByID.removeAll()
-      delegate?.wiredCameraImportService(self, didUpdateItems: [])
+      delegate?.wiredCameraImportService(self, didUpdateItems: [], isCompleteCatalog: false)
     }
     publishDevices()
   }
@@ -542,23 +853,29 @@ extension WiredCameraImportService: ICCameraDeviceDelegate {
 
   func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
     guard let camera = device as? ICCameraDevice, error == nil else { return }
-    refreshItems(from: camera)
+    mergeFilesAndPublish(from: camera, source: "delegate-session-open")
+    scheduleCatalogFinalizationIfSystemCatalogIsComplete(camera)
   }
 
   func didRemove(_ device: ICDevice) {
     if let camera = device as? ICCameraDevice, deviceID(for: camera) == activeCamera.map(deviceID(for:)) {
+      pendingCatalogFinalization?.cancel()
+      pendingCatalogFinalization = nil
       activeCamera = nil
       filesByID.removeAll()
-      delegate?.wiredCameraImportService(self, didUpdateItems: [])
+      delegate?.wiredCameraImportService(self, didUpdateItems: [], isCompleteCatalog: false)
     }
   }
 
   func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
-    refreshItems(from: device)
+    receivedCompleteCatalogSignal = true
+    isCompleteCatalog = false
+    mergeFilesAndPublish(from: device, source: "complete-signal", force: true)
+    scheduleCatalogFinalization()
   }
 
   func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
-    refreshItems(from: camera)
+    addFilesAndPublish(items, source: "did-add")
   }
 
   func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {
@@ -566,11 +883,14 @@ extension WiredCameraImportService: ICCameraDeviceDelegate {
       "\($0.name ?? "unknown")@0x\(String(format: "%08X", $0.ptpObjectHandle))"
     }.joined(separator: ",")
     logDelete("didRemove count=\(items.count) items=\(details)")
-    refreshItems(from: camera)
+    for file in items.compactMap({ $0 as? ICCameraFile }) {
+      filesByID.removeValue(forKey: itemID(for: file))
+    }
+    scheduleCatalogPublication(source: "did-remove", force: true)
   }
 
   func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {
-    refreshItems(from: camera)
+    replaceFilesAndPublish(from: camera, source: "did-rename", force: true)
   }
 
   func cameraDevice(_ camera: ICCameraDevice, didCompleteDeleteFilesWithError error: Error?) {

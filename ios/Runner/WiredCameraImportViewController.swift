@@ -1,12 +1,12 @@
 import Photos
 import UIKit
 
-final class WiredCameraImportViewController: UIViewController {
+final class WiredCameraImportViewController: UIViewController, UIGestureRecognizerDelegate {
   private let service = WiredCameraImportService()
-  private let cacheStore = WiredCameraImportCacheStore()
-  private let thumbnailCacheStore = WiredCameraThumbnailCacheStore()
   private var state = WiredCameraImportState()
   private var gallerySections: [WiredCameraImportDaySection] = []
+  private var displayedItemIDs: [String] = []
+  private var sortMode: NativeGallerySortMode = .newest
   private var autoImportAttemptedItemIDs: Set<String> = []
   private var currentImportTotal = 0
   private var activeDownloadProgress: (itemID: String, completedBytes: Int64, totalBytes: Int64)?
@@ -15,6 +15,16 @@ final class WiredCameraImportViewController: UIViewController {
   private var previousInteractivePopGestureEnabled: Bool?
   private var importTask: Task<Void, Never>?
   private var isDeleting = false
+  private let liveActivityController = CameraSessionLiveActivityController()
+  private let backgroundExecutionAuthority = CameraSessionUIKitExecutionAuthority()
+  private var importActivitySessionID: UUID?
+  private var completedImportBytes: Int64 = 0
+  private var totalImportBytes: Int64 = 0
+  private var backgroundExecutionExpired = false
+  private var lifecycleObserverTokens: [NSObjectProtocol] = []
+  private var dragSelectionMode: NativeGalleryDragSelectionMode?
+  private var dragSelectionStartItemID: String?
+  private var dragSelectionLastEndItemID: String?
   private var needsContentsAuthorization = false
   private var currentColumnCount: Int = {
     let stored = UserDefaults.standard.integer(forKey: "camtransfer.wiredGalleryColumnCount")
@@ -28,10 +38,14 @@ final class WiredCameraImportViewController: UIViewController {
   private let statusLabel = UILabel()
   private let deviceLabel = UILabel()
   private let permissionButton = UIButton(type: .system)
+  private var permissionButtonTopConstraint: NSLayoutConstraint?
+  private var permissionButtonHeightConstraint: NSLayoutConstraint?
+  private var dateChipsTopConstraint: NSLayoutConstraint?
   private let selectAllButton = UIButton(type: .system)
   private let dateChips = NativeChipBarControl()
   private let formatChips = NativeChipBarControl()
   private let statusChips = NativeChipBarControl()
+  private let sortChips = NativeChipBarControl()
   private let collectionView: UICollectionView = {
     let layout = UICollectionViewFlowLayout()
     layout.minimumInteritemSpacing = 8
@@ -47,7 +61,30 @@ final class WiredCameraImportViewController: UIViewController {
   private let deleteButton = UIButton(type: .system)
   private let importButton = UIButton(type: .system)
   private let activityIndicator = UIActivityIndicatorView(style: .medium)
+  private let loadingOverlay = UIView()
+  private let loadingCard = UIView()
+  private let loadingSpinner = UIActivityIndicatorView(style: .large)
+  private let loadingLabel = UILabel()
   private let refreshControl = UIRefreshControl()
+  private lazy var zoomOutButton = UIBarButtonItem(
+    image: UIImage(systemName: "minus.magnifyingglass"),
+    style: .plain,
+    target: self,
+    action: #selector(zoomOutTapped)
+  )
+  private lazy var zoomInButton = UIBarButtonItem(
+    image: UIImage(systemName: "plus.magnifyingglass"),
+    style: .plain,
+    target: self,
+    action: #selector(zoomInTapped)
+  )
+  private lazy var dragSelectionGesture: UIPanGestureRecognizer = {
+    let gesture = UIPanGestureRecognizer(target: self, action: #selector(handleGridDragSelection(_:)))
+    gesture.maximumNumberOfTouches = 1
+    gesture.cancelsTouchesInView = false
+    gesture.delegate = self
+    return gesture
+  }()
 
   override var preferredStatusBarStyle: UIStatusBarStyle { .darkContent }
 
@@ -63,10 +100,25 @@ final class WiredCameraImportViewController: UIViewController {
       target: self,
       action: #selector(disconnectTapped)
     )
+    zoomOutButton.accessibilityLabel = "缩小照片网格"
+    zoomInButton.accessibilityLabel = "放大照片网格"
+    navigationItem.rightBarButtonItems = [
+      UIBarButtonItem(title: "试用 / 购买", style: .plain, target: self, action: #selector(purchaseAccessTapped)),
+      zoomInButton, zoomOutButton
+    ]
     service.delegate = self
     service.downloadProgressHandler = { [weak self] itemID, completedBytes, totalBytes in
-      self?.activeDownloadProgress = (itemID, completedBytes, totalBytes)
-      self?.render()
+      guard let self else { return }
+      self.activeDownloadProgress = (itemID, completedBytes, totalBytes)
+      self.refreshImportProgressChrome(reason: "usb-download-progress")
+    }
+    configureLifecycleObservers()
+    backgroundExecutionAuthority.onExpired = { [weak self] in
+      guard let self, self.state.isImporting else { return }
+      self.backgroundExecutionExpired = true
+      self.importTask?.cancel()
+      self.liveActivityController.end(reason: "usb-background-execution-expired")
+      self.statusLabel.text = "后台时间已结束，请回到 App 继续"
     }
     configureViews()
     layoutViews()
@@ -76,6 +128,7 @@ final class WiredCameraImportViewController: UIViewController {
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
+    CamTransferProAccessController.shared.startTrialIfNeeded(for: .wired)
     previousInteractivePopGestureEnabled = navigationController?.interactivePopGestureRecognizer?.isEnabled
     updateNavigationLock()
   }
@@ -89,6 +142,11 @@ final class WiredCameraImportViewController: UIViewController {
 
   deinit {
     importTask?.cancel()
+    lifecycleObserverTokens.forEach(NotificationCenter.default.removeObserver)
+    Task { @MainActor [backgroundExecutionAuthority, liveActivityController] in
+      backgroundExecutionAuthority.release(reason: "usb-gallery-deinit")
+      liveActivityController.end(reason: "usb-gallery-deinit")
+    }
     proofingServer?.stop()
     service.stop()
   }
@@ -135,16 +193,23 @@ final class WiredCameraImportViewController: UIViewController {
       .init(id: "imported", title: "已导入"),
       .init(id: "proofingFavorite", title: "客户收藏"),
     ], selectedID: "all")
-    [dateChips, formatChips, statusChips].forEach {
+    sortChips.configure(items: [
+      .init(id: "newest", title: NativeGalleryChromeCopy.sortOptionTitles[0]),
+      .init(id: "oldest", title: NativeGalleryChromeCopy.sortOptionTitles[1]),
+      .init(id: "notDownloaded", title: NativeGalleryChromeCopy.sortOptionTitles[2]),
+    ], selectedID: "newest")
+    [dateChips, formatChips, statusChips, sortChips].forEach {
       $0.useCompactStyle = true
       $0.onSelected = { [weak self] _ in self?.chipFilterChanged() }
     }
 
     collectionView.dataSource = self
     collectionView.delegate = self
+    collectionView.prefetchDataSource = self
     refreshControl.addTarget(self, action: #selector(refreshTapped), for: .valueChanged)
     collectionView.refreshControl = refreshControl
     collectionView.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(handleGridPinch(_:))))
+    collectionView.addGestureRecognizer(dragSelectionGesture)
     collectionView.register(WiredCameraImportGridCell.self, forCellWithReuseIdentifier: WiredCameraImportGridCell.reuseID)
     collectionView.register(
       WiredCameraImportSectionHeaderView.self,
@@ -183,23 +248,50 @@ final class WiredCameraImportViewController: UIViewController {
     deleteConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
     deleteButton.configuration = deleteConfig
     deleteButton.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
+
+    loadingOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.16)
+    loadingOverlay.isHidden = true
+    loadingCard.backgroundColor = NativeLuxuryTheme.cardBackground
+    loadingCard.layer.cornerRadius = 8
+    loadingCard.layer.shadowColor = UIColor.black.cgColor
+    loadingCard.layer.shadowOpacity = 0.12
+    loadingCard.layer.shadowRadius = 14
+    loadingCard.layer.shadowOffset = CGSize(width: 0, height: 5)
+    loadingLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+    loadingLabel.textColor = NativeLuxuryTheme.ink
+    loadingLabel.text = "正在读取相机照片…"
+    loadingLabel.textAlignment = .center
   }
 
   private func layoutViews() {
-    [headerView, collectionView, bottomImportBar, activityIndicator].forEach {
+    [headerView, collectionView, bottomImportBar, activityIndicator, loadingOverlay].forEach {
       $0.translatesAutoresizingMaskIntoConstraints = false
       view.addSubview($0)
     }
 
-    [statusLabel, deviceLabel, permissionButton, dateChips, formatChips, statusChips].forEach {
+    [statusLabel, deviceLabel, permissionButton, dateChips, formatChips, statusChips, sortChips].forEach {
       $0.translatesAutoresizingMaskIntoConstraints = false
       headerView.addSubview($0)
     }
+
+    loadingCard.translatesAutoresizingMaskIntoConstraints = false
+    loadingSpinner.translatesAutoresizingMaskIntoConstraints = false
+    loadingLabel.translatesAutoresizingMaskIntoConstraints = false
+    loadingOverlay.addSubview(loadingCard)
+    loadingCard.addSubview(loadingSpinner)
+    loadingCard.addSubview(loadingLabel)
 
     [selectAllButton, bottomImportLabel, deleteButton, importButton].forEach {
       $0.translatesAutoresizingMaskIntoConstraints = false
       bottomImportBar.addSubview($0)
     }
+
+    let permissionButtonTopConstraint = permissionButton.topAnchor.constraint(equalTo: deviceLabel.bottomAnchor)
+    let permissionButtonHeightConstraint = permissionButton.heightAnchor.constraint(equalToConstant: 0)
+    let dateChipsTopConstraint = dateChips.topAnchor.constraint(equalTo: permissionButton.bottomAnchor)
+    self.permissionButtonTopConstraint = permissionButtonTopConstraint
+    self.permissionButtonHeightConstraint = permissionButtonHeightConstraint
+    self.dateChipsTopConstraint = dateChipsTopConstraint
 
     NSLayoutConstraint.activate([
       headerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
@@ -214,10 +306,11 @@ final class WiredCameraImportViewController: UIViewController {
       deviceLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
       deviceLabel.trailingAnchor.constraint(equalTo: statusLabel.trailingAnchor),
 
-      permissionButton.topAnchor.constraint(equalTo: deviceLabel.bottomAnchor, constant: 10),
+      permissionButtonTopConstraint,
       permissionButton.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
+      permissionButtonHeightConstraint,
 
-      dateChips.topAnchor.constraint(equalTo: permissionButton.bottomAnchor, constant: 10),
+      dateChipsTopConstraint,
       dateChips.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
       dateChips.trailingAnchor.constraint(equalTo: statusLabel.trailingAnchor),
 
@@ -228,7 +321,11 @@ final class WiredCameraImportViewController: UIViewController {
       statusChips.topAnchor.constraint(equalTo: formatChips.bottomAnchor, constant: 8),
       statusChips.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
       statusChips.trailingAnchor.constraint(equalTo: statusLabel.trailingAnchor),
-      statusChips.bottomAnchor.constraint(equalTo: headerView.bottomAnchor, constant: -8),
+
+      sortChips.topAnchor.constraint(equalTo: statusChips.bottomAnchor, constant: 8),
+      sortChips.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
+      sortChips.trailingAnchor.constraint(equalTo: statusLabel.trailingAnchor),
+      sortChips.bottomAnchor.constraint(equalTo: headerView.bottomAnchor, constant: -8),
 
       collectionView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 6),
       collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -259,16 +356,36 @@ final class WiredCameraImportViewController: UIViewController {
 
       activityIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
       activityIndicator.centerYAnchor.constraint(equalTo: collectionView.centerYAnchor),
+
+      loadingOverlay.topAnchor.constraint(equalTo: collectionView.topAnchor),
+      loadingOverlay.leadingAnchor.constraint(equalTo: collectionView.leadingAnchor),
+      loadingOverlay.trailingAnchor.constraint(equalTo: collectionView.trailingAnchor),
+      loadingOverlay.bottomAnchor.constraint(equalTo: collectionView.bottomAnchor),
+
+      loadingCard.centerXAnchor.constraint(equalTo: loadingOverlay.centerXAnchor),
+      loadingCard.centerYAnchor.constraint(equalTo: loadingOverlay.centerYAnchor, constant: -24),
+      loadingCard.widthAnchor.constraint(equalToConstant: 210),
+      loadingCard.heightAnchor.constraint(equalToConstant: 104),
+
+      loadingSpinner.topAnchor.constraint(equalTo: loadingCard.topAnchor, constant: 16),
+      loadingSpinner.centerXAnchor.constraint(equalTo: loadingCard.centerXAnchor),
+      loadingLabel.topAnchor.constraint(equalTo: loadingSpinner.bottomAnchor, constant: 8),
+      loadingLabel.leadingAnchor.constraint(equalTo: loadingCard.leadingAnchor, constant: 12),
+      loadingLabel.trailingAnchor.constraint(equalTo: loadingCard.trailingAnchor, constant: -12),
     ])
   }
 
   private func render() {
-    let selectedCount = state.selectedImportableItems.count
+    let selectedItems = state.items.filter {
+      state.selectedItemIDs.contains($0.id) && $0.isImportable
+    }
+    let selectedCount = selectedItems.count
+    let selectedImportableCount = state.selectedImportableItems.count
     let proofingFavoriteCount = state.proofingFavoriteItemIDs.count
-    let importableCount = state.importableItems.count
-    let filteredItems = state.filteredItems()
+    let filteredItems = visibleItems()
     let filteredImportableCount = filteredItems.filter(\.isImportable).count
     gallerySections = WiredCameraImportSectionPolicy.sections(from: filteredItems)
+    displayedItemIDs = filteredItems.map(\.id)
 
     if state.isImporting {
       if let progress = activeDownloadProgress, progress.totalBytes > 0 {
@@ -277,21 +394,18 @@ final class WiredCameraImportViewController: UIViewController {
       } else {
         statusLabel.text = "正在导入 \(state.importedCount + 1)/\(max(currentImportTotal, 1))，请保持相机连接"
       }
-    } else if state.isLoadingItems {
-      statusLabel.text = state.items.isEmpty ? "正在读取相机目录" : "正在刷新相机目录 · 已先显示缓存"
     } else if let errorMessage = state.errorMessage {
       statusLabel.text = errorMessage
     } else if state.devices.isEmpty {
       statusLabel.text = "请用数据线连接相机，并在相机上选择 USB / PC 连接或照片传输模式"
-    } else if !state.isLiveCatalogReady && !state.items.isEmpty {
-      statusLabel.text = "正在读取相机实时目录 · 当前显示缓存，目录完成后才能导入"
-    } else if state.items.isEmpty {
+    } else if state.items.isEmpty && !state.isLoadingItems {
       statusLabel.text = "已发现相机，等待照片目录返回"
+    } else if state.isLoadingItems {
+      statusLabel.text = "已加载 \(state.items.count) 张照片"
     } else {
-      let filterApplied = state.filterState != WiredCameraImportFilterState()
-      let countText = filterApplied ? "\(filteredItems.count) / \(state.items.count) 个文件" : "\(state.items.count) 个文件"
-      statusLabel.text = "\(countText) · 可导入 \(importableCount) 个 · 已导入 \(state.importedItemIDs.count) · 客户收藏 \(proofingFavoriteCount) · 已选 \(selectedCount)"
+      statusLabel.text = "共 \(state.items.count) 张照片"
     }
+    statusLabel.isHidden = statusLabel.text?.isEmpty != false
 
     if let device = state.selectedDevice {
       deviceLabel.text = "\(device.name) · \(device.transportName)"
@@ -299,9 +413,21 @@ final class WiredCameraImportViewController: UIViewController {
       deviceLabel.text = "未发现有线相机"
     }
 
-    activityIndicator.isHidden = !state.isLoadingItems && !state.isImporting && !isDeleting
-    state.isLoadingItems || state.isImporting || isDeleting ? activityIndicator.startAnimating() : activityIndicator.stopAnimating()
+    activityIndicator.isHidden = !state.isImporting && !isDeleting
+    state.isImporting || isDeleting ? activityIndicator.startAnimating() : activityIndicator.stopAnimating()
+    let showsLoadingOverlay = WiredCameraLoadingPresentationPolicy.showsBlockingOverlay(
+      isLoading: state.isLoadingItems,
+      itemCount: state.items.count
+    )
+    loadingOverlay.isHidden = !showsLoadingOverlay
+    showsLoadingOverlay ? loadingSpinner.startAnimating() : loadingSpinner.stopAnimating()
     permissionButton.isHidden = !needsContentsAuthorization
+    let headerLayout = WiredCameraImportHeaderLayoutPolicy.metrics(
+      needsAuthorization: needsContentsAuthorization
+    )
+    permissionButtonTopConstraint?.constant = headerLayout.permissionTopSpacing
+    permissionButtonHeightConstraint?.constant = headerLayout.permissionButtonHeight
+    dateChipsTopConstraint?.constant = headerLayout.filterTopSpacing
     let filteredIDs = Set(filteredItems.filter(\.isImportable).map(\.id))
     let allFilteredSelected = !filteredIDs.isEmpty && filteredIDs.isSubset(of: state.selectedItemIDs)
     var selectAllConfig = selectAllButton.configuration
@@ -309,14 +435,16 @@ final class WiredCameraImportViewController: UIViewController {
     selectAllButton.configuration = selectAllConfig
     selectAllButton.accessibilityLabel = allFilteredSelected ? "取消全选" : "全选当前筛选"
     selectAllButton.isEnabled = filteredImportableCount > 0 && !state.isImporting && !isDeleting
-    importButton.isEnabled = selectedCount > 0 && !state.isImporting && !isDeleting
+    importButton.isEnabled = selectedImportableCount > 0 && !state.isImporting && !isDeleting
     importButton.alpha = importButton.isEnabled ? 1 : 0.55
-    let deletableItem = WiredCameraDeletePolicy.selectedItem(from: state, isDeleting: isDeleting)
-    deleteButton.isHidden = selectedCount != 1
-    deleteButton.isEnabled = deletableItem != nil
+    let deletableItems = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
+    deleteButton.isHidden = selectedCount == 0
+    deleteButton.isEnabled = !deletableItems.isEmpty
     deleteButton.alpha = deleteButton.isEnabled ? 1 : 0.55
     collectionView.isUserInteractionEnabled = !isDeleting
-    updateImportButtonTitle(selectedCount: selectedCount)
+    zoomOutButton.isEnabled = currentColumnCount < NativeGalleryGridLayoutPolicy.maxColumnCount && !isDeleting
+    zoomInButton.isEnabled = currentColumnCount > NativeGalleryGridLayoutPolicy.minColumnCount && !isDeleting
+    updateImportButtonTitle(selectedCount: selectedImportableCount)
     bottomImportBar.isHidden = selectedCount == 0
     bottomImportLabel.text = "已选 \(selectedCount) 个文件"
     proofingSheet?.updateSelectedCount(proofingFavoriteCount)
@@ -347,6 +475,7 @@ final class WiredCameraImportViewController: UIViewController {
       guard let self else { return }
       self.importTask?.cancel()
       self.state.isImporting = false
+      self.stopImportActivity(reason: "usb-user-disconnect")
       self.service.stop()
       self.leaveImportScreen()
     })
@@ -367,11 +496,20 @@ final class WiredCameraImportViewController: UIViewController {
     state.errorMessage = nil
     state.isLoadingItems = state.selectedDeviceID != nil
     render()
+    service.retryFailedThumbnails()
     service.start()
     if let selectedDeviceID = state.selectedDeviceID {
       service.openDevice(id: selectedDeviceID)
     }
     refreshControl.endRefreshing()
+  }
+
+  @objc private func zoomOutTapped() {
+    changeGridColumnCount(by: 1)
+  }
+
+  @objc private func zoomInTapped() {
+    changeGridColumnCount(by: -1)
   }
 
   @objc private func permissionTapped() {
@@ -380,8 +518,9 @@ final class WiredCameraImportViewController: UIViewController {
   }
 
   @objc private func selectAllTapped() {
+    let previousSelection = state.selectedItemIDs
     state.toggleAllFilteredImportable()
-    render()
+    refreshSelectionChrome(changedItemIDs: previousSelection.symmetricDifference(state.selectedItemIDs))
   }
 
   @objc private func chipFilterChanged() {
@@ -398,6 +537,14 @@ final class WiredCameraImportViewController: UIViewController {
       format: wiredFormatFilter(for: formatChips.selectedID),
       importedStatus: wiredStatusFilter(for: statusChips.selectedID)
     )
+    switch sortChips.selectedID {
+    case "oldest":
+      sortMode = .oldest
+    case "notDownloaded":
+      sortMode = .notDownloaded
+    default:
+      sortMode = .newest
+    }
     render()
     requestThumbnailsForVisibleItems()
   }
@@ -415,36 +562,59 @@ final class WiredCameraImportViewController: UIViewController {
     }
   }
 
+  @objc private func purchaseAccessTapped() {
+    presentCamTransferPaywall(connection: .wired)
+  }
+
   @objc private func importTapped() {
     importItems(state.selectedImportableItems, completionPrefix: "导入完成")
   }
 
   @objc private func deleteTapped() {
-    guard let item = WiredCameraDeletePolicy.selectedItem(from: state, isDeleting: isDeleting) else { return }
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
+    let items = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
+    guard !items.isEmpty else { return }
     let alert = UIAlertController(
-      title: "从相机删除这张照片？",
-      message: "\(item.name) · \(item.fileSizeText)\n\n只删除相机存储卡中的文件，不删除已经导入手机的副本。请只选择刚刚新拍、可以丢弃的测试照片。",
+      title: WiredCameraDeleteCopy.confirmationTitle(for: items),
+      message: WiredCameraDeleteCopy.confirmationMessage(
+        for: items,
+        importedItemIDs: state.importedItemIDs
+      ),
       preferredStyle: .alert
     )
     alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-    alert.addAction(UIAlertAction(title: "删除相机照片", style: .destructive) { [weak self] _ in
-      self?.performDelete(item)
+    let actionTitle = items.count == 1 ? "删除相机照片" : "删除 \(items.count) 个文件"
+    alert.addAction(UIAlertAction(title: actionTitle, style: .destructive) { [weak self] _ in
+      self?.performDelete(items)
     })
     present(alert, animated: true)
   }
 
-  private func performDelete(_ item: WiredCameraImportItem) {
-    guard WiredCameraDeletePolicy.selectedItem(from: state, isDeleting: isDeleting)?.id == item.id else { return }
+  private func performDelete(_ items: [WiredCameraImportItem]) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
+    let currentItems = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
+    guard currentItems.map(\.id) == items.map(\.id) else { return }
     isDeleting = true
-    state.errorMessage = "正在请求相机删除 \(item.name)"
+    state.errorMessage = items.count == 1
+      ? "正在请求相机删除 \(items[0].name)"
+      : "正在请求相机删除 \(items.count) 个文件"
     render()
 
-    service.deleteFile(for: item.id) { [weak self] result in
+    service.deleteFiles(for: items.map(\.id)) { [weak self] result in
       guard let self else { return }
       self.isDeleting = false
       switch result {
-      case .success:
-        self.state.errorMessage = "相机报告删除成功：\(item.name)"
+      case .success(let deleteResult):
+        self.state.selectedItemIDs.subtract(deleteResult.successfulItemIDs)
+        self.state.errorMessage = WiredCameraDeleteCopy.completionMessage(for: deleteResult)
       case .failure(let error):
         self.state.errorMessage = "删除失败：\(error.localizedDescription)"
       }
@@ -457,12 +627,26 @@ final class WiredCameraImportViewController: UIViewController {
   }
 
   private func importItems(_ items: [WiredCameraImportItem], completionPrefix: String) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
     guard !items.isEmpty, !state.isImporting else { return }
 
     state.isImporting = true
     state.importedCount = 0
     currentImportTotal = items.count
     activeDownloadProgress = nil
+    completedImportBytes = 0
+    let knownTotalBytes = items.reduce(into: Int64(0)) { total, item in
+      total += max(item.fileSize, 0)
+    }
+    totalImportBytes = items.allSatisfy { $0.fileSize > 0 } ? knownTotalBytes : 0
+    backgroundExecutionExpired = false
+    importActivitySessionID = UUID()
+    _ = backgroundExecutionAuthority.acquire(reason: "wired-camera-import")
+    publishImportActivity(reason: "usb-import-started")
     render()
 
     importTask?.cancel()
@@ -473,7 +657,7 @@ final class WiredCameraImportViewController: UIViewController {
           try Task.checkCancellation()
           await MainActor.run {
             self.activeDownloadProgress = nil
-            self.render()
+            self.refreshImportProgressChrome(reason: "usb-import-next-item")
           }
           let file = try await self.service.downloadFile(for: item.id)
           try Task.checkCancellation()
@@ -481,40 +665,114 @@ final class WiredCameraImportViewController: UIViewController {
           try Task.checkCancellation()
           await MainActor.run {
             self.state.importedCount += 1
+            self.completedImportBytes += max(item.fileSize, 0)
             self.activeDownloadProgress = nil
             self.state.markImported(itemID: item.id)
             if let deviceID = self.state.selectedDeviceID {
               WiredCameraImportHistoryStore.markImported(itemID: item.id, for: deviceID)
             }
-            self.saveCacheSnapshot()
             self.render()
           }
         }
         await MainActor.run {
           self.state.isImporting = false
-          self.currentImportTotal = 0
-          self.activeDownloadProgress = nil
           self.state.errorMessage = "\(completionPrefix)：已保存 \(self.state.importedCount) 个文件"
+          self.stopImportActivity(reason: "usb-import-completed")
           self.render()
           self.attemptAutoImportIfNeeded()
         }
       } catch {
+        let taskWasCancelled = Task.isCancelled || error is CancellationError
         await MainActor.run {
-          guard !Task.isCancelled else { return }
           self.state.isImporting = false
-          self.currentImportTotal = 0
-          self.activeDownloadProgress = nil
           let message = "CamTransferWired import failed error=\(error)"
           print(message)
           CameraVendorFileLogger.log(message)
-          self.state.errorMessage = "导入失败：\(error.localizedDescription)"
+          if self.backgroundExecutionExpired {
+            self.state.errorMessage = "后台时间已结束，请回到 App 继续"
+          } else if taskWasCancelled {
+            self.state.errorMessage = "导入已停止"
+          } else {
+            self.state.errorMessage = "导入失败：\(error.localizedDescription)"
+          }
+          self.stopImportActivity(reason: self.backgroundExecutionExpired ? "usb-background-expired" : "usb-import-failed")
           self.render()
         }
       }
     }
   }
 
+  private func configureLifecycleObservers() {
+    lifecycleObserverTokens = [
+      NotificationCenter.default.addObserver(
+        forName: UIApplication.didEnterBackgroundNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        guard self?.state.isImporting == true else { return }
+        self?.liveActivityController.updateBackground(reason: "usb-application-background")
+      },
+      NotificationCenter.default.addObserver(
+        forName: UIApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        guard self?.state.isImporting == true else { return }
+        self?.liveActivityController.updateForeground(reason: "usb-application-active")
+      },
+    ]
+  }
+
+  private func refreshImportProgressChrome(reason: String) {
+    guard state.isImporting else { return }
+    if let progress = activeDownloadProgress, progress.totalBytes > 0 {
+      let percent = Int((Double(progress.completedBytes) / Double(progress.totalBytes) * 100).rounded())
+      statusLabel.text = "正在导入 \(state.importedCount + 1)/\(max(currentImportTotal, 1)) · \(percent)% · 请保持相机连接"
+    } else {
+      statusLabel.text = "正在导入 \(state.importedCount + 1)/\(max(currentImportTotal, 1))，请保持相机连接"
+    }
+    let currentBytes = activeDownloadProgress.map { min(max($0.completedBytes, 0), max($0.totalBytes, 0)) } ?? 0
+    liveActivityController.updateDownloadProgress(
+      completedCount: state.importedCount,
+      totalCount: currentImportTotal,
+      completedBytes: min(completedImportBytes + currentBytes, totalImportBytes),
+      totalBytes: totalImportBytes,
+      reason: reason
+    )
+  }
+
+  private func publishImportActivity(reason: String) {
+    guard state.isImporting,
+          let sessionID = importActivitySessionID else { return }
+    let currentBytes = activeDownloadProgress.map { min(max($0.completedBytes, 0), max($0.totalBytes, 0)) } ?? 0
+    let snapshot = WiredCameraImportActivityPolicy.snapshot(
+      sessionID: sessionID,
+      cameraName: state.selectedDevice?.name ?? "相机",
+      galleryItemCount: state.items.count,
+      completedCount: state.importedCount,
+      totalCount: currentImportTotal,
+      completedBytes: min(completedImportBytes + currentBytes, totalImportBytes),
+      totalBytes: totalImportBytes,
+      isBackground: UIApplication.shared.applicationState == .background
+    )
+    liveActivityController.publish(snapshot, reason: reason)
+  }
+
+  private func stopImportActivity(reason: String) {
+    backgroundExecutionAuthority.release(reason: reason)
+    if let sessionID = importActivitySessionID {
+      liveActivityController.end(sessionID: sessionID, reason: reason)
+    }
+    importActivitySessionID = nil
+    currentImportTotal = 0
+    activeDownloadProgress = nil
+    completedImportBytes = 0
+    totalImportBytes = 0
+    backgroundExecutionExpired = false
+  }
+
   private func attemptAutoImportIfNeeded() {
+    guard CamTransferProAccessController.shared.canModify(.wired) else { return }
     guard state.isLiveCatalogReady, !state.isImporting else { return }
     let items = WiredCameraAutoImportPolicy.itemsToImport(from: state)
       .filter { !autoImportAttemptedItemIDs.contains($0.id) }
@@ -524,7 +782,11 @@ final class WiredCameraImportViewController: UIViewController {
   }
 
   private func visibleItems() -> [WiredCameraImportItem] {
-    state.filteredItems()
+    WiredCameraImportSortPolicy.sorted(
+      state.filteredItems(),
+      mode: sortMode,
+      importedItemIDs: state.importedItemIDs
+    )
   }
 
   private func startLocalProofingSession() {
@@ -784,52 +1046,40 @@ final class WiredCameraImportViewController: UIViewController {
     importButton.configuration = config
   }
 
-  private func loadCachedContent(for device: WiredCameraImportDevice) {
-    if let snapshot = try? cacheStore.load(deviceID: device.id) {
-      state.applyCache(snapshot)
-    }
-    state.importedItemIDs.formUnion(WiredCameraImportHistoryStore.importedItemIDs(for: device.id))
-    mergeCachedThumbnailsForSelectedDevice()
-  }
-
-  private func mergeCachedThumbnailsForSelectedDevice() {
-    guard let deviceID = state.selectedDeviceID else { return }
-    for index in state.items.indices where state.items[index].thumbnail == nil {
-      state.items[index].thumbnail = thumbnailCacheStore.loadThumbnail(deviceID: deviceID, itemID: state.items[index].id)
-    }
-  }
-
-  private func saveCacheSnapshot() {
-    guard let device = state.selectedDevice else { return }
-    let snapshot = WiredCameraImportCacheSnapshot(
-      device: device,
-      items: state.items,
-      importedItemIDs: state.importedItemIDs,
-      cachedAt: Date()
-    )
-    try? cacheStore.save(snapshot)
-  }
-
   private func requestThumbnailsForVisibleItems() {
     guard state.isLiveCatalogReady else { return }
-    let items = visibleItems()
-    let orderedIDs = items.map(\.id)
     let visibleIDs = collectionView.indexPathsForVisibleItems
       .sorted()
       .compactMap { item(at: $0)?.id }
-    let initialWindow = Array(items.prefix(max(currentColumnCount * 3, 1)).map(\.id))
+    let initialWindow = Array(displayedItemIDs.prefix(max(currentColumnCount * 3, 1)))
     let priorityIDs = WiredCameraThumbnailRequestWindowPolicy.itemIDsToRequest(
-      orderedItemIDs: orderedIDs,
+      orderedItemIDs: displayedItemIDs,
       visibleItemIDs: visibleIDs.isEmpty ? initialWindow : visibleIDs,
       columnCount: currentColumnCount
     )
-    let missingThumbnailIDs = Set(items.filter { $0.thumbnail == nil }.map(\.id))
-    service.requestThumbnails(in: priorityIDs.filter { missingThumbnailIDs.contains($0) })
+    service.requestThumbnails(in: priorityIDs)
   }
 
   @objc private func handleGridPinch(_ pinch: UIPinchGestureRecognizer) {
     guard pinch.state == .changed else { return }
     if pinch.scale > 1.45 {
+      if currentColumnCount == NativeGalleryGridLayoutPolicy.minColumnCount,
+         presentedViewController == nil {
+        let location = pinch.location(in: collectionView)
+        let indexPath = collectionView.indexPathForItem(at: location) ?? collectionView.indexPathsForVisibleItems
+          .min(by: {
+            abs(collectionView.layoutAttributesForItem(at: $0)?.center.y ?? 0 - location.y) <
+              abs(collectionView.layoutAttributesForItem(at: $1)?.center.y ?? 0 - location.y)
+          })
+        if let indexPath,
+           let item = item(at: indexPath),
+           let flatIndex = visibleItems().firstIndex(where: { $0.id == item.id }) {
+          pinch.isEnabled = false
+          pinch.isEnabled = true
+          presentPreview(startingAt: flatIndex)
+          return
+        }
+      }
       changeGridColumnCount(by: -1)
       pinch.scale = 1
     } else if pinch.scale < 0.7 {
@@ -838,12 +1088,182 @@ final class WiredCameraImportViewController: UIViewController {
     }
   }
 
+  @objc private func handleGridDragSelection(_ gesture: UIPanGestureRecognizer) {
+    let location = gesture.location(in: collectionView)
+    switch gesture.state {
+    case .began:
+      guard canUseDragSelection,
+            let indexPath = collectionView.indexPathForItem(at: location),
+            let item = item(at: indexPath),
+            item.isImportable else {
+        resetDragSelection()
+        return
+      }
+      dragSelectionMode = nil
+      dragSelectionStartItemID = item.id
+      dragSelectionLastEndItemID = nil
+    case .changed:
+      guard canUseDragSelection, let startItemID = dragSelectionStartItemID else { return }
+      if dragSelectionMode == nil {
+        let translation = gesture.translation(in: collectionView)
+        guard NativeGalleryDragSelectionPolicy.shouldStartDragSelection(
+          deltaX: translation.x,
+          deltaY: translation.y,
+          touchSlop: 10,
+          selectionActive: !state.selectedItemIDs.isEmpty
+        ) else { return }
+        let endItem = collectionView.indexPathForItem(at: location).flatMap { item(at: $0) }
+        guard NativeGalleryDragSelectionPolicy.shouldCommitDragSelection(
+          startHandle: startItemID,
+          endHandle: endItem?.id,
+          canSelectEndHandle: endItem?.isImportable == true
+        ) else { return }
+        dragSelectionMode = NativeGalleryDragSelectionPolicy.mode(
+          startHandle: startItemID,
+          selectedHandles: state.selectedItemIDs
+        )
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      }
+
+      let scrollDelta = NativeGalleryDragSelectionPolicy.autoScrollDelta(
+        pointerY: location.y,
+        viewportStart: collectionView.contentOffset.y,
+        viewportEnd: collectionView.contentOffset.y + collectionView.bounds.height,
+        edgeSize: 72,
+        maxDelta: 34
+      )
+      if scrollDelta != 0 {
+        let minOffsetY = -collectionView.adjustedContentInset.top
+        let maxOffsetY = max(
+          minOffsetY,
+          collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
+        )
+        let targetOffsetY = min(max(collectionView.contentOffset.y + scrollDelta, minOffsetY), maxOffsetY)
+        collectionView.setContentOffset(
+          CGPoint(x: collectionView.contentOffset.x, y: targetOffsetY),
+          animated: false
+        )
+      }
+      guard let indexPath = collectionView.indexPathForItem(at: location) else { return }
+      applyDragSelection(at: indexPath)
+    case .ended, .cancelled, .failed:
+      resetDragSelection()
+    default:
+      break
+    }
+  }
+
+  private var canUseDragSelection: Bool {
+    state.isLiveCatalogReady && !state.isImporting && !isDeleting
+  }
+
+  private func applyDragSelection(at indexPath: IndexPath) {
+    guard let mode = dragSelectionMode,
+          let startItemID = dragSelectionStartItemID,
+          let endItem = item(at: indexPath),
+          endItem.isImportable,
+          dragSelectionLastEndItemID != endItem.id else { return }
+    dragSelectionLastEndItemID = endItem.id
+    let orderedItemIDs = gallerySections.flatMap { $0.items.map(\.id) }
+    let selectableItemIDs = Set(
+      gallerySections.flatMap { $0.items }.filter(\.isImportable).map(\.id)
+    )
+    let previousSelection = state.selectedItemIDs
+    let updatedSelection = NativeGalleryDragSelectionPolicy.updatedRangeSelection(
+      selectedHandles: previousSelection,
+      orderedHandles: orderedItemIDs,
+      startHandle: startItemID,
+      endHandle: endItem.id,
+      selectableHandles: selectableItemIDs,
+      mode: mode
+    )
+    guard updatedSelection != previousSelection else { return }
+    state.selectedItemIDs = updatedSelection
+    refreshSelectionChrome(changedItemIDs: previousSelection.symmetricDifference(updatedSelection))
+  }
+
+  private func resetDragSelection() {
+    dragSelectionMode = nil
+    dragSelectionStartItemID = nil
+    dragSelectionLastEndItemID = nil
+  }
+
+  func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    guard gestureRecognizer === dragSelectionGesture else { return true }
+    guard canUseDragSelection else { return false }
+    let location = dragSelectionGesture.location(in: collectionView)
+    guard let indexPath = collectionView.indexPathForItem(at: location),
+          item(at: indexPath)?.isImportable == true else { return false }
+    let velocity = dragSelectionGesture.velocity(in: collectionView)
+    return NativeGalleryDragSelectionPolicy.shouldStartDragSelection(
+      deltaX: velocity.x,
+      deltaY: velocity.y,
+      touchSlop: 10
+    )
+  }
+
+  private func refreshSelectionChrome(changedItemIDs: Set<String>) {
+    UIView.performWithoutAnimation {
+      for indexPath in collectionView.indexPathsForVisibleItems {
+        guard let item = item(at: indexPath),
+              changedItemIDs.contains(item.id),
+              let cell = collectionView.cellForItem(at: indexPath) as? WiredCameraImportGridCell else { continue }
+        cell.updateSelectionOnly(
+          isSelected: state.selectedItemIDs.contains(item.id),
+          isSelectionEnabled: canUseDragSelection && item.isImportable
+        )
+      }
+      refreshVisibleSectionHeaders()
+    }
+
+    let filteredItems = state.filteredItems()
+    let filteredIDs = Set(filteredItems.filter(\.isImportable).map(\.id))
+    let selectedCount = state.items.filter {
+      state.selectedItemIDs.contains($0.id) && $0.isImportable
+    }.count
+    let selectedImportableCount = state.selectedImportableItems.count
+    let allFilteredSelected = !filteredIDs.isEmpty && filteredIDs.isSubset(of: state.selectedItemIDs)
+    var selectAllConfig = selectAllButton.configuration
+    selectAllConfig?.image = UIImage(systemName: allFilteredSelected ? "checkmark.circle.fill" : "checkmark.circle")
+    selectAllButton.configuration = selectAllConfig
+    selectAllButton.accessibilityLabel = allFilteredSelected ? "取消全选" : "全选当前筛选"
+    importButton.isEnabled = selectedImportableCount > 0 && !state.isImporting && !isDeleting
+    importButton.alpha = importButton.isEnabled ? 1 : 0.55
+    let deletableItems = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
+    deleteButton.isHidden = selectedCount == 0
+    deleteButton.isEnabled = !deletableItems.isEmpty
+    deleteButton.alpha = deleteButton.isEnabled ? 1 : 0.55
+    updateImportButtonTitle(selectedCount: selectedImportableCount)
+    bottomImportBar.isHidden = selectedCount == 0
+    bottomImportLabel.text = "已选 \(selectedCount) 个文件"
+  }
+
+  private func refreshVisibleSectionHeaders() {
+    let indexPaths = collectionView.indexPathsForVisibleSupplementaryElements(
+      ofKind: UICollectionView.elementKindSectionHeader
+    )
+    for indexPath in indexPaths {
+      guard gallerySections.indices.contains(indexPath.section),
+            let header = collectionView.supplementaryView(
+              forElementKind: UICollectionView.elementKindSectionHeader,
+              at: indexPath
+            ) as? WiredCameraImportSectionHeaderView else { continue }
+      configureSectionHeader(header, at: indexPath)
+    }
+  }
+
   private func changeGridColumnCount(by delta: Int) {
     let next = NativeGalleryGridLayoutPolicy.clampedColumnCount(currentColumnCount + delta)
     guard next != currentColumnCount else { return }
     currentColumnCount = next
     UserDefaults.standard.set(next, forKey: "camtransfer.wiredGalleryColumnCount")
-    collectionView.collectionViewLayout.invalidateLayout()
+    zoomOutButton.isEnabled = next < NativeGalleryGridLayoutPolicy.maxColumnCount
+    zoomInButton.isEnabled = next > NativeGalleryGridLayoutPolicy.minColumnCount
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut]) {
+      self.collectionView.collectionViewLayout.invalidateLayout()
+      self.collectionView.layoutIfNeeded()
+    }
     requestThumbnailsForVisibleItems()
   }
 
@@ -865,6 +1285,28 @@ final class WiredCameraImportViewController: UIViewController {
     return gallerySections[indexPath.section].items[indexPath.item]
   }
 
+  private func configureSectionHeader(_ header: WiredCameraImportSectionHeaderView, at indexPath: IndexPath) {
+    guard gallerySections.indices.contains(indexPath.section) else { return }
+    let section = gallerySections[indexPath.section]
+    let selectableIDs = Set(section.items.filter(\.isImportable).map(\.id))
+    let allSelected = !selectableIDs.isEmpty && selectableIDs.isSubset(of: state.selectedItemIDs)
+    header.configure(
+      title: section.title,
+      selectionTitle: allSelected ? "取消" : "全选",
+      isSelectionEnabled: state.isLiveCatalogReady && !selectableIDs.isEmpty && !state.isImporting && !isDeleting
+    )
+    header.onSelectionTapped = { [weak self, weak header] in
+      guard let self, let header,
+            let currentIndexPath = self.collectionView.indexPath(forSupplementaryView: header),
+            self.gallerySections.indices.contains(currentIndexPath.section) else { return }
+      let previousSelection = self.state.selectedItemIDs
+      self.state.toggleSelection(for: self.gallerySections[currentIndexPath.section].items)
+      self.refreshSelectionChrome(
+        changedItemIDs: previousSelection.symmetricDifference(self.state.selectedItemIDs)
+      )
+    }
+  }
+
   private func presentPreview(startingAt index: Int) {
     guard WiredCameraImportNavigationPolicy.canOpenPreview(isImporting: state.isImporting) else {
       state.errorMessage = "正在导入，请先保持在照片筛选页面"
@@ -881,7 +1323,7 @@ final class WiredCameraImportViewController: UIViewController {
       },
       canImport: { [weak self] item in
         guard let self else { return false }
-        return self.state.isLiveCatalogReady && !self.state.isImporting && item.isImportable && !self.state.importedItemIDs.contains(item.id)
+        return self.state.isLiveCatalogReady && !self.state.isImporting && item.isImportable
       },
       previewProvider: { [weak self] item in
         guard let self else {
@@ -895,6 +1337,12 @@ final class WiredCameraImportViewController: UIViewController {
       },
       onImport: { [weak self] item in
         guard let self else { return }
+        guard CamTransferProAccessController.shared.canModify(.wired) else {
+          self.dismiss(animated: true) {
+            self.presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+          }
+          return
+        }
         self.importItems([item], completionPrefix: "单张导入完成")
         self.dismiss(animated: true)
       }
@@ -918,8 +1366,8 @@ extension WiredCameraImportViewController: WiredCameraImportServiceDelegate {
   func wiredCameraImportServiceDidUpdateDevices(_ service: WiredCameraImportService, devices: [WiredCameraImportDevice]) {
     let previousDeviceID = state.selectedDeviceID
     state.replaceDevices(devices)
-    if previousDeviceID != state.selectedDeviceID, let device = state.selectedDevice {
-      loadCachedContent(for: device)
+    if previousDeviceID != state.selectedDeviceID, let deviceID = state.selectedDeviceID {
+      state.importedItemIDs.formUnion(WiredCameraImportHistoryStore.importedItemIDs(for: deviceID))
     }
     render()
     if previousDeviceID != state.selectedDeviceID, let selectedDeviceID = state.selectedDeviceID {
@@ -935,15 +1383,17 @@ extension WiredCameraImportViewController: WiredCameraImportServiceDelegate {
     render()
   }
 
-  func wiredCameraImportService(_ service: WiredCameraImportService, didUpdateItems items: [WiredCameraImportItem]) {
-    state.isLoadingItems = false
+  func wiredCameraImportService(
+    _ service: WiredCameraImportService,
+    didUpdateItems items: [WiredCameraImportItem],
+    isCompleteCatalog: Bool
+  ) {
+    state.isLoadingItems = !isCompleteCatalog
     state.errorMessage = nil
     if let deviceID = state.selectedDeviceID {
       state.importedItemIDs.formUnion(WiredCameraImportHistoryStore.importedItemIDs(for: deviceID))
     }
     state.replaceItems(items)
-    mergeCachedThumbnailsForSelectedDevice()
-    saveCacheSnapshot()
     render()
     DispatchQueue.main.async { [weak self] in
       self?.requestThumbnailsForVisibleItems()
@@ -954,10 +1404,6 @@ extension WiredCameraImportViewController: WiredCameraImportServiceDelegate {
   func wiredCameraImportService(_ service: WiredCameraImportService, didUpdateThumbnailFor itemID: String, thumbnail: UIImage) {
     guard let index = state.items.firstIndex(where: { $0.id == itemID }) else { return }
     state.items[index].thumbnail = thumbnail
-    if let deviceID = state.selectedDeviceID {
-      thumbnailCacheStore.saveThumbnail(thumbnail, deviceID: deviceID, itemID: itemID)
-    }
-    saveCacheSnapshot()
     if let indexPath = indexPathForVisibleItemID(itemID),
        let cell = collectionView.cellForItem(at: indexPath) as? WiredCameraImportGridCell {
       cell.setThumbnail(thumbnail)
@@ -965,14 +1411,19 @@ extension WiredCameraImportViewController: WiredCameraImportServiceDelegate {
   }
 
   func wiredCameraImportService(_ service: WiredCameraImportService, didFailWith message: String) {
+    let wasImporting = state.isImporting
     state.isLoadingItems = false
     state.isImporting = false
+    if wasImporting {
+      importTask?.cancel()
+      stopImportActivity(reason: "usb-service-failed")
+    }
     state.errorMessage = message
     render()
   }
 }
 
-extension WiredCameraImportViewController: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+extension WiredCameraImportViewController: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UICollectionViewDataSourcePrefetching {
   func numberOfSections(in collectionView: UICollectionView) -> Int {
     gallerySections.count
   }
@@ -998,11 +1449,16 @@ extension WiredCameraImportViewController: UICollectionViewDataSource, UICollect
       isSelectedForImport: state.selectedItemIDs.contains(item.id),
       isImported: state.importedItemIDs.contains(item.id),
       isProofingFavorite: state.proofingFavoriteItemIDs.contains(item.id),
-      isLiveCatalogReady: state.isLiveCatalogReady
+      isLiveCatalogReady: state.isLiveCatalogReady,
+      isSelectionEnabled: state.isLiveCatalogReady && !state.isImporting && !isDeleting
     )
     cell.onSelectionTapped = { [weak self] in
-      self?.state.toggleSelection(for: item)
-      self?.render()
+      guard let self else { return }
+      let previousSelection = self.state.selectedItemIDs
+      self.state.toggleSelection(for: item)
+      self.refreshSelectionChrome(
+        changedItemIDs: previousSelection.symmetricDifference(self.state.selectedItemIDs)
+      )
     }
     return cell
   }
@@ -1021,7 +1477,7 @@ extension WiredCameraImportViewController: UICollectionViewDataSource, UICollect
           ) as? WiredCameraImportSectionHeaderView else {
       return UICollectionReusableView()
     }
-    header.configure(title: gallerySections[indexPath.section].title)
+    configureSectionHeader(header, at: indexPath)
     return header
   }
 
@@ -1046,8 +1502,13 @@ extension WiredCameraImportViewController: UICollectionViewDataSource, UICollect
     requestThumbnailsForVisibleItems()
   }
 
-  func scrollViewDidScroll(_ scrollView: UIScrollView) {
-    requestThumbnailsForVisibleItems()
+  func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+    guard state.isLiveCatalogReady else { return }
+    let itemIDs = indexPaths.sorted().compactMap { indexPath -> String? in
+      guard let item = item(at: indexPath), item.thumbnail == nil else { return nil }
+      return item.id
+    }
+    service.requestThumbnails(in: itemIDs)
   }
 
   func collectionView(
@@ -1085,6 +1546,7 @@ extension WiredCameraImportViewController: UICollectionViewDataSource, UICollect
 
 private final class WiredCameraImportSectionHeaderView: UICollectionReusableView {
   static let reuseID = "WiredCameraImportSectionHeaderView"
+  var onSelectionTapped: (() -> Void)?
 
   private let titleLabel: UILabel = {
     let label = UILabel()
@@ -1094,13 +1556,30 @@ private final class WiredCameraImportSectionHeaderView: UICollectionReusableView
     return label
   }()
 
+  private let selectionButton: UIButton = {
+    let button = UIButton(type: .system)
+    button.translatesAutoresizingMaskIntoConstraints = false
+    var config = UIButton.Configuration.filled()
+    config.cornerStyle = .capsule
+    config.baseBackgroundColor = NativeLuxuryTheme.mutedFill
+    config.baseForegroundColor = NativeLuxuryTheme.ink
+    config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+    button.configuration = config
+    return button
+  }()
+
   override init(frame: CGRect) {
     super.init(frame: frame)
     addSubview(titleLabel)
+    addSubview(selectionButton)
+    selectionButton.addTarget(self, action: #selector(selectionTapped), for: .touchUpInside)
     NSLayoutConstraint.activate([
       titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-      titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+      titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: selectionButton.leadingAnchor, constant: -8),
       titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+      selectionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+      selectionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+      selectionButton.heightAnchor.constraint(equalToConstant: 28),
     ])
   }
 
@@ -1109,8 +1588,23 @@ private final class WiredCameraImportSectionHeaderView: UICollectionReusableView
     fatalError("init(coder:) has not been implemented")
   }
 
-  func configure(title: String) {
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    onSelectionTapped = nil
+  }
+
+  func configure(title: String, selectionTitle: String, isSelectionEnabled: Bool) {
     titleLabel.text = title
+    selectionButton.configuration?.attributedTitle = AttributedString(
+      selectionTitle,
+      attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 12, weight: .bold)])
+    )
+    selectionButton.isEnabled = isSelectionEnabled
+    selectionButton.alpha = isSelectionEnabled ? 1 : 0.45
+  }
+
+  @objc private func selectionTapped() {
+    onSelectionTapped?()
   }
 }
 
@@ -1124,7 +1618,6 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
   private let formatBadgeLabel = UILabel()
   private let statusBadgeLabel = UILabel()
   private let infoBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
-  private let titleLabel = UILabel()
   private let detailLabel = UILabel()
 
   override init(frame: CGRect) {
@@ -1146,7 +1639,6 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
     statusBadgeLabel.isHidden = true
     statusBadgeLabel.text = nil
     formatBadgeLabel.text = nil
-    titleLabel.text = nil
     detailLabel.text = nil
     onSelectionTapped = nil
   }
@@ -1156,7 +1648,8 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
     isSelectedForImport: Bool,
     isImported: Bool,
     isProofingFavorite: Bool,
-    isLiveCatalogReady: Bool
+    isLiveCatalogReady: Bool,
+    isSelectionEnabled: Bool
   ) {
     if let thumbnail = item.thumbnail {
       imageView.image = thumbnail
@@ -1169,17 +1662,13 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
       imageView.contentMode = .center
     }
     imageView.alpha = item.isImportable ? 1 : 0.45
-    titleLabel.text = item.name
     detailLabel.text = item.fileSizeText
     formatBadgeLabel.text = " \(item.formatLabel) "
-    selectionButton.isHidden = !isLiveCatalogReady || !item.isImportable || isImported
-    selectionButton.isEnabled = isLiveCatalogReady && item.isImportable && !isImported
+    selectionButton.isHidden = !isLiveCatalogReady || !item.isImportable
+    selectionButton.isEnabled = isSelectionEnabled && item.isImportable
     updateSelection(isSelectedForImport)
     if isProofingFavorite {
       statusBadgeLabel.text = " 客户收藏 "
-      statusBadgeLabel.isHidden = false
-    } else if !isLiveCatalogReady {
-      statusBadgeLabel.text = " 缓存 "
       statusBadgeLabel.isHidden = false
     } else if isImported {
       statusBadgeLabel.text = " 已导入 "
@@ -1197,6 +1686,12 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
     imageView.contentMode = .scaleAspectFill
   }
 
+  func updateSelectionOnly(isSelected: Bool, isSelectionEnabled: Bool) {
+    selectionButton.isHidden = !isSelectionEnabled
+    selectionButton.isEnabled = isSelectionEnabled
+    updateSelection(isSelected)
+  }
+
   private func setup() {
     contentView.backgroundColor = UIColor(red: 0.93, green: 0.92, blue: 0.90, alpha: 1)
     contentView.layer.cornerRadius = 16
@@ -1206,7 +1701,7 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
       $0.translatesAutoresizingMaskIntoConstraints = false
       contentView.addSubview($0)
     }
-    [titleLabel, detailLabel].forEach {
+    [detailLabel].forEach {
       $0.translatesAutoresizingMaskIntoConstraints = false
       infoBar.contentView.addSubview($0)
     }
@@ -1235,10 +1730,6 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
     statusBadgeLabel.backgroundColor = NativeLuxuryTheme.ink.withAlphaComponent(0.78)
     statusBadgeLabel.layer.cornerRadius = 6
     statusBadgeLabel.clipsToBounds = true
-
-    titleLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-    titleLabel.textColor = .white
-    titleLabel.lineBreakMode = .byTruncatingMiddle
 
     detailLabel.font = .systemFont(ofSize: 9, weight: .medium)
     detailLabel.textColor = UIColor.white.withAlphaComponent(0.86)
@@ -1269,13 +1760,9 @@ private final class WiredCameraImportGridCell: UICollectionViewCell {
       infoBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
       infoBar.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
-      titleLabel.topAnchor.constraint(equalTo: infoBar.contentView.topAnchor, constant: 5),
-      titleLabel.leadingAnchor.constraint(equalTo: infoBar.contentView.leadingAnchor, constant: 7),
-      titleLabel.trailingAnchor.constraint(equalTo: infoBar.contentView.trailingAnchor, constant: -7),
-
-      detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
-      detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-      detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      detailLabel.topAnchor.constraint(equalTo: infoBar.contentView.topAnchor, constant: 5),
+      detailLabel.leadingAnchor.constraint(equalTo: infoBar.contentView.leadingAnchor, constant: 7),
+      detailLabel.trailingAnchor.constraint(equalTo: infoBar.contentView.trailingAnchor, constant: -7),
       detailLabel.bottomAnchor.constraint(equalTo: infoBar.contentView.bottomAnchor, constant: -5),
     ])
   }
@@ -1469,7 +1956,11 @@ private final class LocalProofingSessionViewController: UIViewController {
   }
 }
 
-private final class WiredCameraPhotoPreviewViewController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+private final class WiredCameraPhotoPreviewViewController: UIViewController,
+  UIPageViewControllerDataSource,
+  UIPageViewControllerDelegate,
+  UICollectionViewDataSource,
+  UICollectionViewDelegateFlowLayout {
   private let items: [WiredCameraImportItem]
   private let isImported: (WiredCameraImportItem) -> Bool
   private let canImport: (WiredCameraImportItem) -> Bool
@@ -1485,6 +1976,17 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
   private let rotateButton = UIButton(type: .system)
   private let bottomBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
   private let importButton = UIButton(type: .system)
+  private let filmstrip: UICollectionView = {
+    let layout = UICollectionViewFlowLayout()
+    layout.scrollDirection = .horizontal
+    layout.minimumLineSpacing = 6
+    layout.minimumInteritemSpacing = 6
+    layout.sectionInset = UIEdgeInsets(top: 4, left: 14, bottom: 4, right: 14)
+    let collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+    collectionView.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+    collectionView.showsHorizontalScrollIndicator = false
+    return collectionView
+  }()
 
   init(
     items: [WiredCameraImportItem],
@@ -1544,6 +2046,11 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
       $0.translatesAutoresizingMaskIntoConstraints = false
       view.addSubview($0)
     }
+    filmstrip.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(filmstrip)
+    filmstrip.dataSource = self
+    filmstrip.delegate = self
+    filmstrip.register(WiredCameraPreviewFilmstripCell.self, forCellWithReuseIdentifier: WiredCameraPreviewFilmstripCell.reuseID)
     [closeButton, rotateButton, titleLabel, subtitleLabel].forEach {
       $0.translatesAutoresizingMaskIntoConstraints = false
       topBar.contentView.addSubview($0)
@@ -1616,9 +2123,18 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
       bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
       bottomBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -66),
 
+      filmstrip.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      filmstrip.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      filmstrip.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+      filmstrip.heightAnchor.constraint(equalToConstant: 62),
+
       importButton.centerXAnchor.constraint(equalTo: bottomBar.contentView.centerXAnchor),
       importButton.topAnchor.constraint(equalTo: bottomBar.contentView.topAnchor, constant: 12),
     ])
+
+    DispatchQueue.main.async { [weak self] in
+      self?.centerCurrentFilmstripItem(animated: false)
+    }
   }
 
   private func makePage(for index: Int) -> WiredCameraPhotoPreviewPageController {
@@ -1632,15 +2148,12 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
   private func refreshChrome() {
     guard items.indices.contains(currentIndex) else { return }
     let item = items[currentIndex]
-    titleLabel.text = item.name
+    titleLabel.text = "高清预览"
     subtitleLabel.text = "\(currentIndex + 1) / \(items.count) · \(item.formatLabel) · \(item.fileSizeText)"
     let title: String
     let enabled: Bool
-    if isImported(item) {
-      title = "已导入"
-      enabled = false
-    } else if canImport(item) {
-      title = "导入这一张"
+    if canImport(item) {
+      title = isImported(item) ? "再次导入" : "导入这一张"
       enabled = true
     } else {
       title = "暂不能导入"
@@ -1651,6 +2164,17 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
     ]))
     importButton.isEnabled = enabled
     importButton.alpha = enabled ? 1 : 0.58
+    filmstrip.reloadData()
+    centerCurrentFilmstripItem(animated: true)
+  }
+
+  private func centerCurrentFilmstripItem(animated: Bool) {
+    guard items.indices.contains(currentIndex), filmstrip.window != nil else { return }
+    filmstrip.scrollToItem(
+      at: IndexPath(item: currentIndex, section: 0),
+      at: .centeredHorizontally,
+      animated: animated
+    )
   }
 
   @objc private func closeTapped() {
@@ -1701,6 +2225,86 @@ private final class WiredCameraPhotoPreviewViewController: UIViewController, UIP
     currentIndex = page.index
     refreshChrome()
   }
+
+  func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+    items.count
+  }
+
+  func collectionView(
+    _ collectionView: UICollectionView,
+    cellForItemAt indexPath: IndexPath
+  ) -> UICollectionViewCell {
+    guard let cell = collectionView.dequeueReusableCell(
+      withReuseIdentifier: WiredCameraPreviewFilmstripCell.reuseID,
+      for: indexPath
+    ) as? WiredCameraPreviewFilmstripCell else {
+      return UICollectionViewCell()
+    }
+    cell.configure(item: items[indexPath.item], isCurrent: indexPath.item == currentIndex)
+    return cell
+  }
+
+  func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+    guard items.indices.contains(indexPath.item), indexPath.item != currentIndex else { return }
+    let direction: UIPageViewController.NavigationDirection = indexPath.item > currentIndex ? .forward : .reverse
+    currentIndex = indexPath.item
+    pageController.setViewControllers([makePage(for: currentIndex)], direction: direction, animated: true)
+    refreshChrome()
+  }
+
+  func collectionView(
+    _ collectionView: UICollectionView,
+    layout collectionViewLayout: UICollectionViewLayout,
+    sizeForItemAt indexPath: IndexPath
+  ) -> CGSize {
+    CGSize(width: 48, height: 54)
+  }
+}
+
+private final class WiredCameraPreviewFilmstripCell: UICollectionViewCell {
+  static let reuseID = "WiredCameraPreviewFilmstripCell"
+
+  private let imageView = UIImageView()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    imageView.contentMode = .scaleAspectFill
+    imageView.clipsToBounds = true
+    imageView.layer.cornerRadius = 4
+    contentView.addSubview(imageView)
+    NSLayoutConstraint.activate([
+      imageView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 3),
+      imageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+      imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+      imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -3),
+    ])
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    imageView.image = nil
+    imageView.tintColor = nil
+  }
+
+  func configure(item: WiredCameraImportItem, isCurrent: Bool) {
+    if let thumbnail = item.thumbnail {
+      imageView.image = thumbnail
+      imageView.contentMode = .scaleAspectFill
+    } else {
+      imageView.image = UIImage(systemName: WiredCameraImportPolicy.mediaType(filename: item.name, uti: item.uti) == .video ? "video" : "photo")
+      imageView.tintColor = UIColor.white.withAlphaComponent(0.45)
+      imageView.contentMode = .center
+    }
+    contentView.layer.cornerRadius = 6
+    contentView.layer.borderWidth = isCurrent ? 2 : 0
+    contentView.layer.borderColor = UIColor.white.cgColor
+  }
 }
 
 private final class WiredCameraPhotoPreviewPageController: UIViewController, UIScrollViewDelegate {
@@ -1718,6 +2322,7 @@ private final class WiredCameraPhotoPreviewPageController: UIViewController, UIS
   private var sourceImage: UIImage?
   private var manualRotationDegrees = 0
   private var didRequestPreview = false
+  private var lastLaidOutViewportSize = CGSize.zero
 
   init(
     item: WiredCameraImportItem,
@@ -1826,13 +2431,15 @@ private final class WiredCameraPhotoPreviewPageController: UIViewController, UIS
     requestLargerPreviewIfNeeded()
   }
 
-  override func viewWillLayoutSubviews() {
-    super.viewWillLayoutSubviews()
-    if let image = imageView.image, sourceImage != nil {
-      layout(image: image)
-    } else {
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    guard view.bounds.size != lastLaidOutViewportSize else { return }
+    lastLaidOutViewportSize = view.bounds.size
+    guard let image = imageView.image, sourceImage != nil else {
       centerImage()
+      return
     }
+    layout(image: image)
   }
 
   func rotateClockwise() {

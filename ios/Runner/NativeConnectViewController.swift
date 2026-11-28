@@ -271,7 +271,7 @@ enum NativeHomePairingPreparationLayoutPolicy {
 }
 
 enum NativeHomeHeaderLayoutPolicy {
-  static let showsProEntry = false
+  static let showsProEntry = true
 }
 
 enum NativeHomePairedCameraCardLayoutPolicy {
@@ -1805,6 +1805,10 @@ final class NativeConnectViewController: UIViewController {
     overlay.configure(deviceName: deviceName)
     overlay.onCancel = { [weak self, weak overlay] in
       guard let self else { return }
+      CameraVendorFileLogger.log(
+        "[CONNECTING_OVERLAY_CANCEL_TAPPED] workerActive=\(self.cameraSessionRuntime.isConnectionWorkerActive) " +
+        "rememberedEntry=\(self.isEnteringGalleryFromRememberedCamera)"
+      )
       overlay?.onCancel = nil
       let transportBinding = self.cameraSessionRuntime.currentTransportBinding
       if !self.cameraSessionRuntime.cancelRecoveredDownloadFromConnectionOverlay() {
@@ -2647,7 +2651,8 @@ extension NativeConnectViewController: WiredCameraImportServiceDelegate {
 
   func wiredCameraImportService(
     _ service: WiredCameraImportService,
-    didUpdateItems items: [WiredCameraImportItem]
+    didUpdateItems items: [WiredCameraImportItem],
+    isCompleteCatalog: Bool
   ) {}
 
   func wiredCameraImportService(

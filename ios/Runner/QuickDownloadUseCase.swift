@@ -18,6 +18,9 @@ final class QuickDownloadUseCase {
     rule: CameraAutoDownloadRule,
     onProgress: @escaping @MainActor @Sendable (CameraCatalogQueryProgress) -> Void = { _ in }
   ) async -> QuickDownloadResult {
+    guard runtime.downloadAccessAllowed() else {
+      return .failed(reason: "无线试用尚未开始或已结束，请进入相册试用或购买无线版。")
+    }
     guard runtime.activeCameraIdentity != nil else {
       return .failed(reason: "自动下载失败：连接异常")
     }

@@ -136,8 +136,32 @@ struct CameraSessionRuntimeActivitySnapshot: Equatable {
   let galleryItemCount: Int
   let downloadCompletedCount: Int
   let downloadTotalCount: Int
+  let downloadCompletedBytes: Int64?
+  let downloadTotalBytes: Int64?
   let isBackground: Bool
   let isShowingDownloadProgress: Bool
+
+  init(
+    sessionID: UUID,
+    cameraName: String,
+    galleryItemCount: Int,
+    downloadCompletedCount: Int,
+    downloadTotalCount: Int,
+    downloadCompletedBytes: Int64? = nil,
+    downloadTotalBytes: Int64? = nil,
+    isBackground: Bool,
+    isShowingDownloadProgress: Bool
+  ) {
+    self.sessionID = sessionID
+    self.cameraName = cameraName
+    self.galleryItemCount = galleryItemCount
+    self.downloadCompletedCount = downloadCompletedCount
+    self.downloadTotalCount = downloadTotalCount
+    self.downloadCompletedBytes = downloadCompletedBytes
+    self.downloadTotalBytes = downloadTotalBytes
+    self.isBackground = isBackground
+    self.isShowingDownloadProgress = isShowingDownloadProgress
+  }
 }
 
 @MainActor
@@ -505,6 +529,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       downloadedHandles: { [weak self] in self?.savedDownloadHandles() ?? [] },
       fetchPreview: { [weak self] mediaIdentity in
         guard let self else { throw CancellationError() }
+        guard self.downloadAccessAllowed() else { throw CancellationError() }
         try generationFence.checkActive()
         let preview = try await self.transport.fetchPreviewImageWithInfo(for: mediaIdentity.handle)
         try generationFence.checkActive()
@@ -895,6 +920,9 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     case .cancelDownloadByUser:
       guard isDownloading || presentation.phase == .recovering || presentation.phase == .interrupted else { return }
       if isDownloading {
+        if isDownloadingPhase {
+          recoveryStore?.clear()
+        }
         if pendingTransportFailureCleanup != nil {
           transport.cancelActiveTransfer(reason: "user-cancelled-download")
           presentation = CameraSessionPresentation(
@@ -1107,6 +1135,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
       completeSaveFailure(handle: handle, error: error)
 
     case .restorePersistedDownload:
+      guard activeDownloadSubmission == nil else { return }
       legacyResumeMigrator?.discardLegacyRememberedGalleryResume()
       guard let snapshot = recoveryStore?.loadInterruptedRecoverable() else {
         activityReporter?.cleanupStale(reason: "no-persisted-recovery")
@@ -1242,8 +1271,11 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     }
   }
 
+  var downloadAccessAllowed: () -> Bool = { true }
+
   @discardableResult
   func submitDownload(_ submission: CameraDownloadSubmission) -> Bool {
+    guard downloadAccessAllowed() else { return false }
     let isRecoverySubmission = submission.origin == .recovery && presentation.phase == .recovering
     let isPreparedQuickDownload = isQuickDownloadQuerySession && presentation.phase == .sessionPrepared
     guard identity != nil,
@@ -1479,7 +1511,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   /// A persisted queue is recovery intent only. This read-only signal lets
   /// presentation code ask the user before recovery changes runtime state.
   var hasPersistedDownloadRecovery: Bool {
-    recoveryStore?.loadInterruptedRecoverable() != nil
+    activeDownloadSubmission == nil && recoveryStore?.loadInterruptedRecoverable() != nil
   }
 
   /// Catalog work is valid only while the runtime owns a healthy, idle gallery
@@ -1530,6 +1562,7 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   func requestPreviewImageWithInfo(
     for identity: CameraGalleryMediaIdentity
   ) async throws -> CameraVendorGalleryPreview {
+    guard downloadAccessAllowed() else { throw CancellationError() }
     try validateCatalogCommand()
     guard identity.variant == .hdPreview,
           galleryCatalogIdentity == identity.catalog,
@@ -1803,6 +1836,10 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
   }
 
   private func startNextDownload(phase: CameraSessionPhase) {
+    guard downloadAccessAllowed() else {
+      Task { await stopDownloadAndWait() }
+      return
+    }
     guard !isApplicationTransitioningToBackground else {
       presentQueuedDownloadAwaitingLifecycleTransition()
       return
@@ -1816,6 +1853,17 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
     )
     itemStates[next.handle] = .downloading
     itemProgress[next.handle] = "\(completedCount + failedCount + 1)/\(completedCount + failedCount + queuedDownloads.count)"
+    // A killed process cannot run interruption callbacks. Keep the existing
+    // recovery file current before each file, including after a Photos save.
+    if let identity, identity.peripheralID != nil, recoveryStore != nil {
+      if !persistInterruptedRecovery(
+        identity: identity,
+        inFlightHandle: next.handle,
+        reason: "download-checkpoint"
+      ) {
+        recoveryStore?.clear()
+      }
+    }
     logLifecycleTransition(event: "transfer-started", details: "handle=\(next.handle)")
     publishActivity(reason: "download-started")
     transport.startTransfer(handle: next.handle, mode: next.mode)

@@ -120,12 +120,33 @@ actor CameraCatalogQueryEngine {
     let snapshot = try await usesInitialCatalogStrategy
       ? source.loadInitialExpandedCatalog()
       : source.loadExpandedCatalog()
+    // The first 9053/D620/D621 response is the camera's base directory. Some
+    // Fujifilm bodies expose only one object-format family through that
+    // default view, even though SearchMode advertises all formats. Resolve
+    // the remaining format memberships after the base read and merge by
+    // handle so "全部" represents the complete camera directory.
     try checkActive()
+    let heifSnapshot = try await source.loadSubtractBaselineCatalog(for: .heif, baseline: snapshot)
+    try checkActive()
+    let jpgSnapshot = try await source.loadExactCatalog(for: .jpg)
+    try checkActive()
+    let rawSnapshot = try await source.loadExactCatalog(for: .raw)
+    try checkActive()
+    let mergedItems = globallyNewestFirst(
+      mergeCatalogItems(snapshot.items + heifSnapshot.items + jpgSnapshot.items + rawSnapshot.items)
+    )
     return makeResolution(
-      membershipItems: snapshot.items,
+      membershipItems: mergedItems,
       rule: rule,
       downloadedHandles: downloadedHandles
     )
+  }
+
+  private func mergeCatalogItems(
+    _ items: [CameraGalleryCatalogItem]
+  ) -> [CameraGalleryCatalogItem] {
+    var seen: Set<Int> = []
+    return items.filter { seen.insert($0.handle).inserted }
   }
 
   private func resolveExactFormats(

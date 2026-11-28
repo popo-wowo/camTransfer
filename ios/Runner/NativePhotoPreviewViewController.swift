@@ -725,6 +725,10 @@ final class NativePhotoPreviewViewController: UIViewController, UIPageViewContro
   }
 
   @objc private func downloadTapped() {
+    guard CamTransferProAccessController.shared.canModify(.wireless) else {
+      presentCamTransferPaywall(connection: .wireless, reason: .trialEnded(.wireless))
+      return
+    }
     guard items.indices.contains(currentIndex) else { return }
     let item = items[currentIndex]
     guard CameraVendorGalleryDownloadPolicy.canDownloadOriginal(item),

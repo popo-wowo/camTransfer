@@ -127,7 +127,10 @@ enum FujifilmInitialCatalogStrategyExecutor {
     recover: () throws -> Void
   ) throws -> CameraVendorCatalogSnapshot {
     switch definition.action {
-    case .directSpecifiedCatalog, .storeNotAvailableRecovery:
+    case .directSpecifiedCatalog:
+      return try fetch()
+    case .storeNotAvailableRecovery:
+      try recover()
       return try fetch()
     }
   }
@@ -157,7 +160,9 @@ enum FujifilmInitialCatalogResponseClassifier {
 enum FujifilmResponseDrivenInitialCatalogExecutor {
   static func execute(
     directFetch: () throws -> CameraVendorCatalogSnapshot,
-    revise: (CameraCatalogResponseFacts) throws -> Void
+    revise: (CameraCatalogResponseFacts) throws -> Void,
+    recover: () throws -> Void,
+    recoveryFetch: () throws -> CameraVendorCatalogSnapshot
   ) throws -> CameraVendorCatalogSnapshot {
     do {
       return try directFetch()
@@ -166,7 +171,8 @@ enum FujifilmResponseDrivenInitialCatalogExecutor {
         throw error
       }
       try revise(facts)
-      throw error
+      try recover()
+      return try recoveryFetch()
     }
   }
 }
@@ -373,13 +379,15 @@ final class CameraVendorPtpSessionRuntime {
         }
         return try self.session.cameraVendorInitialCatalogSnapshot()
       }
-      // Initial Catalog is a single authoritative read. Strategy revision may
-      // still be recorded by the protocol engine, but the same PTP session
-      // never replays bootstrap/recovery after a 0x2013 response.
-      return try FujifilmResponseDrivenInitialCatalogExecutor.execute(
+      let snapshot = try FujifilmResponseDrivenInitialCatalogExecutor.execute(
         directFetch: fetch,
-        revise: revise
+        revise: revise,
+        recover: {
+          try self.session.recoverInitialCameraCatalogAfterStoreNotAvailable()
+        },
+        recoveryFetch: fetch
       )
+      return snapshot
     }
   }
 
@@ -1093,6 +1101,13 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
           prefersManualWifiRecovery = false
           break
         } catch {
+          guard !CameraVendorWifiJoinDiagnostics.isCancellation(error) else {
+            // Cancellation is a lifecycle/user-action outcome, not evidence that
+            // the camera Wi-Fi credentials or association failed. Preserve it so
+            // the connection worker can stop quietly without switching to manual
+            // Wi-Fi recovery.
+            throw error
+          }
           lastWifiJoinError = error
           report("Wi-Fi 连接失败 \(configuration.ssid): \(error.localizedDescription)")
           if CameraVendorGalleryPreparationPolicy.shouldStopAutomaticWifiAttemptsAfterFailure(
@@ -1132,7 +1147,7 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
       report("没有可用的相机 Wi-Fi 名称候选，停止进入 PTP")
     }
 
-    let postJoinSnapshot = await waitForManualCameraWifiIfNeeded(
+    let postJoinSnapshot = try await waitForManualCameraWifiIfNeeded(
       skippedAutoJoinBecauseManual: skippedAutoJoinBecauseManual,
       wifiConfigurations: wifiConfigurations,
       manualPromptBaselineIP: manualWifiPromptBaselineIP,
@@ -1145,7 +1160,7 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
       manualPromptBaselineIP: manualWifiPromptBaselineIP,
       wifiConfigurations: wifiConfigurations
     )
-    let readySnapshot = await waitForCameraIPv4AfterAssociationEvidenceIfNeeded(
+    let readySnapshot = try await waitForCameraIPv4AfterAssociationEvidenceIfNeeded(
       hasAssociationEvidence: didJoinWifiAutomatically
         || hasConfirmedCameraNetwork
         || postJoinManualRecoveryEvidence,
@@ -1460,7 +1475,7 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
     wifiConfigurations: [CameraVendorWifiNetworkConfiguration],
     manualPromptBaselineIP: String?,
     report: @escaping (String) -> Void
-  ) async -> (ssid: String?, ip: String?) {
+  ) async throws -> (ssid: String?, ip: String?) {
     let initialSSID = await CameraVendorCameraWifiConnector.fetchCurrentSSID()
     let initialIP = getWifiIPv4Address()
     guard skippedAutoJoinBecauseManual else {
@@ -1486,7 +1501,8 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
     var latestIP = initialIP
     while Date() < deadline {
       let sleepNanoseconds = UInt64(CameraVendorManualWifiReadinessPolicy.pollIntervalSeconds * 1_000_000_000)
-      try? await Task.sleep(nanoseconds: sleepNanoseconds)
+      try await Task.sleep(nanoseconds: sleepNanoseconds)
+      try Task.checkCancellation()
       latestSSID = await CameraVendorCameraWifiConnector.fetchCurrentSSID()
       latestIP = getWifiIPv4Address()
       report("[OBS] WIFI_MANUAL_WAIT_SAMPLE ssid=\(latestSSID ?? "nil") ip=\(latestIP ?? "nil")")
@@ -1510,7 +1526,7 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
     initialSSID: String?,
     initialIP: String?,
     report: @escaping (String) -> Void
-  ) async -> (ssid: String?, ip: String?) {
+  ) async throws -> (ssid: String?, ip: String?) {
     guard CameraVendorWifiAssociationReadinessPolicy.shouldWaitForCameraIPv4Address(
       didJoinWifiAutomatically: hasAssociationEvidence,
       currentWifiIP: initialIP
@@ -1527,7 +1543,8 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
     var latestIP = initialIP
     while Date() < deadline {
       let sleepNanoseconds = UInt64(CameraVendorWifiAssociationReadinessPolicy.pollIntervalSeconds * 1_000_000_000)
-      try? await Task.sleep(nanoseconds: sleepNanoseconds)
+      try await Task.sleep(nanoseconds: sleepNanoseconds)
+      try Task.checkCancellation()
       latestSSID = await CameraVendorCameraWifiConnector.fetchCurrentSSID()
       latestIP = getWifiIPv4Address()
       report("[OBS] WIFI_IPV4_WAIT_SAMPLE ssid=\(latestSSID ?? "nil") ip=\(latestIP ?? "nil")")
@@ -1678,7 +1695,14 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
       filename: filename,
       formatLabel: result.1?.galleryFormatLabel ?? "",
       captureDate: result.1?.captureDate ?? "",
-      byteSizeText: ""
+      byteSizeText: result.1.map { info in
+        info.compressedSize > 0
+          ? ByteCountFormatter.string(fromByteCount: Int64(info.compressedSize), countStyle: .file)
+          : ""
+      } ?? "",
+      compressedSize: result.1?.compressedSize.nonzero,
+      orientation: result.1?.orientation,
+      downloadModeLabel: mode == .compressed ? "compressed" : "original"
     )
     let mediaType = CameraVendorGalleryDownloadPolicy.mediaType(for: item)
     let fileURL = result.0
@@ -1686,6 +1710,8 @@ final class CameraVendorRealtimeGalleryService: CameraGalleryTransportSession, C
       fileURL: fileURL,
       filename: filename,
       mediaType: mediaType,
+      metadata: result.1.map(CameraVendorDownloadMetadata.init),
+      downloadModeLabel: mode == .compressed ? "compressed" : "original",
       transferTiming: result.2
     )
   }
