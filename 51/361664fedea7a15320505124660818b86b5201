@@ -1,0 +1,217 @@
+ios/Runner/CameraSessionTransferExecutor.swift
+  781c337594d359f9 337-400
+  1834e0961ff3486f 693-702
+ios/Runner/CameraVendorPtpSession.swift
+  1834e0961ff3486f 934-947,2526-2527,2531-2538
+ios/Runner/RunnerApp.swift
+  1834e0961ff3486f 69
+ios/Runner/CameraCore/Gallery/CameraGalleryCatalogRuntime.swift
+  6bdfebe595ff64e5 135,566-574
+ios/RunnerTests/GalleryTerminalBoundaryTests.swift
+  7df010962126142e 5-6,8-37,40-56,59-82,84-90,92-116,118-126
+  1834e0961ff3486f 1-4,7,38-39,57-58,83,91,117,127
+ios/Runner/QuickDownloadUseCase.swift
+  1834e0961ff3486f 21-23
+ios/Runner/CameraVendorWifiPolicy.swift
+  1834e0961ff3486f 114-117
+ios/Runner/ProAccessController.swift
+  a39571aebe24991b 177-193,219-231,251-258,262-264,269,272
+  1834e0961ff3486f 4-5,7-8,10-14,17,19-22,28-31,33,35-41,43-46,55,57-61,64-67,72-80,82-86,89-94,97-101,104-118,125-126,130-131,137-139,143-144,146,148-149,155-156,163-166,194,199,215,247-248,250,265,287-289,295,298-300,308,333-334,337
+ios/Runner/WiredCameraImportModels.swift
+  a389fd3febef2732 4-18,172,177,199,241,249-259,261,319-365,367,370-372,374,376-440,448,451-467,476-505,511-532,556-558
+ios/Runner/CameraCore/Gallery/CameraGallerySources.swift
+  6bdfebe595ff64e5 148-151,157-163
+ios/Runner/WiredCameraImportViewController.swift
+  1834e0961ff3486f 105-108,131,565-568,574-578,598-602,630-634,775,1340-1345
+  a389fd3febef2732 4,8-9,18-27,41-43,48,64-67,69-87,103-104,111-121,145-149,196-201,208,212,251-263,267,272,277-283,289-295,309,311,313,324-328,359-374,379-383,385,388,401,403-404,406,408,416-423,425-430,438,440-442,445-447,478,499,507-514,521,523,540-547,579-580,582-586,590-592,597,603-604,606-608,611,615-617,641-649,660,668,680,685,691-698,705-773,785-789,1054,1056,1060,1066-1082,1091-1254,1260-1266,1288-1309,1326,1369-1370,1386-1391,1414,1417-1420,1426,1452-1453,1456-1461,1480,1505-1511,1549,1559-1570,1574-1575,1578,1580-1582,1591-1596,1598-1607,1651-1652,1667-1668,1689-1694,1704,1763-1765,1959-1963,1979-1989,2049-2053,2126-2130,2134-2137,2151,2155-2156,2167-2177,2228-2307,2325,2434-2438,2440,2442
+ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme
+  a39571aebe24991b 91-92
+ios/Runner/NativeGalleryPolicies.swift
+  a389fd3febef2732 1677,1695-1697,1704-1706,1708,1719-1724,1726
+  1834e0961ff3486f 1428,1439,1472
+ios/Runner/CameraSessionRuntime.swift
+  a389fd3febef2732 139-140,143-164
+  1834e0961ff3486f 532,1274-1275,1278,1565,1839-1842
+  a39571aebe24991b 923-925,1138,1514,1856-1866
+ios/Runner/CameraVendorPairingProbe.swift
+  6bdfebe595ff64e5 8,38-41
+ios/Runner/WiredCameraImportService.swift
+  a389fd3febef2732 3,10-14,33,36-41,86-94,106-114,118-119,130-131,145-151,161-167,183-186,290,294-298,305-306,326-328,338-345,348-355,359-368,371-376,391,396,401,406-413,419-420,423-427,430,432,465,468-538,540-553,604,613-619,626-634,639-655,663-774,841-842,845,856-857,862-863,866,871-874,878,886-889,893
+  1834e0961ff3486f 188-190,276-278,330-333,635-636
+ios/Runner/CameraVendorBluetoothService.swift
+  1834e0961ff3486f 5,702-705,710,758-846,2437-2438,2445-2446,2452-2453,2458-2478
+  a39571aebe24991b 999-1003,1114,1128,1131,1133-1137,4524,6671-6676,6679,6884-6889,7126,7128-7129,7504,7506-7507
+ios/project.yml
+  311b1e1acd433d82 54,83
+  6bdfebe595ff64e5 19-20,37,57,87,109-110
+ios/Runner/CameraSessionLiveActivityController.swift
+  a389fd3febef2732 17-18,33-34,50-51,143-158,161-162,174-175,191-192,246-247,281-282,291-292,306-307
+ios/Runner/CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift
+  1834e0961ff3486f 3-20,532-552,636-639
+ios/Runner/NativeGalleryViewController.swift
+  1834e0961ff3486f 750,1301-1303,1369-1373,2143-2146
+ios/Runner/CameraCore/Gallery/CameraGalleryCatalogModels.swift
+  1834e0961ff3486f 19,31,42
+ios/Runner/Info.plist
+  6bdfebe595ff64e5 25-26
+ios/Runner/Assets.xcassets/PaywallBrand.imageset/Contents.json
+  6bdfebe595ff64e5 1-12
+ios/Runner/CameraTransportFailureDisposition.swift
+  1834e0961ff3486f 82-87
+ios/RunnerTests/RunnerTests.swift
+  781c337594d359f9 10409-10481,15762,16379,16412,16419,16430,16437,16486,16504,16656,16662,16665,16693,16789,17099,17331,17343,17348,22058-22065,22067-22068,22080,22083,22616-22619,24747-24749,24794-24796,25854,25902,26700
+  7df010962126142e 23551
+  1834e0961ff3486f 7,4784-4792,5137-5162,7985,8669-8678,9102-9207,10125-10126,10402-10408,10482-10502,10508-10513,17859,17880,19920-19931,19934,19937-19942,19944-19957,19959-20009,20013-20017,20020-20073,20077,20080,20082-20083,20085-20088,20090-20093,20097-20110,20120,20123-20127,20129-20153,20155-20156,20158-20169,22157,27481-27505,28219,28249,28280,30391,30399-30416,30419,30436-30439
+  a389fd3febef2732 416-426,491,513-514,516-519,522,536,539-541,543-620,623-627,629-730,764-810,822-857,1300-1329,3485,3498,3501,3509-3552
+  a39571aebe24991b 2,4668,4673-4694,4742-4747,4903,4906-4907,4916,4928-4998,17211,17231-17236,17240-17295,19890-19913,19915-19917,23027,23837-23958,25238
+  9bb4866a98d950f6 811-812
+ios/Runner/PrivacyInfo.xcprivacy
+  6bdfebe595ff64e5 1-23
+ios/Runner.xcodeproj/project.pbxproj
+  311b1e1acd433d82 734,752,918,941
+  6bdfebe595ff64e5 30,44,53,59,74,86,89,139-140,145,148,163,186,197,248,287,304-305,319,364-366,578,589,614-615,622,671-672,744,765,931,951
+ios/Runner/CameraCore/Gallery/CameraCatalogQueryEngine.swift
+  781c337594d359f9 129-130,132
+  1834e0961ff3486f 123-127,131,133-137,139,145-149
+ios/Runner/NativePhotoPreviewViewController.swift
+  1834e0961ff3486f 728-731
+ios/Shared/CameraSessionActivityAttributes.swift
+  a389fd3febef2732 13-14,24-29
+ios/Runner/CameraVendorRealtimeGalleryService.swift
+  1834e0961ff3486f 130-133,163-165,174-175,382,384-388,390,1104-1110,1150,1163,1478,1504-1505,1529,1546-1547,1698-1705,1713-1714
+ios/Runner/NativeConnectViewController.swift
+  1834e0961ff3486f 274,1808-1811
+ios/Runner/CamTransferPaywallViewController.swift
+  1834e0961ff3486f 7,9-14,17,19-26,32,37-44,47-51,53-67,69-151,153-165,170-171,176-185,188-194,197-206,209-226,231,233-278,280-288,291-294,297,299,301-305,308,313-315,317-318,320-324,328,330-333,336,342-345,351-352,355,560-569,572-573,575,578,580-582,584-585,587-588,590-591,593-596,598-599,602-612,614-625,627,632-636,641-650
+  7df010962126142e 166-169,172-175,360-364,366,368-376,379-556
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "51361664fedea7a15320505124660818b86b5201",
+  "prompts": {
+    "1834e0961ff3486f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0c2dc-9381-7b02-9f8d-bcf8096ce3b7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 1281,
+      "overriden_lines": 0
+    },
+    "311b1e1acd433d82": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a04134-a1ef-7393-b4d5-1b66a9d65f89",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 7,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/0b3a0d09114dbadf7afe4085902c732e2e2f7ec3c735b0440e11abda7b88a36a"
+    },
+    "493f25a8d6bb65d2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0340a-e7b4-7c90-9729-8b83cf26b39f",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 880,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/018908d4047ed42995d650b2af1f3f55bb85bf3a6d39c3898bcec11196c23879"
+    },
+    "6bdfebe595ff64e5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21ff6-cdbc-7101-8db9-b4665541d990",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 102,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/7260e2ce21e2b56924e83273a302676f68af10fde9d77df6e59afd34616eee38"
+    },
+    "781c337594d359f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a13e95-208c-79d2-9dd9-1ca2c9bfbd56",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 182,
+      "overriden_lines": 0
+    },
+    "7df010962126142e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17b69-4452-7f12-937f-68d20744fc67",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 316,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/fa5fc70d2600f6ffc2999723288076185ce59e4e9e8461b17026d1482b78997e"
+    },
+    "9bb4866a98d950f6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019f69d0-9683-7fd3-91e8-14891c19c9b5",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 2,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/46566c745d7b8714a8ad14f1b134d561d6926c04664102ca249394a66809b7a9"
+    },
+    "a389fd3febef2732": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0aa2e-b03d-7c20-b6e0-24b5f1761100",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 1744,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/89141cb756eab6a06d86a22fe9e3890270480e0b964b300c3ca35ff518ed826d"
+    },
+    "a39571aebe24991b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a195cd-a4b9-7d30-99c6-3b2a721ebda1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 412,
+      "overriden_lines": 0
+    }
+  }
+}
