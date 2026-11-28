@@ -102,7 +102,10 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
     )
     zoomOutButton.accessibilityLabel = "缩小照片网格"
     zoomInButton.accessibilityLabel = "放大照片网格"
-    navigationItem.rightBarButtonItems = [zoomInButton, zoomOutButton]
+    navigationItem.rightBarButtonItems = [
+      UIBarButtonItem(title: "试用 / 购买", style: .plain, target: self, action: #selector(purchaseAccessTapped)),
+      zoomInButton, zoomOutButton
+    ]
     service.delegate = self
     service.downloadProgressHandler = { [weak self] itemID, completedBytes, totalBytes in
       guard let self else { return }
@@ -125,6 +128,7 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
+    CamTransferProAccessController.shared.startTrialIfNeeded(for: .wired)
     previousInteractivePopGestureEnabled = navigationController?.interactivePopGestureRecognizer?.isEnabled
     updateNavigationLock()
   }
@@ -558,11 +562,20 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
     }
   }
 
+  @objc private func purchaseAccessTapped() {
+    presentCamTransferPaywall(connection: .wired)
+  }
+
   @objc private func importTapped() {
     importItems(state.selectedImportableItems, completionPrefix: "导入完成")
   }
 
   @objc private func deleteTapped() {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
     let items = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
     guard !items.isEmpty else { return }
     let alert = UIAlertController(
@@ -582,6 +595,11 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
   }
 
   private func performDelete(_ items: [WiredCameraImportItem]) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
     let currentItems = WiredCameraDeletePolicy.selectedItems(from: state, isDeleting: isDeleting)
     guard currentItems.map(\.id) == items.map(\.id) else { return }
     isDeleting = true
@@ -609,6 +627,11 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
   }
 
   private func importItems(_ items: [WiredCameraImportItem], completionPrefix: String) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+      return
+    }
+
     guard !items.isEmpty, !state.isImporting else { return }
 
     state.isImporting = true
@@ -749,6 +772,7 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
   }
 
   private func attemptAutoImportIfNeeded() {
+    guard CamTransferProAccessController.shared.canModify(.wired) else { return }
     guard state.isLiveCatalogReady, !state.isImporting else { return }
     let items = WiredCameraAutoImportPolicy.itemsToImport(from: state)
       .filter { !autoImportAttemptedItemIDs.contains($0.id) }
@@ -1313,6 +1337,12 @@ final class WiredCameraImportViewController: UIViewController, UIGestureRecogniz
       },
       onImport: { [weak self] item in
         guard let self else { return }
+        guard CamTransferProAccessController.shared.canModify(.wired) else {
+          self.dismiss(animated: true) {
+            self.presentCamTransferPaywall(connection: .wired, reason: .trialEnded(.wired))
+          }
+          return
+        }
         self.importItems([item], completionPrefix: "单张导入完成")
         self.dismiss(animated: true)
       }

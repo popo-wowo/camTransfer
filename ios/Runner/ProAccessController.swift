@@ -1,62 +1,49 @@
 import StoreKit
 import UIKit
 
-struct CamTransferProPaywallConfiguration {
-  var trialText: String = "7 天免费试用"
-  var freePlanText: String = "试用后每天 20 张 JPG"
-  var monthlyPriceText: String = "¥6/月"
-  var lifetimePriceText: String = "¥50"
-  var lifetimeValueText: String = "约 9 个月回本"
-  var featuredPlanID: String = "lifetime"
-}
+enum CamTransferProPurchaseOption: String, CaseIterable {
+  case wired, wireless, complete, upgradeFromWired, upgradeFromWireless
 
-enum CamTransferProPurchaseOption: CaseIterable {
-  case monthly
-  case lifetime
-
-  var productID: String {
-    switch self {
-    case .monthly:
-      return "com.camtransfer.app.pro.monthly"
-    case .lifetime:
-      return "com.camtransfer.app.pro.lifetime"
-    }
-  }
-
+  var productID: String { "com.camtransfer.app.pro." + rawValue }
   var fallbackPriceText: String {
     switch self {
-    case .monthly:
-      return CamTransferProAccessController.shared.configuration.monthlyPriceText
-    case .lifetime:
-      return CamTransferProAccessController.shared.configuration.lifetimePriceText
+    case .wired: return "¥29"
+    case .wireless: return "¥69"
+    case .complete: return "¥88"
+    case .upgradeFromWired: return "¥59"
+    case .upgradeFromWireless: return "¥19"
+    }
+  }
+  var title: String {
+    switch self {
+    case .wired: return "有线版"
+    case .wireless: return "无线版"
+    case .complete: return "完整版"
+    case .upgradeFromWired, .upgradeFromWireless: return "升级完整版"
     }
   }
 }
 
 enum CamTransferProRestrictionReason {
-  case nonJPG
-  case tooManyFiles(limit: Int)
-  case dailyLimitReached(limit: Int)
-
-  var title: String {
-    switch self {
-    case .nonJPG:
-      return "原图格式需要 Pro"
-    case .tooManyFiles:
-      return "批量导出需要 Pro"
-    case .dailyLimitReached:
-      return "今天的免费额度已用完"
-    }
-  }
-
+  case trialEnded(CamTransferProConnection)
+  var title: String { "30 天试用已结束" }
   var message: String {
+    "仍可连接相机并浏览照片。购买对应版本后，即可继续下载、导出和删除相机照片。"
+  }
+}
+
+enum CamTransferProConnection: String, CaseIterable {
+  case wired
+  case wireless
+
+  var title: String { self == .wired ? "有线" : "无线" }
+
+  var trialStartDateKey: String {
     switch self {
-    case .nonJPG:
-      return "免费版每天可导出 20 张 JPG。RAW、HEIF、原图和批量导出可升级 Pro 解锁。"
-    case .tooManyFiles(let limit):
-      return "免费版每天最多导出 \(limit) 张 JPG。升级 Pro 后不限张数。"
-    case .dailyLimitReached(let limit):
-      return "免费版每天可导出 \(limit) 张 JPG。明天可继续免费导出，或现在升级 Pro。"
+    case .wired:
+      return "camtransfer.pro.wiredTrialStartDate.v1"
+    case .wireless:
+      return "camtransfer.pro.wirelessTrialStartDate.v1"
     }
   }
 }
@@ -65,121 +52,118 @@ final class CamTransferProAccessController {
   static let shared = CamTransferProAccessController()
 
   private let proUnlockedKey = "camtransfer.pro.unlocked.v1"
-  private let dailyUsageKey = "camtransfer.pro.freeDailyUsage.v1"
-  private let trialStartDateKey = "camtransfer.pro.trialStartDate.v1"
+  private let purchasedProductsKey = "camtransfer.pro.purchasedProducts.v2"
   private let calendar = Calendar(identifier: .gregorian)
-
-  var configuration = CamTransferProPaywallConfiguration()
-  let freeDailyJPGDownloadLimit = 20
-  let freeTrialLengthDays = 7
+  let freeTrialLengthDays = 30
+  private(set) var purchasedProductIDs: Set<String> {
+    get { Set(UserDefaults.standard.stringArray(forKey: purchasedProductsKey) ?? []) }
+    set { UserDefaults.standard.set(Array(newValue), forKey: purchasedProductsKey) }
+  }
 
   var isProUnlocked: Bool {
-    get { UserDefaults.standard.bool(forKey: proUnlockedKey) }
-    set { UserDefaults.standard.set(newValue, forKey: proUnlockedKey) }
+    get { isPurchased(.wired) && isPurchased(.wireless) }
+    set {
+      replacePurchasedProducts(newValue ? [CamTransferProPurchaseOption.complete.productID] : [])
+    }
   }
 
   private init() {}
 
+  func replacePurchasedProducts(_ ids: Set<String>) {
+    purchasedProductIDs = ids
+    UserDefaults.standard.removeObject(forKey: proUnlockedKey)
+  }
+
+  func isPurchased(_ connection: CamTransferProConnection) -> Bool {
+    let ids = purchasedProductIDs
+    if ids.contains("com.camtransfer.app.pro.lifetime") || ids.contains("com.camtransfer.app.pro.monthly") || ids.contains(CamTransferProPurchaseOption.complete.productID) {
+      return true
+    }
+    let wired = ids.contains(CamTransferProPurchaseOption.wired.productID)
+    let wireless = ids.contains(CamTransferProPurchaseOption.wireless.productID)
+    if wired && ids.contains(CamTransferProPurchaseOption.upgradeFromWired.productID) { return true }
+    if wireless && ids.contains(CamTransferProPurchaseOption.upgradeFromWireless.productID) { return true }
+    return connection == .wired ? wired : wireless
+  }
+
+  func canModify(_ connection: CamTransferProConnection, now: Date = Date()) -> Bool {
+    isPurchased(connection) || isTrialActive(for: connection, now: now)
+  }
+
   func restriction(for items: [CameraVendorGalleryItem], now: Date = Date()) -> CamTransferProRestrictionReason? {
-    guard !isProUnlocked else { return nil }
-    guard !isTrialActive(now: now) else { return nil }
-    guard !items.isEmpty else { return nil }
-    if items.contains(where: { $0.formatLabel.uppercased() != "JPG" }) {
-      return .nonJPG
-    }
-    let remaining = remainingFreeJPGDownloads(now: now)
-    if remaining <= 0 {
-      return .dailyLimitReached(limit: freeDailyJPGDownloadLimit)
-    }
-    if items.count > remaining {
-      return .tooManyFiles(limit: freeDailyJPGDownloadLimit)
-    }
-    return nil
+    !items.isEmpty && !canModify(.wireless, now: now) ? .trialEnded(.wireless) : nil
   }
 
-  func registerFreeDownloads(items: [CameraVendorGalleryItem], now: Date = Date()) {
-    guard !isProUnlocked else { return }
-    guard !isTrialActive(now: now) else { return }
-    let jpgCount = items.filter { $0.formatLabel.uppercased() == "JPG" }.count
-    guard jpgCount > 0 else { return }
-    var usage = dailyUsage(now: now)
-    usage.count += jpgCount
-    saveDailyUsage(usage)
+  func purchaseOptions(for connection: CamTransferProConnection) -> [CamTransferProPurchaseOption] {
+    if isProUnlocked { return [] }
+    if isPurchased(.wired) { return [.upgradeFromWired] }
+    if isPurchased(.wireless) { return [.upgradeFromWireless] }
+    return connection == .wired ? [.wired, .complete, .wireless] : [.wireless, .complete, .wired]
   }
 
-  func remainingFreeJPGDownloads(now: Date = Date()) -> Int {
-    max(0, freeDailyJPGDownloadLimit - dailyUsage(now: now).count)
+  func canPurchase(_ option: CamTransferProPurchaseOption) -> Bool {
+    purchaseOptions(for: .wired).contains(option)
   }
 
-  func isTrialActive(now: Date = Date()) -> Bool {
-    let startDate = trialStartDate(now: now)
+  func hasTrialStarted(for connection: CamTransferProConnection) -> Bool {
+    trialStartDate(for: connection) != nil
+  }
+
+  func startTrialIfNeeded(for connection: CamTransferProConnection, now: Date = Date()) {
+    guard !hasTrialStarted(for: connection) else { return }
+    UserDefaults.standard.set(now, forKey: connection.trialStartDateKey)
+  }
+
+  func isTrialActive(for connection: CamTransferProConnection = .wireless, now: Date = Date()) -> Bool {
+    guard let startDate = trialStartDate(for: connection) else { return false }
     guard let endDate = calendar.date(byAdding: .day, value: freeTrialLengthDays, to: startDate) else {
       return false
     }
     return now < endDate
   }
 
-  func trialDaysRemaining(now: Date = Date()) -> Int {
-    let startDate = trialStartDate(now: now)
+  func trialDaysRemaining(for connection: CamTransferProConnection = .wireless, now: Date = Date()) -> Int {
+    guard let startDate = trialStartDate(for: connection) else { return 0 }
     guard let endDate = calendar.date(byAdding: .day, value: freeTrialLengthDays, to: startDate) else {
       return 0
     }
-    let remaining = calendar.dateComponents([.day], from: now, to: endDate).day ?? 0
-    return max(0, min(freeTrialLengthDays, remaining + 1))
+    let remaining = Int(ceil(endDate.timeIntervalSince(now) / 86_400))
+    return max(0, min(freeTrialLengthDays, remaining))
   }
 
   #if DEBUG
   func resetForTesting() {
     UserDefaults.standard.removeObject(forKey: proUnlockedKey)
-    UserDefaults.standard.removeObject(forKey: dailyUsageKey)
-    UserDefaults.standard.removeObject(forKey: trialStartDateKey)
+    UserDefaults.standard.removeObject(forKey: purchasedProductsKey)
+    for connection in CamTransferProConnection.allCases {
+      UserDefaults.standard.removeObject(forKey: connection.trialStartDateKey)
+    }
   }
 
-  func setTrialStartDateForTesting(_ date: Date) {
-    UserDefaults.standard.set(date, forKey: trialStartDateKey)
+  func setTrialStartDateForTesting(_ date: Date, for connection: CamTransferProConnection = .wireless) {
+    UserDefaults.standard.set(date, forKey: connection.trialStartDateKey)
   }
   #endif
 
-  private func trialStartDate(now: Date) -> Date {
-    if let date = UserDefaults.standard.object(forKey: trialStartDateKey) as? Date {
-      return date
-    }
-    UserDefaults.standard.set(now, forKey: trialStartDateKey)
-    return now
+  private func trialStartDate(for connection: CamTransferProConnection) -> Date? {
+    UserDefaults.standard.object(forKey: connection.trialStartDateKey) as? Date
   }
 
-  private func dailyUsage(now: Date) -> DailyUsage {
-    let dateKey = Self.dayKey(for: now, calendar: calendar)
-    guard let raw = UserDefaults.standard.dictionary(forKey: dailyUsageKey),
-          raw["date"] as? String == dateKey,
-          let count = raw["count"] as? Int else {
-      return DailyUsage(date: dateKey, count: 0)
-    }
-    return DailyUsage(date: dateKey, count: count)
-  }
-
-  private func saveDailyUsage(_ usage: DailyUsage) {
-    UserDefaults.standard.set(["date": usage.date, "count": usage.count], forKey: dailyUsageKey)
-  }
-
-  private static func dayKey(for date: Date, calendar: Calendar) -> String {
-    let components = calendar.dateComponents([.year, .month, .day], from: date)
-    return "\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
-  }
-}
-
-private struct DailyUsage {
-  var date: String
-  var count: Int
 }
 
 enum CamTransferProStoreError: LocalizedError {
+  case trialEnded
+  case ineligiblePurchase
   case productUnavailable
   case pendingApproval
   case unverifiedTransaction
 
   var errorDescription: String? {
     switch self {
+    case .trialEnded:
+      return "试用已结束，请购买对应版本后继续下载或删除相机照片。"
+    case .ineligiblePurchase:
+      return "购买状态已变化，请恢复购买后重新选择套餐。"
     case .productUnavailable:
       return "暂时无法连接 App Store 商品。请确认内购商品已在 App Store Connect 配置，或稍后再试。"
     case .pendingApproval:
@@ -190,10 +174,29 @@ enum CamTransferProStoreError: LocalizedError {
   }
 }
 
+enum CamTransferProStoreDiagnostics {
+  static func errorCodes(_ error: Error) -> String {
+    var current: NSError? = error as NSError
+    var codes: [String] = []
+    var visited = Set<ObjectIdentifier>()
+    while let error = current, codes.count < 8, visited.insert(ObjectIdentifier(error)).inserted {
+      codes.append("\(error.domain):\(error.code)")
+      current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return codes.joined(separator: " > ")
+  }
+
+  static func log(_ event: String) {
+    CameraVendorFileLogger.log("[STOREKIT] \(event)")
+  }
+}
+
+@MainActor
 final class CamTransferProStore {
   static let shared = CamTransferProStore(access: .shared)
 
   private let access: CamTransferProAccessController
+  private var refreshRevision: UInt64 = 0
   private var transactionUpdatesTask: Task<Void, Never>?
   private(set) var productsByID: [String: Product] = [:]
 
@@ -209,13 +212,23 @@ final class CamTransferProStore {
   }
 
   var productIDs: [String] {
-    CamTransferProPurchaseOption.allCases.map(\.productID)
+    CamTransferProPurchaseOption.allCases.map(\.productID) + ["com.camtransfer.app.pro.lifetime", "com.camtransfer.app.pro.monthly"]
   }
 
   func loadProducts() async throws -> [Product] {
-    let products = try await Product.products(for: productIDs)
-    productsByID = Dictionary(uniqueKeysWithValues: products.map { ($0.id, $0) })
-    return productIDs.compactMap { productsByID[$0] }
+    do {
+      let products = try await Product.products(for: productIDs)
+      productsByID = Dictionary(uniqueKeysWithValues: products.map { ($0.id, $0) })
+      let country = await Storefront.current?.countryCode ?? "unknown"
+      let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+      let receipt = Bundle.main.appStoreReceiptURL?.lastPathComponent ?? "none"
+      let currencies = Set(products.map { $0.priceFormatStyle.currencyCode }).sorted().joined(separator: ",")
+      CamTransferProStoreDiagnostics.log("products.loaded build=\(build) receipt=\(receipt) storefront=\(country) currencies=\(currencies) count=\(products.count)")
+      return productIDs.compactMap { productsByID[$0] }
+    } catch {
+      CamTransferProStoreDiagnostics.log("products.failed errors=\(CamTransferProStoreDiagnostics.errorCodes(error))")
+      throw error
+    }
   }
 
   func product(for option: CamTransferProPurchaseOption) async throws -> Product {
@@ -231,17 +244,32 @@ final class CamTransferProStore {
 
   @discardableResult
   func purchase(_ option: CamTransferProPurchaseOption) async throws -> Bool {
+    _ = await refreshPurchasedEntitlements()
+    guard access.canPurchase(option) else { throw CamTransferProStoreError.ineligiblePurchase }
     let product = try await product(for: option)
-    let result = try await product.purchase()
+    guard product.type == .nonConsumable else { throw CamTransferProStoreError.productUnavailable }
+    CamTransferProStoreDiagnostics.log("purchase.begin product=\(product.id) currency=\(product.priceFormatStyle.currencyCode)")
+    let result: Product.PurchaseResult
+    do {
+      result = try await product.purchase()
+    } catch {
+      CamTransferProStoreDiagnostics.log("purchase.failed errors=\(CamTransferProStoreDiagnostics.errorCodes(error))")
+      throw error
+    }
     switch result {
     case .success(let verificationResult):
       let transaction = try verifiedTransaction(from: verificationResult)
-      apply(transaction: transaction)
+      if #available(iOS 16.0, *) {
+        CamTransferProStoreDiagnostics.log("purchase.verified product=\(transaction.productID) environment=\(transaction.environment.rawValue)")
+      }
+      _ = await refreshPurchasedEntitlements()
       await transaction.finish()
       return true
     case .userCancelled:
+      CamTransferProStoreDiagnostics.log("purchase.cancelled")
       return false
     case .pending:
+      CamTransferProStoreDiagnostics.log("purchase.pending")
       throw CamTransferProStoreError.pendingApproval
     @unknown default:
       return false
@@ -256,17 +284,20 @@ final class CamTransferProStore {
 
   @discardableResult
   func refreshPurchasedEntitlements() async -> Bool {
-    var hasActiveProEntitlement = false
+    refreshRevision &+= 1
+    let revision = refreshRevision
+    var activeIDs = Set<String>()
     for await verificationResult in Transaction.currentEntitlements {
       guard let transaction = try? verifiedTransaction(from: verificationResult) else {
         continue
       }
       if isActiveProTransaction(transaction) {
-        hasActiveProEntitlement = true
+        activeIDs.insert(transaction.productID)
       }
     }
-    access.isProUnlocked = hasActiveProEntitlement
-    return hasActiveProEntitlement
+    guard revision == refreshRevision else { return access.isPurchased(.wired) || access.isPurchased(.wireless) }
+    access.replacePurchasedProducts(activeIDs)
+    return !activeIDs.isEmpty
   }
 
   private func listenForTransactionUpdates() async {
@@ -274,7 +305,7 @@ final class CamTransferProStore {
       guard let transaction = try? verifiedTransaction(from: verificationResult) else {
         continue
       }
-      apply(transaction: transaction)
+      _ = await refreshPurchasedEntitlements()
       await transaction.finish()
     }
   }
@@ -288,11 +319,6 @@ final class CamTransferProStore {
     }
   }
 
-  private func apply(transaction: Transaction) {
-    guard productIDs.contains(transaction.productID) else { return }
-    access.isProUnlocked = isActiveProTransaction(transaction)
-  }
-
   private func isActiveProTransaction(_ transaction: Transaction, now: Date = Date()) -> Bool {
     guard productIDs.contains(transaction.productID) else { return false }
     guard transaction.revocationDate == nil else { return false }
@@ -304,11 +330,11 @@ final class CamTransferProStore {
 }
 
 extension UIViewController {
-  func presentCamTransferPaywall(reason: CamTransferProRestrictionReason? = nil) {
-    let controller = CamTransferPaywallViewController(reason: reason)
+  func presentCamTransferPaywall(connection: CamTransferProConnection = .wireless, reason: CamTransferProRestrictionReason? = nil) {
+    let controller = CamTransferPaywallViewController(connection: connection, reason: reason)
     controller.modalPresentationStyle = .pageSheet
     if let sheet = controller.sheetPresentationController {
-      sheet.detents = [.medium()]
+      sheet.detents = [.large()]
       sheet.prefersGrabberVisible = true
       sheet.preferredCornerRadius = 28
     }

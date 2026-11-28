@@ -16,6 +16,7 @@ struct CameraGalleryCatalogItem: Equatable, Sendable {
   let byteSizeText: String
   let compressedSize: UInt32?
   let orientation: Int?
+  let downloadModeLabel: String?
   let formatHints: Set<CameraGalleryFormatHint>
   var thumbnailData: Data? = nil
 
@@ -27,6 +28,7 @@ struct CameraGalleryCatalogItem: Equatable, Sendable {
     byteSizeText: String,
     compressedSize: UInt32? = nil,
     orientation: Int? = nil,
+    downloadModeLabel: String? = nil,
     formatHints: Set<CameraGalleryFormatHint> = [],
     thumbnailData: Data? = nil
   ) {
@@ -37,6 +39,7 @@ struct CameraGalleryCatalogItem: Equatable, Sendable {
     self.byteSizeText = byteSizeText
     self.compressedSize = compressedSize
     self.orientation = orientation
+    self.downloadModeLabel = downloadModeLabel
     self.formatHints = formatHints
     self.thumbnailData = thumbnailData
   }

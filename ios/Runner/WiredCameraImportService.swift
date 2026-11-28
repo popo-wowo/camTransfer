@@ -185,6 +185,9 @@ final class WiredCameraImportService: NSObject {
   }
 
   func downloadFile(for itemID: String) async throws -> WiredCameraDownloadedFile {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      throw CamTransferProStoreError.trialEnded
+    }
     guard let file = filesByID[itemID] else {
       throw NSError(
         domain: "WiredCameraImportService",
@@ -270,6 +273,9 @@ final class WiredCameraImportService: NSObject {
   }
 
   func requestPreview(for itemID: String) async throws -> UIImage {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      throw CamTransferProStoreError.trialEnded
+    }
     guard let file = filesByID[itemID] else {
       throw NSError(
         domain: "WiredCameraImportService.Preview",
@@ -321,6 +327,10 @@ final class WiredCameraImportService: NSObject {
     for itemIDs: [String],
     completion: @escaping (Result<WiredCameraDeleteResult, Error>) -> Void
   ) {
+    guard CamTransferProAccessController.shared.canModify(.wired) else {
+      completion(.failure(CamTransferProStoreError.trialEnded))
+      return
+    }
     guard let camera = activeCamera, camera.hasOpenSession else {
       completion(.failure(deleteError(code: 10, message: "相机会话未打开，请重新连接后再试")))
       return
@@ -620,6 +630,10 @@ final class WiredCameraImportService: NSObject {
           let nsError = error as NSError?
           guard nsError?.code == WiredCameraImageReadPolicy.thumbnailNotAvailableErrorCode || error == nil else {
             self.finishThumbnailRequest(itemID: itemID, error: error)
+            return
+          }
+          guard CamTransferProAccessController.shared.canModify(.wired) else {
+            self.finishThumbnailRequest(itemID: itemID, error: CamTransferProStoreError.trialEnded)
             return
           }
           let message = "CamTransferWired thumbnail unavailable item=\(itemID) fallback=original-read"

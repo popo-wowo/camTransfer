@@ -271,7 +271,7 @@ enum NativeHomePairingPreparationLayoutPolicy {
 }
 
 enum NativeHomeHeaderLayoutPolicy {
-  static let showsProEntry = false
+  static let showsProEntry = true
 }
 
 enum NativeHomePairedCameraCardLayoutPolicy {
@@ -292,9 +292,10 @@ enum NativeHomeCameraSearchActionPolicy {
 enum NativeHomePassiveConnectionResetPolicy {
   static func shouldResetOnViewWillAppear(
     isRootHome: Bool,
-    isEnteringGalleryFromRememberedCamera: Bool
+    isEnteringGalleryFromRememberedCamera: Bool,
+    isConnectionWorkerActive: Bool = false
   ) -> Bool {
-    isRootHome && !isEnteringGalleryFromRememberedCamera
+    isRootHome && !isEnteringGalleryFromRememberedCamera && !isConnectionWorkerActive
   }
 }
 
@@ -1049,7 +1050,8 @@ final class NativeConnectViewController: UIViewController {
       && navigationController?.viewControllers.count == 1
     if NativeHomePassiveConnectionResetPolicy.shouldResetOnViewWillAppear(
       isRootHome: isRootHome,
-      isEnteringGalleryFromRememberedCamera: isEnteringGalleryFromRememberedCamera
+      isEnteringGalleryFromRememberedCamera: isEnteringGalleryFromRememberedCamera,
+      isConnectionWorkerActive: cameraSessionRuntime.isConnectionWorkerActive
     ) {
       // We've returned to the home screen; clear stale BLE/PTP flags so the
       // next "Connect" tap is guaranteed to actually start a new attempt.
@@ -1748,6 +1750,10 @@ final class NativeConnectViewController: UIViewController {
     overlay.configure(deviceName: deviceName)
     overlay.onCancel = { [weak self, weak overlay] in
       guard let self else { return }
+      CameraVendorFileLogger.log(
+        "[CONNECTING_OVERLAY_CANCEL_TAPPED] workerActive=\(self.cameraSessionRuntime.isConnectionWorkerActive) " +
+        "rememberedEntry=\(self.isEnteringGalleryFromRememberedCamera)"
+      )
       overlay?.onCancel = nil
       let transportBinding = self.cameraSessionRuntime.currentTransportBinding
       if !self.cameraSessionRuntime.cancelRecoveredDownloadFromConnectionOverlay() {

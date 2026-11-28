@@ -880,7 +880,6 @@ final class CameraVendorPtpSession {
     try requestCameraVendorCurrentObjectHandleSnapshot(stage: "initial-camera-catalog-recovery")
   }
 
-
   private func performCameraVendorReservedReceiveDiagnosticHandshake() throws {
     report("[OBS] PTP_RESERVED_RECEIVE_DIAGNOSTIC_HANDSHAKE_BEGIN")
 
@@ -2384,8 +2383,19 @@ final class CameraVendorPtpSession {
     }
 
     guard CameraVendorThumbnailFetchPolicy.shouldUsePartialPreviewFallback else {
-      throw standardGetThumbError ?? NSError(
+    if let standardGetThumbError {
+      throw NSError(
         domain: "CameraVendorPtpSession",
+        code: Int(CameraVendorPtpOperationCode.getThumb),
+        userInfo: [
+          NSLocalizedDescriptionKey: standardGetThumbError.localizedDescription,
+          "operationCode": NSNumber(value: UInt16(CameraVendorPtpOperationCode.getThumb)),
+          NSUnderlyingErrorKey: standardGetThumbError
+        ]
+      )
+    }
+    throw NSError(
+      domain: "CameraVendorPtpSession",
         code: Int(CameraVendorPtpOperationCode.getThumb),
         userInfo: [
           NSLocalizedDescriptionKey: "Thumbnail fallback is disabled"

@@ -16,6 +16,8 @@ targets:
     sources:
       - path: Runner
       - path: Shared
+      - path: Runner/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - target: CameraSessionActivityWidget
         embed: true
@@ -32,6 +34,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: CamTransfer 需要访问本地网络以连接相机
+        ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: CamTransfer 需要把下载的照片保存到你的相册
         NSPhotoLibraryUsageDescription: CamTransfer 需要读取系统相册，以显示和确认已下载的照片
         NSSupportsLiveActivities: true
@@ -51,6 +54,7 @@ targets:
         CURRENT_PROJECT_VERSION: 6
         MARKETING_VERSION: 1.0
         GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: 1
     attributes:
       SystemCapabilities:
         com.apple.AccessWiFi:
@@ -80,6 +84,7 @@ targets:
         MARKETING_VERSION: 1.0
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: 1
   RunnerTests:
     type: bundle.unit-test
     platform: iOS
@@ -101,6 +106,8 @@ schemes:
       targets:
         Runner: all
         RunnerTests: [test]
+    run:
+      config: Debug
     test:
       targets:
         - RunnerTests

@@ -2,6 +2,7 @@ import CoreBluetooth
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import NetworkExtension
 import UIKit
 import os.log
@@ -655,11 +656,15 @@ extension UInt32 {
 
 enum CameraVendorImageDataNormalizer {
   static func imageData(from data: Data) -> Data {
+    let heif = heifData(from: data)
+    if isHeifContainer(heif) {
+      return heif
+    }
     let jpeg = jpegData(from: data)
     if jpeg.count != data.count || (jpeg.count >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8) {
       return jpeg
     }
-    return heifData(from: data)
+    return data
   }
 
   static func jpegData(from data: Data) -> Data {
@@ -706,6 +711,95 @@ enum CameraVendorImageDataNormalizer {
       return data.subdata(in: boxStart..<data.endIndex)
     }
     return data
+  }
+
+  private static func isHeifContainer(_ data: Data) -> Bool {
+    guard data.count >= 12 else { return false }
+    let ftyp = Data([0x66, 0x74, 0x79, 0x70])
+    let brands: Set<Data> = [
+      Data("heic".utf8), Data("heix".utf8), Data("hevc".utf8),
+      Data("hevx".utf8), Data("heis".utf8), Data("hevm".utf8),
+      Data("heif".utf8), Data("mif1".utf8), Data("msf1".utf8),
+    ]
+    for index in data.indices.dropFirst(4) where index + 8 <= data.count {
+      guard data[index..<(index + 4)] == ftyp else { continue }
+      return brands.contains(Data(data[(index + 4)..<(index + 8)]))
+    }
+    return false
+  }
+}
+
+struct CameraVendorPhotoMetadata: Equatable, Sendable {
+  let make: String?
+  let model: String?
+  let lensModel: String?
+  let focalLength: String?
+  let fNumber: String?
+  let exposureTime: String?
+  let iso: String?
+  let dateTimeOriginal: String?
+}
+
+enum CameraVendorPhotoMetadataReader {
+  static func read(from url: URL) -> CameraVendorPhotoMetadata? {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary? else {
+      return nil
+    }
+    let tiff = properties[kCGImagePropertyTIFFDictionary] as? NSDictionary
+    let exif = properties[kCGImagePropertyExifDictionary] as? NSDictionary
+    let metadata = CameraVendorPhotoMetadata(
+      make: stringValue(tiff?[kCGImagePropertyTIFFMake]),
+      model: stringValue(tiff?[kCGImagePropertyTIFFModel]),
+      lensModel: stringValue(exif?[kCGImagePropertyExifLensModel]),
+      focalLength: lengthValue(exif?[kCGImagePropertyExifFocalLength]),
+      fNumber: fNumberValue(exif?[kCGImagePropertyExifFNumber]),
+      exposureTime: exposureValue(exif?[kCGImagePropertyExifExposureTime]),
+      iso: isoValue(exif?[kCGImagePropertyExifISOSpeedRatings]),
+      dateTimeOriginal: stringValue(exif?[kCGImagePropertyExifDateTimeOriginal])
+    )
+    return metadata.make == nil && metadata.model == nil && metadata.lensModel == nil &&
+      metadata.focalLength == nil && metadata.fNumber == nil && metadata.exposureTime == nil &&
+      metadata.iso == nil && metadata.dateTimeOriginal == nil ? nil : metadata
+  }
+
+  private static func stringValue(_ value: Any?) -> String? {
+    guard let value else { return nil }
+    return (value as? String) ?? String(describing: value)
+  }
+
+  private static func doubleValue(_ value: Any?) -> Double? {
+    if let value = value as? NSNumber { return value.doubleValue }
+    if let value = value as? Double { return value }
+    if let value = value as? Int { return Double(value) }
+    return nil
+  }
+
+  private static func lengthValue(_ value: Any?) -> String? {
+    guard let value = doubleValue(value) else { return nil }
+    return "\(format(value)) mm"
+  }
+
+  private static func fNumberValue(_ value: Any?) -> String? {
+    guard let value = doubleValue(value) else { return nil }
+    return "f/\(format(value))"
+  }
+
+  private static func exposureValue(_ value: Any?) -> String? {
+    guard let value = doubleValue(value), value > 0 else { return nil }
+    return value >= 1 ? "\(format(value)) s" : "1/\(Int((1 / value).rounded())) s"
+  }
+
+  private static func isoValue(_ value: Any?) -> String? {
+    if let values = value as? [NSNumber], let first = values.first {
+      return "ISO \(first.intValue)"
+    }
+    guard let value = doubleValue(value) else { return nil }
+    return "ISO \(Int(value.rounded()))"
+  }
+
+  private static func format(_ value: Double) -> String {
+    value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
   }
 }
 
@@ -852,14 +946,16 @@ enum CameraVendorCameraPairingConfirmationPolicy {
 enum CameraVendorBluetoothConnectFailurePolicy {
   private static let cleanupRequiredTokens = [
     "peer removed pairing information",
-    "insufficient encryption",
-    "authentication",
-    "encryption",
   ]
 
   static func requiresSystemBluetoothPairingCleanup(for errorDescription: String?) -> Bool {
     let value = normalized(errorDescription)
     return cleanupRequiredTokens.contains { value.contains($0) }
+  }
+
+  static func requiresSystemBluetoothPairingCleanup(error: Error?) -> Bool {
+    guard let error else { return false }
+    return CameraVendorPairingProbePolicy.isPairingInvalidError(error)
   }
 
   static func shouldClearRememberedPairing(for errorDescription: String?) -> Bool {
@@ -888,7 +984,7 @@ enum CameraVendorSystemBluetoothPairingCleanupPolicy {
   static let requiredCleanupStatus = "请先删除本地蓝牙配对：在 iPhone 设置 > 蓝牙里忽略这台相机，再重新配对"
 
   static func requiresCleanup(defaults: UserDefaults = .standard) -> Bool {
-    clearLegacyUnverifiedRecordMisclassificationIfNeeded(defaults: defaults)
+    clearUnverifiedCleanupRequirementIfNeeded(defaults: defaults)
     return defaults.bool(forKey: cleanupRequiredKey)
   }
 
@@ -902,13 +998,16 @@ enum CameraVendorSystemBluetoothPairingCleanupPolicy {
     defaults.removeObject(forKey: cleanupReasonKey)
   }
 
-  private static func clearLegacyUnverifiedRecordMisclassificationIfNeeded(
+  private static func clearUnverifiedCleanupRequirementIfNeeded(
     defaults: UserDefaults
   ) {
+    guard defaults.bool(forKey: cleanupRequiredKey) else { return }
     let reason = defaults.string(forKey: cleanupReasonKey) ?? ""
-    guard reason.hasPrefix("已配对记录缺少系统蓝牙有效性校验") else {
-      return
-    }
+    let hasVerifiedReason =
+      CameraVendorBluetoothConnectFailurePolicy.requiresSystemBluetoothPairingCleanup(for: reason)
+      || reason.hasPrefix("\(CBErrorDomain) code=\(CBError.peerRemovedPairingInformation.rawValue):")
+      || reason == "相机端已存在 App 配对标记，但本地没有一致配对记录"
+    guard !hasVerifiedReason else { return }
     clearCleanupRequired(defaults: defaults)
   }
 }
@@ -2205,18 +2304,48 @@ struct CameraVendorDownloadedFile {
   let fileURL: URL
   let filename: String
   let mediaType: CameraVendorDownloadedMediaType
+  let metadata: CameraVendorDownloadMetadata?
+  let downloadModeLabel: String
   let transferTiming: CameraVendorOriginalFileTransferTiming?
 
   init(
     fileURL: URL,
     filename: String,
     mediaType: CameraVendorDownloadedMediaType,
+    metadata: CameraVendorDownloadMetadata? = nil,
+    downloadModeLabel: String = "original",
     transferTiming: CameraVendorOriginalFileTransferTiming? = nil
   ) {
     self.fileURL = fileURL
     self.filename = filename
     self.mediaType = mediaType
+    self.metadata = metadata
+    self.downloadModeLabel = downloadModeLabel
     self.transferTiming = transferTiming
+  }
+}
+
+/// ObjectInfo fields that must survive the transport boundary and remain
+/// available to saving, history, recovery, and the download center.
+struct CameraVendorDownloadMetadata: Equatable, Sendable {
+  let handle: Int
+  let storageID: UInt32
+  let formatCode: UInt16
+  let compressedSize: UInt32
+  let thumbCompressedSize: UInt32
+  let filename: String
+  let captureDate: String
+  let orientation: Int?
+
+  init(info: CameraVendorCameraObjectInfo) {
+    handle = info.handle
+    storageID = info.storageID
+    formatCode = info.formatCode
+    compressedSize = info.compressedSize
+    thumbCompressedSize = info.thumbCompressedSize
+    filename = info.filename
+    captureDate = info.captureDate
+    orientation = info.orientation
   }
 }
 
@@ -4112,6 +4241,7 @@ final class CameraVendorBluetoothService: NSObject {
     guard continueAfterConnectedApplicationInfoHandshakeIfNeeded(on: peripheral) else {
       return
     }
+    encryptionRecoveryPolicy.reset()
     refreshPendingHandshakeSummary(using: peripheral)
     if completeQueuedPhonePairingConfirmationIfReady() {
       return
@@ -5955,16 +6085,15 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
     terminateRememberedGallery(
       .bleConnectFailed(reason: errorDescription ?? "unknown")
     )
-    if CameraVendorBluetoothConnectFailurePolicy.requiresSystemBluetoothPairingCleanup(for: errorDescription) {
-      requireSystemBluetoothPairingCleanup(reason: errorDescription ?? "didFailToConnect", peripheral: peripheral)
+    if CameraVendorBluetoothConnectFailurePolicy.requiresSystemBluetoothPairingCleanup(error: error),
+       let error = error as NSError? {
+      requireSystemBluetoothPairingCleanup(
+        reason: "\(error.domain) code=\(error.code): \(error.localizedDescription)",
+        peripheral: peripheral
+      )
       return
     }
-    updateStatus(
-      CameraVendorBluetoothConnectFailurePolicy.userFacingStatus(
-        for: errorDescription
-      ),
-      isBusy: false
-    )
+    updateStatus("连接失败，请重试", isBusy: false)
   }
 
   func centralManager(
@@ -6140,6 +6269,12 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
       switch encryptionRecoveryPolicy.consumeDisconnectAction() {
       case .requireManualCameraPairingMode:
         awaitingPairingReadyRediscovery = false
+        if rememberedPairedCamera?.peripheralID == peripheral.identifier {
+          appendLog("已配对相机的加密连接中断，保留配对记录，允许重新连接")
+          updateStatus("蓝牙加密连接中断，请重新连接相机", isBusy: false)
+          terminateRememberedGallery(.bleDisconnected)
+          return
+        }
         appendLog("ReferenceApp 配对未完成，不能把这次断开当成已配对")
         appendLog("请在相机上进入 Bluetooth > PAIRING，再回到 App 重新搜索连接")
         updateStatus("请先让相机进入 PAIRING 模式", isBusy: false)
@@ -6355,14 +6490,10 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
          error.code == CBATTError.insufficientEncryption.rawValue {
         appendLog("读取需要加密链路，等待本地蓝牙配对完成")
         if encryptionRecoveryPolicy.registerEncryptionFailureAndShouldRetry() {
-          appendLog("首次加密读取失败，等待断开后自动重连")
-          updateStatus("等待加密配对完成后重连", isBusy: true)
-          return
+          appendLog("等待系统完成加密配对；同一连接的后续加密错误不会清除配对记录")
         }
-        if encryptionRecoveryPolicy.shouldRequireSystemBluetoothCleanupAfterRetryExhausted() {
-          requireSystemBluetoothPairingCleanup(reason: error.localizedDescription, peripheral: peripheral)
-          return
-        }
+        updateStatus("等待系统蓝牙配对完成，请确认手机上的配对提示", isBusy: true)
+        return
       }
       appendLog("读取特征值失败 \(characteristic.uuid.uuidString): \(error.localizedDescription)")
       maybeStartPairing(on: peripheral)
@@ -6717,14 +6848,10 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
          error.code == CBATTError.insufficientEncryption.rawValue {
         appendLog("相机要求加密链路，需在系统弹窗中完成蓝牙配对")
         if encryptionRecoveryPolicy.registerEncryptionFailureAndShouldRetry() {
-          appendLog("检测到首次加密失败，等待断开后自动重连")
-          updateStatus("等待加密配对完成后重连", isBusy: true)
-          return
+          appendLog("等待系统完成加密配对；同一连接的后续加密错误不会清除配对记录")
         }
-        if encryptionRecoveryPolicy.shouldRequireSystemBluetoothCleanupAfterRetryExhausted() {
-          requireSystemBluetoothPairingCleanup(reason: error.localizedDescription, peripheral: peripheral)
-          return
-        }
+        updateStatus("等待系统蓝牙配对完成，请确认手机上的配对提示", isBusy: true)
+        return
       } else {
         appendLog("写入失败: \(error.localizedDescription)")
       }

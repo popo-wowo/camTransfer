@@ -66,6 +66,7 @@ final class CameraSessionRuntimeAppContainer {
       connectionController: bridge,
       legacyResumeMigrator: CameraSessionRuntimeLegacyResumeMigrator()
     )
+    runtime.downloadAccessAllowed = { CamTransferProAccessController.shared.canModify(.wireless) }
     self.bridge = bridge
     self.recoveryConnector = recoveryConnector
     self.executionAuthority = executionAuthority

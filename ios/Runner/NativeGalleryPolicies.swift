@@ -505,7 +505,6 @@ enum NativeGalleryAndroidParityLayoutPolicy {
   static let filterToGridSpacing: CGFloat = 2
   static let filterHeaderHeight: CGFloat = 42
   static let filterTopSpacing: CGFloat = 0
-  static let shouldShowPinchHintBubble = true
   static let bottomBarHeight: CGFloat = 52
   static let bottomBarBottomInset: CGFloat = 10
 }
@@ -1412,6 +1411,7 @@ enum CameraVendorDownloadHistoryStore {
     let captureDate: String
     let byteSizeText: String
     let orientation: Int?
+    let downloadModeLabel: String?
     let thumbnailData: Data?
 
     var item: CameraVendorGalleryItem {
@@ -1422,6 +1422,7 @@ enum CameraVendorDownloadHistoryStore {
         captureDate: captureDate,
         byteSizeText: byteSizeText,
         orientation: orientation,
+        downloadModeLabel: downloadModeLabel,
         thumbnailData: thumbnailData
       )
     }
@@ -1454,6 +1455,7 @@ enum CameraVendorDownloadHistoryStore {
       captureDate: item.captureDate,
       byteSizeText: item.byteSizeText,
       orientation: item.orientation,
+      downloadModeLabel: item.downloadModeLabel,
       thumbnailData: item.thumbnailData
     )
     if let encoded = encodedRecord(record) {

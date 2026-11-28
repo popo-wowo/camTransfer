@@ -5,7 +5,7 @@ import CoreBluetooth
 enum CameraVendorPairingProbeResult: Equatable {
   /// BLE connected + encryption valid. Peripheral is kept connected for fast gallery entry.
   case online
-  /// BLE connected but encryption failed — pairing record is stale.
+  /// iOS explicitly reported that the peer removed its pairing information.
   case pairingInvalid(reason: String)
   /// Camera not discovered within timeout. May be powered off or out of range.
   case offline
@@ -31,23 +31,10 @@ enum CameraVendorPairingProbePolicy {
 
   static func isPairingInvalidError(_ error: Error) -> Bool {
     let nsError = error as NSError
-    // CBATTError.insufficientEncryption = 0x0F
-    if nsError.domain == CBATTErrorDomain, nsError.code == CBATTError.insufficientEncryption.rawValue {
-      return true
-    }
-    // CBError.peerRemovedPairingInformation = 14
-    if nsError.domain == CBErrorDomain, nsError.code == 14 {
-      return true
-    }
-    // "Peer removed pairing information" in localizedDescription
-    if nsError.localizedDescription.contains("Peer removed pairing information") {
-      return true
-    }
-    // CBATTError.insufficientAuthentication = 0x05
-    if nsError.domain == CBATTErrorDomain, nsError.code == CBATTError.insufficientAuthentication.rawValue {
-      return true
-    }
-    return false
+    // ATT authentication/encryption failures also occur while iOS is establishing
+    // the encrypted link. They do not prove that a saved bond was removed.
+    return nsError.domain == CBErrorDomain
+      && nsError.code == CBError.peerRemovedPairingInformation.rawValue
   }
 
   static func isConnectionFailurePairingInvalid(_ error: Error?) -> Bool {
