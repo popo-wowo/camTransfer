@@ -45,8 +45,12 @@ enum CameraVendorStoredPairingPolicy {
     guard let wifi = record.preferredWifiNetwork else {
       return false
     }
-    return !wifi.ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !wifi.passphrase.isEmpty
+    return IOSCameraWifiCredential.official(
+      ssid: wifi.ssid,
+      passphrase: wifi.passphrase,
+      bssid: wifi.bssid,
+      source: .bleHandshake
+    ) != nil
   }
 
   static func hasVerifiedSystemBluetoothPairing(record: CameraVendorPairedCameraRecord) -> Bool {
@@ -179,10 +183,33 @@ final class CameraVendorPairedCameraStore {
     return [legacyRecord]
   }
 
-  func save(_ record: CameraVendorPairedCameraRecord) {
-    var records = loadAll().filter { !isSameCamera($0, record) }
+  @discardableResult
+  func save(_ record: CameraVendorPairedCameraRecord) -> Bool {
+    let savedRecords = loadAll()
+    if let existing = savedRecords.first(where: { isSameCamera($0, record) }) {
+      // A failed metadata read is not evidence that the stored credentials or
+      // camera identity changed. Keep the last complete record across retries.
+      if CameraVendorStoredPairingPolicy.canEnterGallery(record: existing),
+         !CameraVendorStoredPairingPolicy.canEnterGallery(record: record) { return false }
+      let savedSerial = existing.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !savedSerial.isEmpty, savedSerial != "-" {
+        let newSerial = record.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newSerial.isEmpty, newSerial != "-",
+              CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
+                record: existing,
+                summary: record.connectionSummary,
+                peripheralID: record.peripheralID
+              ) else { return false }
+      } else {
+        // An interrupted earlier read may have saved Wi-Fi but no serial.
+        // Enrich that record only on the same remembered BLE endpoint.
+        guard existing.peripheralID == record.peripheralID else { return false }
+      }
+    }
+    var records = savedRecords.filter { !isSameCamera($0, record) }
     records.insert(record, at: 0)
     saveAll(records)
+    return true
   }
 
   func remove(peripheralID: UUID) {
@@ -322,6 +349,20 @@ enum CameraVendorRememberedRedReconnectIdentityRejectionReason: String, Equatabl
   case missingRememberedSerial = "missing-remembered-serial"
   case missingConnectedSerial = "missing-connected-serial"
   case serialMismatch = "serial-mismatch"
+
+  var terminalFailure: CameraVendorRememberedGalleryTerminalFailure {
+    switch self {
+    case .missingRememberedSerial, .missingConnectedSerial:
+      return .incompleteHandshake
+    case .endpointMismatch, .serialMismatch:
+      return .identityMismatch
+    }
+  }
+
+  var userFacingStatus: String {
+    if terminalFailure == .incompleteHandshake { return terminalFailure.issue.reason }
+    return "相机身份校验失败，请重新配对"
+  }
 }
 
 enum CameraVendorRememberedRedReconnectIdentityDecision: Equatable {

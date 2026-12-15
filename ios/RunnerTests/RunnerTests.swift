@@ -4153,7 +4153,9 @@ final class RunnerTests: XCTestCase {
     )
 
     XCTAssertLessThan(preservedStatus, genericStatus)
-    XCTAssertTrue(disconnectBody.contains("相机身份校验失败，请重新配对"))
+    XCTAssertTrue(gateBody.contains("updateStatus(reason.userFacingStatus, isBusy: false)"))
+    XCTAssertTrue(disconnectBody.contains("updateStatus(rejectionReason.userFacingStatus, isBusy: false)"))
+    XCTAssertTrue(disconnectBody.contains("terminateRememberedGallery(rejectionReason.terminalFailure)"))
   }
 
   func testCameraVendorAdvertisementMatcherRejectsUnrelatedAdvertisement() {
@@ -4878,6 +4880,34 @@ final class RunnerTests: XCTestCase {
     )
     XCTAssertTrue(CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup(defaults: defaults))
 
+    CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired(defaults: defaults)
+    XCTAssertFalse(CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup(defaults: defaults))
+  }
+
+  func testCleanupPolicyKeepsGlobalBlockWhenMoreThanOneBondNeedsCleanup() throws {
+    let suite = "RunnerTests.MultipleCleanup.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let a = UUID()
+    let b = UUID()
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: a, defaults: defaults
+    )
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: a, defaults: defaults
+    )
+    XCTAssertEqual(CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID(defaults: defaults), a)
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: b, defaults: defaults
+    )
+    XCTAssertTrue(CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup(defaults: defaults))
+    XCTAssertNil(CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID(defaults: defaults),
+      "A later fault must not allow the earlier failed camera through a B-only gate")
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: a, defaults: defaults
+    )
+    XCTAssertNil(CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID(defaults: defaults),
+      "An unresolved broad cleanup requirement must not become a single-endpoint exception")
     CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired(defaults: defaults)
     XCTAssertFalse(CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup(defaults: defaults))
   }
@@ -8171,7 +8201,7 @@ final class RunnerTests: XCTestCase {
     )
     let body = String(source[connectStart..<nextFunction])
 
-    let cleanupGuard = try XCTUnwrap(body.range(of: "publishSystemBluetoothCleanupBlockIfNeeded()")?.lowerBound)
+    let cleanupGuard = try XCTUnwrap(body.range(of: "publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: cameraID)")?.lowerBound)
     let diagnosticsReset = try XCTUnwrap(body.range(of: "CameraVendorGalleryDiagnostics.externalLogHandler = nil")?.lowerBound)
     let prepareConnection = try XCTUnwrap(body.range(of: "prepareConnectionAttempt")?.lowerBound)
     XCTAssertLessThan(cleanupGuard, diagnosticsReset)
@@ -8193,7 +8223,7 @@ final class RunnerTests: XCTestCase {
     )
     let body = String(source[beginStart..<nextFunction])
 
-    let cleanupGuard = try XCTUnwrap(body.range(of: "publishSystemBluetoothCleanupBlockIfNeeded()")?.lowerBound)
+    let cleanupGuard = try XCTUnwrap(body.range(of: "publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: peripheralID)")?.lowerBound)
     let flowStartLog = try XCTUnwrap(body.range(of: "用户点击进入相机相册")?.lowerBound)
     let resetStart = try XCTUnwrap(body.range(of: "resetWirelessCameraFlow()")?.lowerBound)
     let mainlineStart = try XCTUnwrap(body.range(of: "connectPairedCamera(peripheralID: peripheralID)")?.lowerBound)
@@ -8229,9 +8259,9 @@ final class RunnerTests: XCTestCase {
     )
     let cancelBody = String(source[cancelStart..<cancelEnd])
 
-    XCTAssertTrue(cancelBody.contains("pairingStore.clear()"))
-    XCTAssertTrue(cancelBody.contains("rememberedPairedCameras = []"))
-    XCTAssertTrue(cancelBody.contains("rememberedPairedCamera = nil"))
+    XCTAssertFalse(cancelBody.contains("pairingStore.clear()"))
+    XCTAssertTrue(cancelBody.contains("discardSystemBluetoothCleanupTargetRecordIfNeeded()"))
+    XCTAssertFalse(cancelBody.contains("rememberedPairedCameras = []"))
     XCTAssertTrue(cancelBody.contains("central.stopScan()"))
     XCTAssertTrue(cancelBody.contains("central.cancelPeripheralConnection(activePeripheral)"))
   }
@@ -11902,6 +11932,233 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(summary.subtitle.contains("1234"))
   }
 
+  func testFailedReconnectCannotErasePersistedWifiCredentials() throws {
+    let suite = "RunnerTests.FailedReconnect.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let original = CameraVendorPairedCameraRecord(
+      peripheralID: UUID(), deviceName: "X-T5", serialNumber: "camera-serial",
+      connectedDeviceName: "iPhone", appVariant: .referenceApp,
+      preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+        ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+      ), systemBluetoothPairingValidatedAt: Date(timeIntervalSince1970: 100)
+    )
+    store.save(original)
+    // A metadata read can fail before the reconnect/transfer attempt finishes.
+    // This is the same partial record constructed by savePendingPairingRecordIfPossible.
+    for wifi in [nil, CameraVendorWifiNetworkConfiguration(ssid: "", passphrase: "", isHidden: false),
+                 CameraVendorWifiNetworkConfiguration(ssid: "FUJIFILM-X-T5", passphrase: "00000000", isHidden: false)] {
+      store.save(CameraVendorPairedCameraRecord(
+        peripheralID: original.peripheralID, deviceName: original.deviceName,
+        serialNumber: original.serialNumber, appVariant: .referenceApp,
+        preferredWifiNetwork: wifi, systemBluetoothPairingValidatedAt: Date()
+      ))
+      let reopenedStore = CameraVendorPairedCameraStore(defaults: defaults)
+      XCTAssertEqual(reopenedStore.load(), original)
+      XCTAssertTrue(CameraVendorStoredPairingPolicy.canEnterGallery(record: try XCTUnwrap(reopenedStore.load())))
+    }
+  }
+
+  func testCompleteReconnectUpgradesPlaceholderIdentityOnTheSamePeripheral() throws {
+    let suite = "RunnerTests.UpgradeIdentity.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let id = UUID()
+    for serial in ["-", "actual-camera-serial"] {
+      let record = CameraVendorPairedCameraRecord(
+        peripheralID: id, deviceName: "X-T5", serialNumber: serial,
+        appVariant: .referenceApp,
+        preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+          ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+        )
+      )
+      store.save(record)
+      XCTAssertEqual(store.load(), record)
+    }
+  }
+
+  func testRejectedPairingRecordCannotPublishPairingSuccess() throws {
+    final class Recorder: CameraVendorBluetoothServiceDelegate {
+      var completed = 0
+      var failures: [IOSCameraConnectionIssue] = []
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didUpdateStatus status: String, isBusy: Bool) {}
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didUpdateDiscoveredCameras cameras: [CameraVendorDiscoveredCamera]) {}
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didAppendLog message: String) {}
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didCompletePairing summary: CameraVendorConnectionSummary) { completed += 1 }
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didCompleteHandshake summary: CameraVendorConnectionSummary) {}
+      func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didFailPairing issue: IOSCameraConnectionIssue) { failures.append(issue) }
+    }
+    let suite = "RunnerTests.RejectedPairingOutcome.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let original = CameraVendorPairedCameraRecord(
+      peripheralID: UUID(), deviceName: "X-T5", serialNumber: "original-serial",
+      appVariant: .referenceApp,
+      preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+        ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+      )
+    )
+    store.save(original)
+    let service = CameraVendorBluetoothService(pairingStore: store)
+    let recorder = Recorder()
+    service.delegate = recorder
+    service.notifyPairingCompletedIfPossible(
+      summary: CameraVendorConnectionSummary(
+        deviceName: "X-T5", serialNumber: "different-camera",
+        preferredWifiNetwork: original.preferredWifiNetwork
+      ), peripheralID: original.peripheralID
+    )
+    XCTAssertEqual(recorder.completed, 0)
+    XCTAssertEqual(recorder.failures.count, 1)
+    XCTAssertEqual(store.load(), original)
+    // A rejected attempt must not latch success and suppress a valid retry.
+    service.notifyPairingCompletedIfPossible(
+      summary: original.connectionSummary, peripheralID: original.peripheralID
+    )
+    XCTAssertEqual(recorder.completed, 1)
+    XCTAssertEqual(recorder.failures.count, 1)
+  }
+
+  func testReconnectCannotReplaceVerifiedIdentityBeforeIdentityCheck() throws {
+    let suite = "RunnerTests.ReconnectIdentity.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let original = CameraVendorPairedCameraRecord(
+      peripheralID: UUID(), deviceName: "X-T5", serialNumber: "original-serial",
+      appVariant: .referenceApp,
+      preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+        ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+      )
+    )
+    store.save(original)
+    for serial in ["-", "", "other-camera-serial"] {
+      store.save(CameraVendorPairedCameraRecord(
+        peripheralID: original.peripheralID, deviceName: original.deviceName,
+        serialNumber: serial, appVariant: .referenceApp,
+        preferredWifiNetwork: original.preferredWifiNetwork
+      ))
+      XCTAssertEqual(store.load(), original)
+    }
+  }
+
+  func testReconnectCanPersistRefreshedOfficialCredentialsForTheSameCamera() throws {
+    let suite = "RunnerTests.RefreshedCredentials.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let id = UUID()
+    for password in ["old-camera-secret", "new-camera-secret"] {
+      let record = CameraVendorPairedCameraRecord(
+        peripheralID: id, deviceName: "X-T5", serialNumber: "serial",
+        appVariant: .referenceApp,
+        preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+          ssid: "FUJIFILM-X-T5", passphrase: password, isHidden: false
+        )
+      )
+      store.save(record)
+      XCTAssertEqual(CameraVendorPairedCameraStore(defaults: defaults).load(), record)
+    }
+  }
+
+  func testIncompleteLegacyWifiRecordStillPreservesItsKnownCameraIdentity() throws {
+    let suite = "RunnerTests.LegacyIncompleteIdentity.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let original = CameraVendorPairedCameraRecord(
+      peripheralID: UUID(), deviceName: "X-T5", serialNumber: "known-serial",
+      appVariant: .referenceApp, preferredWifiNetwork: nil
+    )
+    let wifi = CameraVendorWifiNetworkConfiguration(
+      ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+    )
+    // Older versions may already have saved the incomplete Wi-Fi record.
+    // Identity protection must not depend on whether its Wi-Fi survived.
+    for candidateSerial in ["", "-", "different-camera"] {
+      store.clear()
+      store.save(original)
+      let accepted = store.save(CameraVendorPairedCameraRecord(
+        peripheralID: original.peripheralID, deviceName: original.deviceName,
+        serialNumber: candidateSerial, appVariant: .referenceApp,
+        preferredWifiNetwork: wifi
+      ))
+      XCTAssertFalse(accepted)
+      XCTAssertEqual(CameraVendorPairedCameraStore(defaults: defaults).load(), original)
+    }
+    XCTAssertTrue(store.save(CameraVendorPairedCameraRecord(
+      peripheralID: original.peripheralID, deviceName: original.deviceName,
+      serialNumber: original.serialNumber, appVariant: .referenceApp,
+      preferredWifiNetwork: wifi
+    )))
+    XCTAssertEqual(store.load()?.preferredWifiNetwork, wifi)
+  }
+
+  func testMissingIdentityReadDoesNotRequireDeletingBluetoothPairing() {
+    for reason in [CameraVendorRememberedRedReconnectIdentityRejectionReason.missingConnectedSerial,
+                   .missingRememberedSerial] {
+      XCTAssertEqual(reason.terminalFailure, .incompleteHandshake)
+      XCTAssertEqual(reason.terminalFailure.issue.retryTarget, .galleryEntryWithBle)
+      XCTAssertFalse(reason.userFacingStatus.contains("重新配对"))
+    }
+    XCTAssertEqual(CameraVendorRememberedRedReconnectIdentityRejectionReason.serialMismatch.terminalFailure, .identityMismatch)
+    XCTAssertEqual(CameraVendorRememberedRedReconnectIdentityRejectionReason.endpointMismatch.terminalFailure, .identityMismatch)
+  }
+
+  func testIncompleteRememberedHandshakeFinishesWithReconnectInsteadOfRePairing() async {
+    let attempt = CameraVendorRememberedGalleryAttempt()
+    do {
+      _ = try await attempt.wait { fail in
+        let owner = CameraVendorRememberedGalleryTerminalOwner(
+          targetPeripheralID: UUID(), onFailure: fail
+        )
+        return owner.fail(.incompleteHandshake, intent: .rememberedGallery)
+      }
+      XCTFail("Incomplete handshake must finish the attempt with a recoverable issue")
+    } catch let issue as IOSCameraConnectionIssue {
+      XCTAssertEqual(issue.step, .transferAuthorization)
+      XCTAssertEqual(issue.retryTarget, .galleryEntryWithBle)
+      XCTAssertFalse(issue.reason.contains("重新配对"))
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+  }
+
+  @MainActor
+  func testRememberedReconnectRefreshesMissingWifiInsteadOfRequiringPairing() async throws {
+    let bridge = CameraVendorConnectFlowBridge()
+    let record = IOSCameraRememberedCameraRecord(
+      peripheralID: UUID(),
+      identity: IOSCameraIdentity(
+        cameraID: "serial_X-T5", displayName: "X-T5", serialNumber: "serial",
+        bleEndpoint: IOSCameraBleEndpoint(identifier: "endpoint", address: nil)
+      ), wifiCredential: nil, connectedDeviceName: nil, systemBluetoothPairingValidatedAt: nil
+    )
+    let issue = await bridge.evaluateRegistrationIssue(
+      intent: .rememberedGallery, discoveredCamera: nil, rememberedRecord: record
+    )
+    XCTAssertEqual(issue, .pass)
+    XCTAssertEqual(IOSCameraRememberedConnectionFlowDriver.connectPairedCamera(
+      record: record, cleanupBlocked: false, hasUserApproval: true,
+      hasInFlightAttempt: false, centralPoweredOn: true
+    ), .proceed(shouldAttemptAutoReconnect: true))
+  }
+
+  func testStartingAnotherConnectionPreservesFailureLogOnDisk() throws {
+    let marker = "failure-before-reconnect-\(UUID().uuidString)"
+    CameraVendorFileLogger.persist(marker)
+    CameraVendorFileLogger.shared.flushForTesting()
+    let service = CameraVendorBluetoothService()
+    service.clearLogs()
+    CameraVendorFileLogger.persist("next-connection-started")
+    CameraVendorFileLogger.shared.flushForTesting()
+    let text = try String(contentsOf: CameraVendorFileLogger.logFileURL, encoding: .utf8)
+    XCTAssertTrue(text.contains(marker))
+  }
+
   func testPairedCameraStoreRoundTripsSavedCamera() throws {
     let suiteName = "RunnerTests.PairedCameraStore.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -12079,22 +12336,20 @@ final class RunnerTests: XCTestCase {
       IOSCameraRememberedGalleryEntryGate.evaluate(
         hasSystemCleanupBlock: false,
         hasUserApproval: false,
-        hasInFlightAttempt: false,
-        hasOfficialWifiRecord: true
+        hasInFlightAttempt: false
       ),
       .ignoreUntilUserApproval
     )
   }
 
-  func testIOSRememberedGalleryEntryGateFailsWhenOfficialWifiRecordMissing() {
+  func testIOSRememberedGalleryEntryGateAllowsCredentialRefreshAfterApproval() {
     XCTAssertEqual(
       IOSCameraRememberedGalleryEntryGate.evaluate(
         hasSystemCleanupBlock: false,
         hasUserApproval: true,
-        hasInFlightAttempt: false,
-        hasOfficialWifiRecord: false
+        hasInFlightAttempt: false
       ),
-      .failMissingOfficialWifiRecord
+      .proceed
     )
   }
 
@@ -12257,7 +12512,6 @@ final class RunnerTests: XCTestCase {
       cleanupBlocked: false,
       hasUserApproval: true,
       hasInFlightAttempt: false,
-      hasOfficialWifiRecord: true,
       centralPoweredOn: true
     )
 
@@ -20793,7 +21047,7 @@ final class RunnerTests: XCTestCase {
 
     let expectedIssue = IOSCameraConnectionIssue(
       step: .transferAuthorization,
-      reason: "已配对记录缺少官方 Wi-Fi 配置，请重新配对"
+      reason: "本次连接未取得完整的相机 Wi-Fi 配置，请重新连接后重试"
     )
     XCTAssertEqual(coordinator.state, .failed(expectedIssue))
     XCTAssertEqual(coordinator.issue, expectedIssue)
@@ -25745,6 +25999,179 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testLateCancelledHomePairingProbeCannotDeleteUpdatedRecordOrReleaseNewProbe() async throws {
+    let controller = CameraSessionRuntimeHomeCommandSpy()
+    let id = UUID()
+    let old = IOSCameraRememberedCameraRecord(
+      peripheralID: id,
+      identity: IOSCameraIdentity(cameraID: "serial_X-T5", displayName: "X-T5", serialNumber: "serial",
+        bleEndpoint: IOSCameraBleEndpoint(identifier: id.uuidString, address: nil)),
+      wifiCredential: nil, connectedDeviceName: nil, systemBluetoothPairingValidatedAt: nil
+    )
+    let updated = IOSCameraRememberedCameraRecord(
+      peripheralID: id, identity: old.identity, wifiCredential: nil,
+      connectedDeviceName: "new-registration", systemBluetoothPairingValidatedAt: Date()
+    )
+    controller.rememberedCameraRecords = [old]
+    let firstStarted = expectation(description: "old probe started")
+    let secondStarted = expectation(description: "new probe started")
+    var replies: [CheckedContinuation<CameraVendorPairingProbeResult, Never>] = []
+    controller.probeProvider = { _ in
+      await withCheckedContinuation { continuation in
+        replies.append(continuation)
+        (replies.count == 1 ? firstStarted : secondStarted).fulfill()
+      }
+    }
+    let runtime = CameraSessionRuntime(transport: CameraSessionRuntimeSpy(), connectionController: controller)
+    let home = NativeConnectViewController(runtime: runtime)
+    home.loadViewIfNeeded()
+    home.beginPairingProbeIfNeeded()
+    await fulfillment(of: [firstStarted], timeout: 2)
+    let staleTask = try XCTUnwrap(home.pairingProbeTask)
+    home.cancelConnectFlow(reason: "test-user-reconnect")
+    controller.rememberedCameraRecords = [updated]
+    home.beginPairingProbeIfNeeded()
+    await fulfillment(of: [secondStarted], timeout: 2)
+    let newTask = try XCTUnwrap(home.pairingProbeTask)
+    replies[0].resume(returning: .pairingInvalid(reason: "old peer-removal result"))
+    await staleTask.value
+    XCTAssertTrue(controller.forgottenPeripheralIDs.isEmpty)
+    XCTAssertEqual(controller.rememberedCameraRecords, [updated])
+    XCTAssertNotNil(home.pairingProbeTask, "Old result must not release the newer task's ownership")
+    replies[1].resume(returning: .online)
+    await newTask.value
+    XCTAssertNil(home.pairingProbeTask)
+  }
+
+  @MainActor
+  func testHomePairingProbeDoesNotApplyInvalidationToChangedRecord() async throws {
+    let controller = CameraSessionRuntimeHomeCommandSpy()
+    let id = UUID()
+    let old = IOSCameraRememberedCameraRecord(
+      peripheralID: id,
+      identity: IOSCameraIdentity(cameraID: "serial_X-T5", displayName: "X-T5", serialNumber: "serial",
+        bleEndpoint: IOSCameraBleEndpoint(identifier: id.uuidString, address: nil)),
+      wifiCredential: nil, connectedDeviceName: nil, systemBluetoothPairingValidatedAt: nil
+    )
+    controller.rememberedCameraRecords = [old]
+    var started = expectation(description: "probe started")
+    var reply: CheckedContinuation<CameraVendorPairingProbeResult, Never>?
+    controller.probeProvider = { _ in
+      await withCheckedContinuation { continuation in reply = continuation; started.fulfill() }
+    }
+    let runtime = CameraSessionRuntime(transport: CameraSessionRuntimeSpy(), connectionController: controller)
+    let home = NativeConnectViewController(runtime: runtime)
+    home.loadViewIfNeeded()
+    home.beginPairingProbeIfNeeded()
+    await fulfillment(of: [started], timeout: 2)
+    let task = try XCTUnwrap(home.pairingProbeTask)
+    let updated = IOSCameraRememberedCameraRecord(
+      peripheralID: id, identity: old.identity, wifiCredential: nil,
+      connectedDeviceName: "new-registration", systemBluetoothPairingValidatedAt: Date()
+    )
+    controller.rememberedCameraRecords = [updated]
+    reply?.resume(returning: .pairingInvalid(reason: "obsolete registration"))
+    await task.value
+    XCTAssertTrue(controller.forgottenPeripheralIDs.isEmpty)
+    XCTAssertEqual(controller.rememberedCameraRecords, [updated])
+    // A current, unchanged registration must still be invalidated.
+    started = expectation(description: "current probe started")
+    home.beginPairingProbeIfNeeded()
+    await fulfillment(of: [started], timeout: 2)
+    let currentTask = try XCTUnwrap(home.pairingProbeTask)
+    reply?.resume(returning: .pairingInvalid(reason: "current peer-removal result"))
+    await currentTask.value
+    XCTAssertEqual(controller.forgottenPeripheralIDs, [id])
+    XCTAssertTrue(controller.rememberedCameraRecords.isEmpty)
+  }
+
+  @MainActor
+  func testCleanupForOneCameraDoesNotRequireHealthyCameraToRePair() async throws {
+    let suite = "RunnerTests.CleanupAdmission.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let a = UUID()
+    let b = UUID()
+    store.save(CameraVendorPairedCameraRecord(
+      peripheralID: b, deviceName: "X-T5", serialNumber: "B",
+      appVariant: .referenceApp, preferredWifiNetwork: CameraVendorWifiNetworkConfiguration(
+        ssid: "FUJIFILM-X-T5", passphrase: "camera-secret", isHidden: false
+      )
+    ))
+    defer { CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired() }
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: a
+    )
+    let service = CameraVendorBluetoothService(pairingStore: store)
+    let bridge = CameraVendorConnectFlowBridge(service: service)
+    let record = try XCTUnwrap(bridge.rememberedCameraRecords.first)
+    let issue = await bridge.evaluateRegistrationIssue(
+      intent: .rememberedGallery, discoveredCamera: nil, rememberedRecord: record
+    )
+    XCTAssertEqual(issue, .pass, "A's typed bond failure does not prove B's bond is invalid")
+    let runtime = CameraSessionRuntime(transport: CameraSessionRuntimeSpy(), connectionController: bridge)
+    XCTAssertFalse(runtime.requiresSystemBluetoothPairingCleanup, "Healthy remembered cameras must remain visible")
+    XCTAssertFalse(runtime.publishSystemBluetoothCleanupBlockIfNeeded())
+    XCTAssertEqual(service.rememberedCameraRecords.map(\.peripheralID), [b])
+    XCTAssertTrue(service.startRememberedCameraConnection(
+      peripheralID: b, activationResolver: { _ in .currentWireBaseline }, onRememberedGalleryFailure: { _ in }
+    ), "B must reach its normal BLE connection mainline")
+    service.notifyPairingCompletedIfPossible(
+      summary: try XCTUnwrap(store.load()).connectionSummary, peripheralID: b
+    )
+    XCTAssertTrue(CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup(), "B's successful handshake must not clear A's block")
+    XCTAssertEqual(CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID(), a)
+    let failedRecord = IOSCameraRememberedCameraRecord(
+      peripheralID: a, identity: record.identity, wifiCredential: nil,
+      connectedDeviceName: nil, systemBluetoothPairingValidatedAt: nil
+    )
+    let failedIssue = await bridge.evaluateRegistrationIssue(
+      intent: .rememberedGallery, discoveredCamera: nil, rememberedRecord: failedRecord
+    )
+    XCTAssertEqual(failedIssue, .needsSystemBondCleanup(address: a.uuidString.uppercased()))
+    XCTAssertFalse(service.startRememberedCameraConnection(
+      peripheralID: a, activationResolver: { _ in .currentWireBaseline }, onRememberedGalleryFailure: { _ in }
+    ), "The actual failed camera must remain blocked")
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(reason: "Peer removed pairing information")
+    XCTAssertTrue(runtime.requiresSystemBluetoothPairingCleanup, "Unknown legacy targets must retain the conservative block")
+    XCTAssertFalse(service.startRememberedCameraConnection(
+      peripheralID: b, activationResolver: { _ in .currentWireBaseline }, onRememberedGalleryFailure: { _ in }
+    ))
+  }
+
+  @MainActor
+  func testBluetoothCleanupPreservesOtherCamerasAcrossStartupAndAcknowledgment() throws {
+    let suite = "RunnerTests.TargetedCleanup.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CameraVendorPairedCameraStore(defaults: defaults)
+    let a = CameraVendorPairedCameraRecord(peripheralID: UUID(), deviceName: "X-T5", serialNumber: "A",
+      appVariant: .referenceApp, preferredWifiNetwork: nil)
+    let b = CameraVendorPairedCameraRecord(peripheralID: UUID(), deviceName: "X-M5", serialNumber: "B",
+      appVariant: .referenceApp, preferredWifiNetwork: nil)
+    store.save(a)
+    store.save(b)
+    defer { CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired() }
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: "Peer removed pairing information", peripheralID: a.peripheralID
+    )
+    let service = CameraVendorBluetoothService(pairingStore: store)
+    XCTAssertTrue(service.publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: a.peripheralID))
+    XCTAssertEqual(store.loadAll(), [b])
+    let reopenedService = CameraVendorBluetoothService(pairingStore: store)
+    XCTAssertTrue(reopenedService.publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: a.peripheralID))
+    XCTAssertEqual(store.loadAll(), [b], "Reopening must not infer B as the failed camera")
+    reopenedService.acknowledgeSystemBluetoothPairingCleanupForFreshPairing()
+    XCTAssertFalse(reopenedService.requiresSystemBluetoothPairingCleanup)
+    XCTAssertEqual(store.loadAll(), [b])
+    // Legacy flags without a known target must not erase unrelated registrations.
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(reason: "Peer removed pairing information")
+    XCTAssertTrue(reopenedService.publishSystemBluetoothCleanupBlockIfNeeded())
+    XCTAssertEqual(store.loadAll(), [b])
+  }
+
+  @MainActor
   func testCameraSessionRuntimeRepairsBluetoothCleanupBeforeStartingFreshDiscovery() {
     let controller = CameraSessionRuntimeHomeCommandSpy()
     let runtime = CameraSessionRuntime(
@@ -25754,7 +26181,7 @@ final class RunnerTests: XCTestCase {
 
     runtime.repairSystemBluetoothCleanupAndStartFreshDiscovery()
 
-    XCTAssertEqual(controller.events, [.acknowledgeCleanup, .forgetLast, .clearLogs, .scan])
+    XCTAssertEqual(controller.events, [.acknowledgeCleanup, .clearLogs, .scan])
   }
 
 }
@@ -25782,7 +26209,8 @@ private final class CameraSessionRuntimeHomeCommandSpy: CameraSessionRuntimeConn
 
   var currentLogText: String { "" }
   var logFileURL: URL { FileManager.default.temporaryDirectory }
-  var rememberedCameraRecords: [IOSCameraRememberedCameraRecord] { [] }
+  var rememberedCameraRecords: [IOSCameraRememberedCameraRecord] = []
+  var probeProvider: ((UUID) async -> CameraVendorPairingProbeResult)?
   var hasPreconnectedProbe: Bool { false }
   var preconnectedProbePeripheralID: UUID? { nil }
 
@@ -25821,9 +26249,12 @@ private final class CameraSessionRuntimeHomeCommandSpy: CameraSessionRuntimeConn
   }
   func forgetRememberedCamera(peripheralID: UUID) {
     forgottenPeripheralIDs.append(peripheralID)
+    rememberedCameraRecords.removeAll { $0.peripheralID == peripheralID }
     events.append(.forgetRemembered)
   }
-  func probePairing(peripheralID _: UUID) async -> CameraVendorPairingProbeResult { .bluetoothOff }
+  func probePairing(peripheralID: UUID) async -> CameraVendorPairingProbeResult {
+    await probeProvider?(peripheralID) ?? .bluetoothOff
+  }
   func waitForPairingProbeCompletion(peripheralID _: UUID) async -> CameraVendorPairingProbeResult? { nil }
   func adoptPreconnectedProbe(peripheralID _: UUID) -> Bool { false }
   func cancelPairingProbe(reason _: String) {}

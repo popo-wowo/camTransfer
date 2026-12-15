@@ -1109,10 +1109,11 @@ final class NativeConnectViewController: UIViewController {
 
   // MARK: - Pairing Probe
 
-  private var pairingProbeTask: Task<Void, Never>?
+  private(set) var pairingProbeTask: Task<Void, Never>?
+  private var pairingProbeGeneration: UInt64 = 0
   private var rememberedConnectionPreparationTask: Task<Void, Never>?
 
-  private func beginPairingProbeIfNeeded() {
+  func beginPairingProbeIfNeeded() {
     let records = cameraSessionRuntime.rememberedCameraRecords
     let record = records.first(where: { $0.peripheralID == visiblePairedCameraID }) ?? records.first
     guard let record else { return }
@@ -1130,10 +1131,20 @@ final class NativeConnectViewController: UIViewController {
 
     CameraVendorFileLogger.log("[PAIRING_PROBE_UI_BEGIN] peripheralID=\(record.peripheralID)")
 
+    pairingProbeGeneration &+= 1
+    let generation = pairingProbeGeneration
     pairingProbeTask = Task { @MainActor [weak self] in
       guard let self else { return }
       let result = await self.cameraSessionRuntime.probePairing(peripheralID: record.peripheralID)
+      guard self.pairingProbeGeneration == generation else { return }
       self.pairingProbeTask = nil
+      guard !Task.isCancelled,
+            self.cameraSessionRuntime.rememberedCameraRecords.first(where: {
+              $0.peripheralID == record.peripheralID
+            }) == record else {
+        CameraVendorFileLogger.log("[PAIRING_PROBE_UI_SKIP] reason=cancelled-or-record-changed")
+        return
+      }
 
       CameraVendorFileLogger.log("[PAIRING_PROBE_UI_RESULT] result=\(result)")
 
@@ -1833,7 +1844,13 @@ final class NativeConnectViewController: UIViewController {
     }
   }
 
-  private func cancelConnectFlow(reason: String) {
+  private func cancelHomePairingProbe() {
+    pairingProbeGeneration &+= 1
+    pairingProbeTask?.cancel()
+    pairingProbeTask = nil
+  }
+
+  func cancelConnectFlow(reason: String) {
     CameraVendorFileLogger.log(
       "[HOME_CONNECT_FLOW_COMMAND] reason=\(reason) workerActive=\(cameraSessionRuntime.isConnectionWorkerActive) " +
       "rememberedEntry=\(isEnteringGalleryFromRememberedCamera)"
@@ -1842,8 +1859,7 @@ final class NativeConnectViewController: UIViewController {
     quickDownloadTask = nil
     rememberedConnectionPreparationTask?.cancel()
     rememberedConnectionPreparationTask = nil
-    pairingProbeTask?.cancel()
-    pairingProbeTask = nil
+    cancelHomePairingProbe()
     cameraSessionRuntime.cancelPairingProbe(reason: reason)
     cameraSessionRuntime.cancelConnectionWorker(reason: reason)
   }

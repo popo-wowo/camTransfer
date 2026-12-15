@@ -4,7 +4,6 @@ enum IOSCameraRememberedGalleryEntryDecision: Equatable {
   case blockedByCleanup
   case ignoreUntilUserApproval
   case ignoreBecauseInFlight
-  case failMissingOfficialWifiRecord
   case proceed
 }
 
@@ -12,8 +11,7 @@ enum IOSCameraRememberedGalleryEntryGate {
   static func evaluate(
     hasSystemCleanupBlock: Bool,
     hasUserApproval: Bool,
-    hasInFlightAttempt: Bool,
-    hasOfficialWifiRecord: Bool
+    hasInFlightAttempt: Bool
   ) -> IOSCameraRememberedGalleryEntryDecision {
     if hasSystemCleanupBlock {
       return .blockedByCleanup
@@ -24,9 +22,8 @@ enum IOSCameraRememberedGalleryEntryGate {
     if hasInFlightAttempt {
       return .ignoreBecauseInFlight
     }
-    if !hasOfficialWifiRecord {
-      return .failMissingOfficialWifiRecord
-    }
+    // Reconnect BLE to refresh official credentials even if an earlier attempt
+    // left an incomplete record. Wi-Fi authorization is checked after the read.
     return .proceed
   }
 }

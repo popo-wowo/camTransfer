@@ -159,6 +159,7 @@ enum CameraVendorRememberedGalleryTerminalFailure: Equatable {
   case activationNotReady
   case activationResolutionFailed(reason: String)
   case missingActivationFeature
+  case incompleteHandshake
 
   var issue: IOSCameraConnectionIssue {
     switch self {
@@ -203,6 +204,11 @@ enum CameraVendorRememberedGalleryTerminalFailure: Equatable {
       return IOSCameraConnectionIssue(step: .reconnectPairedBle, reason: reason)
     case .missingActivationFeature:
       return IOSCameraConnectionIssue(step: .reconnectPairedBle, reason: "相机未提供可验证的传图激活特征")
+    case .incompleteHandshake:
+      return IOSCameraConnectionIssue(
+        step: .transferAuthorization,
+        reason: "本次连接未取得完整的相机身份或 Wi-Fi 配置，请重新连接后重试"
+      )
     }
   }
 }
@@ -321,10 +327,6 @@ enum CameraVendorGalleryDiagnostics {
 
   static func readLogFile() -> String {
     (try? String(contentsOf: CameraVendorFileLogger.logFileURL)) ?? "(no log file)"
-  }
-
-  static func clearLogFile() {
-    try? FileManager.default.removeItem(at: CameraVendorFileLogger.logFileURL)
   }
 
   static func composeFailureMessage(baseMessage: String, diagnostics: [String]) -> String {
@@ -1107,6 +1109,7 @@ enum CameraVendorActivationDisconnectPolicy {
 enum CameraVendorSystemBluetoothPairingCleanupPolicy {
   private static let cleanupRequiredKey = "camtransfer.systemBluetoothPairingCleanupRequired"
   private static let cleanupReasonKey = "camtransfer.systemBluetoothPairingCleanupReason"
+  private static let cleanupPeripheralIDKey = "camtransfer.systemBluetoothPairingCleanupPeripheralID"
 
   static let requiredCleanupStatus = "请先删除本地蓝牙配对：在 iPhone 设置 > 蓝牙里忽略这台相机，再重新配对"
 
@@ -1115,14 +1118,35 @@ enum CameraVendorSystemBluetoothPairingCleanupPolicy {
     return defaults.bool(forKey: cleanupRequiredKey)
   }
 
-  static func markCleanupRequired(reason: String, defaults: UserDefaults = .standard) {
+  static func cleanupPeripheralID(defaults: UserDefaults = .standard) -> UUID? {
+    guard requiresCleanup(defaults: defaults),
+          let value = defaults.string(forKey: cleanupPeripheralIDKey) else { return nil }
+    return UUID(uuidString: value)
+  }
+
+  static func markCleanupRequired(
+    reason: String,
+    peripheralID: UUID? = nil,
+    defaults: UserDefaults = .standard
+  ) {
+    // A second failed endpoint or an unresolved legacy flag cannot be narrowed
+    // to the newest endpoint. Keep the conservative block until acknowledgment.
+    let hadPendingCleanup = requiresCleanup(defaults: defaults)
+    let previousTarget = cleanupPeripheralID(defaults: defaults)
+    let targetID = hadPendingCleanup && previousTarget != peripheralID ? nil : peripheralID
     defaults.set(true, forKey: cleanupRequiredKey)
     defaults.set(reason, forKey: cleanupReasonKey)
+    if let targetID {
+      defaults.set(targetID.uuidString, forKey: cleanupPeripheralIDKey)
+    } else {
+      defaults.removeObject(forKey: cleanupPeripheralIDKey)
+    }
   }
 
   static func clearCleanupRequired(defaults: UserDefaults = .standard) {
     defaults.removeObject(forKey: cleanupRequiredKey)
     defaults.removeObject(forKey: cleanupReasonKey)
+    defaults.removeObject(forKey: cleanupPeripheralIDKey)
   }
 
   private static func clearUnverifiedCleanupRequirementIfNeeded(
@@ -3652,6 +3676,10 @@ protocol CameraVendorBluetoothServiceDelegate: AnyObject {
   )
   func cameraVendorBluetoothService(
     _ service: CameraVendorBluetoothService,
+    didFailPairing issue: IOSCameraConnectionIssue
+  )
+  func cameraVendorBluetoothService(
+    _ service: CameraVendorBluetoothService,
     didCompleteHandshake summary: CameraVendorConnectionSummary
   )
 }
@@ -3864,7 +3892,8 @@ final class CameraVendorBluetoothService: NSObject {
 
   func clearLogs() {
     logStore.clear()
-    CameraVendorGalleryDiagnostics.clearLogFile()
+    // Reset only the UI buffer. Disk logs retain failures from earlier attempts
+    // and remain bounded by CameraVendorFileLogPolicy's rolling file limits.
   }
 
   @discardableResult
@@ -4137,7 +4166,7 @@ final class CameraVendorBluetoothService: NSObject {
 
   @discardableResult
   func connectPairedCamera(peripheralID: UUID) -> Bool {
-    let cleanupBlocked = publishSystemBluetoothCleanupBlockIfNeeded()
+    let cleanupBlocked = publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: peripheralID)
 
     rememberedPairedCameras = pairingStore.loadAll()
     guard let record = rememberedPairedCameras.first(where: { $0.peripheralID == peripheralID }) else {
@@ -4150,7 +4179,6 @@ final class CameraVendorBluetoothService: NSObject {
       cleanupBlocked: cleanupBlocked,
       hasUserApproval: isNextRememberedCameraConnectionUserApproved,
       hasInFlightAttempt: selectedPeripheral != nil || autoReconnectTargetPeripheralID != nil || isRunningTransferActivation,
-      hasOfficialWifiRecord: CameraVendorStoredPairingPolicy.canEnterGallery(record: record),
       centralPoweredOn: central.state == .poweredOn
     )
 
@@ -4164,11 +4192,6 @@ final class CameraVendorBluetoothService: NSObject {
       isNextRememberedCameraConnectionUserApproved = false
       appendLog("已配对相机连接流程已在进行，忽略重复连接请求")
       return true
-    case .failMissingOfficialWifiRecord:
-      isNextRememberedCameraConnectionUserApproved = false
-      appendLog("已配对记录缺少本次官方 Wi-Fi 配置，已阻止进入相册，请清除旧配对后重新配对")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
-      return false
     case .proceed(let shouldAttemptAutoReconnect):
       isNextRememberedCameraConnectionUserApproved = false
       rememberedPairedCamera = record
@@ -4193,7 +4216,7 @@ final class CameraVendorBluetoothService: NSObject {
     onRememberedGalleryFailure: @escaping (IOSCameraConnectionIssue) -> Void
   ) -> Bool {
     let startDecision = IOSCameraRememberedConnectionFlowDriver.startRememberedConnection(
-      cleanupBlocked: publishSystemBluetoothCleanupBlockIfNeeded(),
+      cleanupBlocked: publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: peripheralID),
       order: IOSCameraConnectionStep.officialGalleryOrder
     )
     guard case .beginMainline(let orderDescription) = startDecision else {
@@ -4269,9 +4292,26 @@ final class CameraVendorBluetoothService: NSObject {
     CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup()
   }
 
+  var systemBluetoothCleanupPeripheralID: UUID? {
+    CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID()
+  }
+
+  func requiresSystemBluetoothPairingCleanup(for peripheralID: UUID?) -> Bool {
+    guard requiresSystemBluetoothPairingCleanup else { return false }
+    // Legacy cleanup flags without a known endpoint remain conservative.
+    guard let targetID = systemBluetoothCleanupPeripheralID else { return true }
+    if let peripheralID { return peripheralID == targetID }
+    // Keep healthy remembered cameras available on the home screen and during scan.
+    return !pairingStore.loadAll().contains { $0.peripheralID != targetID }
+  }
+
   @discardableResult
-  func publishSystemBluetoothCleanupBlockIfNeeded() -> Bool {
+  func publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: UUID? = nil) -> Bool {
     guard requiresSystemBluetoothPairingCleanup else {
+      return false
+    }
+    guard requiresSystemBluetoothPairingCleanup(for: peripheralID) else {
+      discardSystemBluetoothCleanupTargetRecordIfNeeded()
       return false
     }
     cancelLocalPairingForSystemBluetoothCleanup()
@@ -4370,15 +4410,20 @@ final class CameraVendorBluetoothService: NSObject {
     updateStatus("已删除配对记录，请连接新设备", isBusy: false)
   }
 
-  private func cancelLocalPairingForSystemBluetoothCleanup(peripheral: CBPeripheral? = nil) {
-    let hadLocalPairing = rememberedPairedCamera != nil
-      || !rememberedPairedCameras.isEmpty
-      || !pairingStore.loadAll().isEmpty
-    let activePeripheral = peripheral ?? selectedPeripheral
+  @discardableResult
+  private func discardSystemBluetoothCleanupTargetRecordIfNeeded() -> Bool {
+    // Never infer the failed endpoint from whichever record is currently first.
+    let targetID = systemBluetoothCleanupPeripheralID
+    let hadLocalPairing = pairingStore.loadAll().contains { $0.peripheralID == targetID }
+    if let targetID { pairingStore.remove(peripheralID: targetID) }
+    rememberedPairedCameras = pairingStore.loadAll()
+    rememberedPairedCamera = rememberedPairedCameras.first
+    return hadLocalPairing
+  }
 
-    pairingStore.clear()
-    rememberedPairedCameras = []
-    rememberedPairedCamera = nil
+  private func cancelLocalPairingForSystemBluetoothCleanup(peripheral: CBPeripheral? = nil) {
+    let activePeripheral = peripheral ?? selectedPeripheral
+    let hadLocalPairing = discardSystemBluetoothCleanupTargetRecordIfNeeded()
     selectedPeripheral = nil
     selectedCamera = nil
     autoReconnectTargetPeripheralID = nil
@@ -4401,13 +4446,19 @@ final class CameraVendorBluetoothService: NSObject {
     }
 
     if hadLocalPairing {
-      appendLog("已取消 App 本地配对记录，请删除 iPhone 设置里的相机蓝牙记录后重新配对")
+      appendLog("已取消异常相机的 App 本地配对记录，请删除 iPhone 设置里该相机的蓝牙记录后重新配对")
     }
   }
 
   private func requireSystemBluetoothPairingCleanup(reason: String, peripheral: CBPeripheral?) {
     appendLog("检测到本地蓝牙旧配对/加密链路冲突: \(reason)")
-    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(reason: reason)
+    let targetID = peripheral?.identifier ?? selectedPeripheral?.identifier ?? autoReconnectTargetPeripheralID
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: reason, peripheralID: targetID
+    )
+    // The callback identifies this camera even if multiple failures have made
+    // the persisted cleanup flag broad. Do not delete unrelated registrations.
+    if let targetID { pairingStore.remove(peripheralID: targetID) }
     cancelLocalPairingForSystemBluetoothCleanup(peripheral: peripheral)
     updateStatus(CameraVendorSystemBluetoothPairingCleanupPolicy.requiredCleanupStatus, isBusy: false)
   }
@@ -4545,8 +4596,7 @@ final class CameraVendorBluetoothService: NSObject {
       appendLog("识别为已配对相机，直接进入 Android 对齐的相册主链路")
       beginRememberedGalleryTransferIfPossible(on: peripheral)
     case .failRememberedGalleryRequiresRepair:
-      appendLog("已配对相机未通过重连确认，已阻止进入相册。请清除旧配对后重新配对。")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+      failIncompleteRememberedHandshake()
     }
   }
 
@@ -4655,8 +4705,7 @@ final class CameraVendorBluetoothService: NSObject {
 
   private func beginRememberedGalleryTransferIfPossible(on peripheral: CBPeripheral) {
     guard savePendingPairingRecordIfPossible() else {
-      appendLog("已配对相机主链路缺少有效握手信息，无法继续进入相册")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+      failIncompleteRememberedHandshake()
       return
     }
 
@@ -4678,8 +4727,7 @@ final class CameraVendorBluetoothService: NSObject {
 
     switch startDecision {
     case .blockedNotPaired:
-      appendLog("已配对相机主链路未拿到可复用配对结果，无法进入相册")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+      failIncompleteRememberedHandshake()
       return
     case .alreadyReady:
       appendLog("相机已满足进入相册条件，无需重复启动传图主链路")
@@ -4778,7 +4826,7 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   func connect(to cameraID: UUID) {
-    if publishSystemBluetoothCleanupBlockIfNeeded() {
+    if publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: cameraID) {
       return
     }
     activeWirelessIntent = .freshPairing
@@ -5471,7 +5519,7 @@ final class CameraVendorBluetoothService: NSObject {
       if case .rejected(let reason) = identityDecision {
         pendingRememberedRedReconnectIdentityRejectionReason = reason
         appendLog("已配对 RED 重连身份校验失败 reason=\(reason.rawValue)")
-        updateStatus("相机身份校验失败，请重新配对", isBusy: false)
+        updateStatus(reason.userFacingStatus, isBusy: false)
         central.cancelPeripheralConnection(peripheral)
         return
       }
@@ -5640,12 +5688,21 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func notifyPairingCompletedIfPossible() {
-    guard !didCompletePairingCallback,
-          let summary = pendingHandshakeSummary else {
+    guard let summary = pendingHandshakeSummary,
+          let peripheralID = selectedPeripheral?.identifier else { return }
+    notifyPairingCompletedIfPossible(summary: summary, peripheralID: peripheralID)
+  }
+
+  func notifyPairingCompletedIfPossible(summary: CameraVendorConnectionSummary, peripheralID: UUID) {
+    guard !didCompletePairingCallback else { return }
+    guard savePairingRecord(summary: summary, peripheralID: peripheralID) else {
+      let issue = CameraVendorRememberedGalleryTerminalFailure.incompleteHandshake.issue
+      hasQueuedPhonePairingConfirmation = false
+      appendObservation("PAIRING_CONFIRMATION_FAILED reason=record-update-rejected pairingPreserved=true")
+      updateStatus(issue.reason, isBusy: false)
+      delegate?.cameraVendorBluetoothService(self, didFailPairing: issue)
       return
     }
-
-    savePendingPairingRecordIfPossible()
 
     didCompletePairingCallback = true
     hasCompletedPairing = true
@@ -5662,6 +5719,11 @@ final class CameraVendorBluetoothService: NSObject {
       return false
     }
 
+    return savePairingRecord(summary: summary, peripheralID: peripheralID)
+  }
+
+  @discardableResult
+  private func savePairingRecord(summary: CameraVendorConnectionSummary, peripheralID: UUID) -> Bool {
     let record = CameraVendorPairedCameraRecord(
       peripheralID: peripheralID,
       deviceName: summary.deviceName,
@@ -5672,12 +5734,29 @@ final class CameraVendorBluetoothService: NSObject {
       preferredWifiNetwork: summary.preferredWifiNetwork,
       systemBluetoothPairingValidatedAt: Date()
     )
-    pairingStore.save(record)
-    CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired()
+    if activeWirelessIntent == .rememberedGallery,
+       !CameraVendorStoredPairingPolicy.canEnterGallery(record: record) {
+      appendObservation("PAIRING_RECORD_UPDATE_REJECTED reason=incomplete-wifi preservedPrevious=true")
+      return false
+    }
+    guard pairingStore.save(record) else {
+      appendObservation("PAIRING_RECORD_UPDATE_REJECTED reason=incomplete-or-mismatched-handshake preservedPrevious=true")
+      return false
+    }
+    if systemBluetoothCleanupPeripheralID == peripheralID {
+      CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired()
+    }
     rememberedPairedCameras = pairingStore.loadAll()
     rememberedPairedCamera = record
     appendLog("已保存配对相机: \(summary.deviceName) [\(peripheralID.uuidString)]")
     return true
+  }
+
+  private func failIncompleteRememberedHandshake() {
+    let failure = CameraVendorRememberedGalleryTerminalFailure.incompleteHandshake
+    appendObservation("REMEMBERED_HANDSHAKE_INCOMPLETE pairingPreserved=true")
+    updateStatus(failure.issue.reason, isBusy: false)
+    terminateRememberedGallery(failure)
   }
 
   private func finishHandshakeIfPossible() {
@@ -6781,8 +6860,8 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
        let rejectionReason = pendingRememberedRedReconnectIdentityRejectionReason {
       pendingRememberedRedReconnectIdentityRejectionReason = nil
       appendLog("已配对 RED 重连身份校验拒绝后断开 reason=\(rejectionReason.rawValue)")
-      updateStatus("相机身份校验失败，请重新配对", isBusy: false)
-      terminateRememberedGallery(.identityMismatch)
+      updateStatus(rejectionReason.userFacingStatus, isBusy: false)
+      terminateRememberedGallery(rejectionReason.terminalFailure)
       return
     }
 

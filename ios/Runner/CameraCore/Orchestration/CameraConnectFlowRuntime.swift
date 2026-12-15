@@ -14,7 +14,7 @@ extension IOSCameraConnectFlowRuntimeError: LocalizedError {
     case .missingRememberedCamera:
       return "没有可用的已配对相机"
     case .invalidRememberedPairing:
-      return "已配对记录缺少官方 Wi-Fi 配置，请重新配对"
+      return "本次连接未取得完整的相机 Wi-Fi 配置，请重新连接后重试"
     }
   }
 }

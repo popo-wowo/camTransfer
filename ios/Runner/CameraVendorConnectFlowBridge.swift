@@ -91,7 +91,7 @@ final class CameraVendorRuntimeGallerySessionActivator: CameraSessionRuntimeGall
     guard let rememberedPeripheralID = session.rememberedPeripheralID,
           let destination = bridge.consumeGalleryDestination(for: rememberedPeripheralID),
           destination.rememberedPeripheralID == rememberedPeripheralID else {
-      throw IOSCameraConnectFlowRuntimeError.invalidRememberedPairing
+      throw CameraSessionRuntimeGalleryActivationError.mismatchedRememberedCamera
     }
     let transport = CameraVendorGallerySessionRuntimeTransport(
       galleryService: destination.galleryService,
@@ -190,7 +190,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
       rememberedCameras: serviceRememberedCameras(),
       status: latestStatus,
       isBusy: latestIsBusy,
-      requiresSystemBluetoothPairingCleanup: service.requiresSystemBluetoothPairingCleanup
+      requiresSystemBluetoothPairingCleanup: service.requiresSystemBluetoothPairingCleanup(for: nil)
     )
   }
 
@@ -263,11 +263,8 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     discoveredCamera: IOSCameraDiscoveredCamera?,
     rememberedRecord: IOSCameraRememberedCameraRecord?
   ) async -> IOSCameraRegistrationIssue {
-    if service.requiresSystemBluetoothPairingCleanup {
-      let blockedAddress = rememberedRecord?.identity.bleEndpoint.address
-        ?? rememberedRecord?.identity.bleEndpoint.identifier
-        ?? discoveredCamera?.id.uuidString.uppercased()
-        ?? "UNKNOWN"
+    if service.requiresSystemBluetoothPairingCleanup(for: rememberedRecord?.peripheralID ?? discoveredCamera?.id) {
+      let blockedAddress = service.systemBluetoothCleanupPeripheralID?.uuidString.uppercased() ?? "UNKNOWN"
       return .needsSystemBondCleanup(address: blockedAddress)
     }
 
@@ -275,12 +272,8 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     case .freshPairing, .pairingConfirmation:
       return .pass
     case .rememberedGallery:
-      guard let rememberedRecord else {
-        return .pass
-      }
-      guard rememberedRecord.wifiCredential != nil else {
-        return .needsRePairing(cameraID: rememberedRecord.identity.cameraID)
-      }
+      // The BLE mainline refreshes official credentials. A partial local record
+      // does not establish that the Bluetooth bond has been removed.
       return .pass
     }
   }
@@ -318,7 +311,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     publishStep: @escaping (IOSCameraConnectionStep) -> Void
   ) async throws -> IOSCameraGallerySession {
     guard let rememberedPeripheralID = context.rememberedPeripheralID else {
-      throw IOSCameraConnectFlowRuntimeError.invalidRememberedPairing
+      throw IOSCameraConnectFlowRuntimeError.missingRememberedCamera
     }
     let galleryLoadResult = try await gallerySessionLoader.loadGallerySession(
       context: context,
@@ -525,6 +518,21 @@ extension CameraVendorConnectFlowBridge: CameraVendorBluetoothServiceDelegate {
       guard let self else { return }
       MainActor.assumeIsolated {
         self.onLogAppended?(message)
+      }
+    }
+  }
+
+  nonisolated func cameraVendorBluetoothService(
+    _ service: CameraVendorBluetoothService,
+    didFailPairing issue: IOSCameraConnectionIssue
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      MainActor.assumeIsolated {
+        guard let continuation = self.pendingPairingConfirmation else { return }
+        self.pendingPairingConfirmation = nil
+        continuation.resume(throwing: issue)
+        self.publishSnapshot()
       }
     }
   }

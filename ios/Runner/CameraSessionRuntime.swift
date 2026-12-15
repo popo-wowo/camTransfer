@@ -711,7 +711,6 @@ final class CameraSessionRuntime: CameraSessionRuntimeCommandHandling {
 
   func repairSystemBluetoothCleanupAndStartFreshDiscovery() {
     connectionController?.acknowledgeSystemBluetoothPairingCleanupForFreshPairing()
-    connectionController?.forgetLastPairedCamera()
     connectionController?.clearLogs()
     connectionController?.startScan()
   }

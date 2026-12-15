@@ -9,7 +9,6 @@ enum IOSCameraRememberedConnectionAttemptDecision: Equatable {
   case blockedByCleanup
   case waitForUserApproval
   case ignoreBecauseInFlight
-  case failMissingOfficialWifiRecord
   case proceed(shouldAttemptAutoReconnect: Bool)
 }
 
@@ -33,14 +32,12 @@ enum IOSCameraRememberedConnectionFlowDriver {
     cleanupBlocked: Bool,
     hasUserApproval: Bool,
     hasInFlightAttempt: Bool,
-    hasOfficialWifiRecord: Bool,
     centralPoweredOn: Bool
   ) -> IOSCameraRememberedConnectionAttemptDecision {
     let entryDecision = IOSCameraRememberedGalleryEntryGate.evaluate(
       hasSystemCleanupBlock: cleanupBlocked,
       hasUserApproval: hasUserApproval,
-      hasInFlightAttempt: hasInFlightAttempt,
-      hasOfficialWifiRecord: hasOfficialWifiRecord
+      hasInFlightAttempt: hasInFlightAttempt
     )
 
     switch entryDecision {
@@ -50,8 +47,6 @@ enum IOSCameraRememberedConnectionFlowDriver {
       return .waitForUserApproval
     case .ignoreBecauseInFlight:
       return .ignoreBecauseInFlight
-    case .failMissingOfficialWifiRecord:
-      return .failMissingOfficialWifiRecord
     case .proceed:
       return .proceed(shouldAttemptAutoReconnect: centralPoweredOn)
     }
