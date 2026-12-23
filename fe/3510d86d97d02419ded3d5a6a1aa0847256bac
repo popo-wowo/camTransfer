@@ -1,0 +1,28 @@
+app/src/test/java/com/camtransfer/ble/CameraVendorBleHandshakeCoordinatorTest.kt
+  d334a57e5c9ea1f9 61-78
+app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshake.kt
+  d334a57e5c9ea1f9 43,261,274,288-290,294-304,455,1040-1041,1043-1064,1066,1074
+app/src/main/java/com/camtransfer/ble/CameraVendorBleProfile.kt
+  d334a57e5c9ea1f9 38-46,72,82,96-102,125-126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "fe3510d86d97d02419ded3d5a6a1aa0847256bac",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 168,
+      "total_deletions": 46,
+      "accepted_lines": 7314,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/1ff6d7339d766033b19bdd962cf3237212126d656b4071f94ccc0cf54d15fbb9"
+    }
+  }
+}
