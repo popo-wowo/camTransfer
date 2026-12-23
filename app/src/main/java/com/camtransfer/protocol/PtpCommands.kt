@@ -69,79 +69,66 @@ class PtpCommands(
 
     suspend fun galleryObjectInfos(): List<ObjectInfo> {
         val startedMs = SystemClock.elapsedRealtime()
+        // Catalog startup belongs to the runtime query. A verified zero is final.
+        val specifiedHandles = checkNotNull(connection.directory) { "Camera catalog has not been loaded" }.handles
+        if (specifiedHandles.isEmpty()) return emptyList()
         resetCameraVendorCompressionMode()
-        if (connection.cameraVendorSpecifiedObjectHandles.isEmpty()) {
-            runCatching { connection.loadCameraVendorGalleryObjectHandles() }
-                .onFailure { diagnostic("Gallery handle initialization failed: ${it.message}") }
-        }
-        val specifiedHandles = connection.cameraVendorSpecifiedObjectHandles
         diagnostic("Gallery discovery ${specifiedHandles.summaryLabel("specifiedHandles")}")
-        if (specifiedHandles.isNotEmpty()) {
-            val initialHandles = CameraVendorGalleryDiscoveryPolicy.initialSpecifiedHandles(specifiedHandles)
-            if (initialHandles.size < specifiedHandles.size) {
-                diagnostic(
-                    "Gallery discovery initialHandles=${initialHandles.size}/${specifiedHandles.size} " +
-                        "largeGallery=true",
-                )
-            }
-            val vendorStartedMs = SystemClock.elapsedRealtime()
-            val specifiedInfos = initialHandles.map { handle ->
-                runCatching { getObjectInfo(handle) }
-                    .getOrElse { placeholderObjectInfo(handle) }
-            }
-            val forwardInfos = if (CameraVendorGalleryDiscoveryPolicy.isLargeGallery(specifiedHandles.size)) {
-                emptyList()
-            } else {
-                forwardObjectInfos(initialHandles, specifiedInfos)
-            }
-            val hiddenInfos = if (CameraVendorHiddenObjectProbePolicy.shouldProbeHiddenHandles(specifiedHandles)) {
-                hiddenObjectInfos(initialHandles, specifiedInfos)
-            } else {
-                emptyList()
-            }
-            val vendorInfos = mergeInfos(specifiedInfos + hiddenInfos + forwardInfos)
+        val initialHandles = CameraVendorGalleryDiscoveryPolicy.initialSpecifiedHandles(specifiedHandles)
+        if (initialHandles.size < specifiedHandles.size) {
             diagnostic(
-                "Gallery discovery vendorInfos=${vendorInfos.size} " +
-                    "elapsedMs=${SystemClock.elapsedRealtime() - vendorStartedMs}",
+                "Gallery discovery initialHandles=${initialHandles.size}/${specifiedHandles.size} " +
+                    "largeGallery=true",
             )
-            // iOS logic: if specified list has no HEIF/RAW, do standard PTP enumeration
-            // (GetStorageIDs → GetObjectHandles → GetObjectInfo) which returns ALL formats
-            val hasExtendedStill = vendorInfos.any { it.isHeif || it.isRaw }
-            val standardInfos = if (
-                CameraVendorGalleryDiscoveryPolicy.shouldIncludeStandardEnumeration(specifiedHandles.size) ||
-                CameraVendorGalleryDiscoveryPolicy.shouldProbeStandardWhenNoExtendedStill(hasExtendedStill)
-            ) {
-                val standardStartedMs = SystemClock.elapsedRealtime()
-                runCatching { standardObjectInfosCapped() }
-                    .onSuccess {
-                        val elapsedMs = SystemClock.elapsedRealtime() - standardStartedMs
-                        Log.d(TAG, "Standard enumeration loaded count=${it.size} elapsedMs=$elapsedMs")
-                        diagnostic("Gallery discovery standardInfos=${it.size} elapsedMs=$elapsedMs hasExtendedStill=$hasExtendedStill")
-                    }
-                    .onFailure { Log.d(TAG, "Standard enumeration failed: ${it.message}") }
-                    .getOrElse { emptyList() }
-            } else {
-                emptyList()
-            }
-            // iOS logic: use standard result only if it has extended still or more items
-            val useStandard = standardInfos.isNotEmpty() && (
-                standardInfos.any { it.isHeif || it.isRaw || it.isVideo } ||
-                standardInfos.size > vendorInfos.size
-            )
-            val merged = if (useStandard) {
-                mergeInfos(vendorInfos + standardInfos)
-            } else {
-                vendorInfos
-            }
-            diagnostic("Gallery discovery merged=${merged.size} elapsedMs=${SystemClock.elapsedRealtime() - startedMs}")
-            if (merged.isNotEmpty()) {
-                return merged
-            }
         }
-
-        val standardInfos = standardObjectInfos()
-        diagnostic("Gallery discovery standardOnly=${standardInfos.size} elapsedMs=${SystemClock.elapsedRealtime() - startedMs}")
-        return standardInfos
+        val vendorStartedMs = SystemClock.elapsedRealtime()
+        val specifiedInfos = initialHandles.map { handle ->
+            runCatching { getObjectInfo(handle) }
+                .getOrElse { placeholderObjectInfo(handle) }
+        }
+        val forwardInfos = if (CameraVendorGalleryDiscoveryPolicy.isLargeGallery(specifiedHandles.size)) {
+            emptyList()
+        } else {
+            forwardObjectInfos(initialHandles, specifiedInfos)
+        }
+        val hiddenInfos = if (CameraVendorHiddenObjectProbePolicy.shouldProbeHiddenHandles(specifiedHandles)) {
+            hiddenObjectInfos(initialHandles, specifiedInfos)
+        } else {
+            emptyList()
+        }
+        val vendorInfos = mergeInfos(specifiedInfos + hiddenInfos + forwardInfos)
+        diagnostic(
+            "Gallery discovery vendorInfos=${vendorInfos.size} " +
+                "elapsedMs=${SystemClock.elapsedRealtime() - vendorStartedMs}",
+        )
+        val hasExtendedStill = vendorInfos.any { it.isHeif || it.isRaw }
+        val standardInfos = if (
+            CameraVendorGalleryDiscoveryPolicy.shouldIncludeStandardEnumeration(specifiedHandles.size) ||
+            CameraVendorGalleryDiscoveryPolicy.shouldProbeStandardWhenNoExtendedStill(hasExtendedStill)
+        ) {
+            val standardStartedMs = SystemClock.elapsedRealtime()
+            runCatching { standardObjectInfosCapped() }
+                .onSuccess {
+                    val elapsedMs = SystemClock.elapsedRealtime() - standardStartedMs
+                    Log.d(TAG, "Standard enumeration loaded count=${it.size} elapsedMs=$elapsedMs")
+                    diagnostic("Gallery discovery standardInfos=${it.size} elapsedMs=$elapsedMs hasExtendedStill=$hasExtendedStill")
+                }
+                .onFailure { Log.d(TAG, "Standard enumeration failed: ${it.message}") }
+                .getOrElse { emptyList() }
+        } else {
+            emptyList()
+        }
+        val useStandard = standardInfos.isNotEmpty() && (
+            standardInfos.any { it.isHeif || it.isRaw || it.isVideo } ||
+            standardInfos.size > vendorInfos.size
+        )
+        val merged = if (useStandard) {
+            mergeInfos(vendorInfos + standardInfos)
+        } else {
+            vendorInfos
+        }
+        diagnostic("Gallery discovery merged=${merged.size} elapsedMs=${SystemClock.elapsedRealtime() - startedMs}")
+        return merged
     }
 
     suspend fun getThumb(handle: Int): ByteArray =
@@ -484,18 +471,6 @@ class PtpCommands(
         }.onFailure {
             Log.d(TAG, "Compression reset skipped: ${it.message}")
         }
-    }
-
-    private suspend fun standardObjectInfos(): List<ObjectInfo> {
-        val infos = mutableListOf<ObjectInfo>()
-        for (storageId in getStorageIDs()) {
-            for (handle in getObjectHandles(storageId)) {
-                runCatching { getObjectInfo(handle) }
-                    .onSuccess { if (!it.isFolder) infos.add(it) }
-                    .onFailure { Log.d(TAG, "Standard ObjectInfo failed handle=$handle: ${it.message}") }
-            }
-        }
-        return infos.sortedByDescending { it.handle }
     }
 
     private suspend fun standardObjectInfosCapped(): List<ObjectInfo> {

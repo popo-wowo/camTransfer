@@ -279,12 +279,21 @@ object CameraVendorPtpDataParser {
         val layout: String,
     )
 
+    /** Decode a complete 9053 data phase, never an individual packet or a partial prefix. */
     fun objectCountsByDate(data: ByteArray): List<CameraVendorObjectCountByDate> {
-        if (data.isEmpty()) return emptyList()
-        return parseCountPrefixedSizedPtpStringDateCounts(data)
-            .ifEmpty { parseCountPrefixedPtpStringDateCounts(data) }
-            .ifEmpty { parseSizedPtpStringDateCounts(data) }
-            .ifEmpty { parseCountPrefixedAsciiDateCounts(data) }
+        require(data.size >= 4) { "9053 missing date-group header, bytes=${data.size}" }
+        val header = uint32(data, 0)
+        if (header == 0 && data.size == 4) return emptyList()
+
+        // Some payloads consist of sized records without a count. Only try that
+        // layout at byte zero. Skipping a failed count would accept a truncated list.
+        val groups = parseSizedPtpStringDateCounts(data, startOffset = 4)
+            .takeIf { isPlausibleDateGroupCount(header) && it.size == header }
+            ?: parseCountPrefixedPtpStringDateCounts(data)
+                .ifEmpty { parseCountPrefixedAsciiDateCounts(data) }
+                .ifEmpty { parseSizedPtpStringDateCounts(data, startOffset = 0) }
+        require(groups.isNotEmpty()) { "9053 incomplete or invalid date groups, bytes=${data.size}" }
+        return groups
     }
 
     fun uint32Array(data: ByteArray): List<Int> {
@@ -496,36 +505,7 @@ object CameraVendorPtpDataParser {
             offset += 4
             result += CameraVendorObjectCountByDate(normalizedDate, numberOfImages)
         }
-        return result
-    }
-
-    private fun parseCountPrefixedSizedPtpStringDateCounts(data: ByteArray): List<CameraVendorObjectCountByDate> {
-        if (data.size < 8) return emptyList()
-        val count = uint32(data, 0)
-        if (!isPlausibleDateGroupCount(count)) return emptyList()
-        val result = mutableListOf<CameraVendorObjectCountByDate>()
-        var offset = 4
-        repeat(count) {
-            if (offset + 4 > data.size) return emptyList()
-            val recordLength = uint32(data, offset)
-            if (recordLength < 9 || offset + recordLength > data.size) return emptyList()
-            val recordEnd = offset + recordLength
-            val dateOffset = offset + 4
-            val rawDate = ptpString(data, dateOffset)
-            val normalizedDate = normalizedDateValue(rawDate) ?: return emptyList()
-            val countOffset = dateOffset + ptpStringByteLength(data, dateOffset)
-            if (countOffset + 4 > recordEnd) return emptyList()
-            val numberOfImages = uint32(data, countOffset)
-            if (!isPlausibleImageCount(numberOfImages)) return emptyList()
-            result += CameraVendorObjectCountByDate(normalizedDate, numberOfImages)
-            offset = recordEnd
-        }
-        return result
-    }
-
-    private fun parseSizedPtpStringDateCounts(data: ByteArray): List<CameraVendorObjectCountByDate> {
-        return parseSizedPtpStringDateCounts(data, startOffset = 0)
-            .ifEmpty { parseSizedPtpStringDateCounts(data, startOffset = 4) }
+        return if (offset == data.size) result else emptyList()
     }
 
     private fun parseSizedPtpStringDateCounts(
@@ -538,7 +518,7 @@ object CameraVendorPtpDataParser {
         while (offset < data.size) {
             if (offset + 4 > data.size) return emptyList()
             val recordLength = uint32(data, offset)
-            if (recordLength < 9 || offset + recordLength > data.size) return emptyList()
+            if (recordLength < 9 || recordLength > data.size - offset) return emptyList()
             val recordEnd = offset + recordLength
             val dateOffset = offset + 4
             val rawDate = ptpString(data, dateOffset)
@@ -558,7 +538,7 @@ object CameraVendorPtpDataParser {
         val count = uint32(data, 0)
         if (!isPlausibleDateGroupCount(count)) return emptyList()
         val expectedSize = 4 + count * 12
-        if (data.size < expectedSize) return emptyList()
+        if (data.size != expectedSize) return emptyList()
         val result = mutableListOf<CameraVendorObjectCountByDate>()
         var offset = 4
         repeat(count) {

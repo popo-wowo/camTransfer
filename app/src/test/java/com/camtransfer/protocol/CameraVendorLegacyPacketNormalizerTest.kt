@@ -2,6 +2,7 @@ package com.camtransfer.protocol
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CameraVendorLegacyPacketNormalizerTest {
@@ -24,7 +25,12 @@ class CameraVendorLegacyPacketNormalizerTest {
         assertEquals(19, uint32(normalized, 0))
         assertEquals(27, uint32(normalized, 4))
         assertArrayEquals(payload.copyOfRange(4, payload.size), normalized)
-        val groups = CameraVendorPtpDataParser.objectCountsByDate(normalized)
+        // This captured first packet contains only three of nineteen groups.
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraVendorPtpDataParser.objectCountsByDate(normalized)
+        }
+        val complete = normalized.copyOf().also { it[0] = 3 }
+        val groups = CameraVendorPtpDataParser.objectCountsByDate(complete)
         assertEquals(listOf("20260621" to 7, "20260620" to 19, "20260619" to 104), groups.map { it.dateValue to it.numberOfImages })
     }
 

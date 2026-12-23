@@ -1,6 +1,7 @@
 package com.camtransfer.protocol
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -234,7 +235,35 @@ class CameraVendorPtpDataParserImageTest {
     fun rejectsImplausibleDateCountPayloads() {
         val payload = uint32(1) + ptpString("not-a-date") + uint32(12)
 
-        assertEquals(emptyList<CameraVendorObjectCountByDate>(), CameraVendorPtpDataParser.objectCountsByDate(payload))
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraVendorPtpDataParser.objectCountsByDate(payload)
+        }
+    }
+
+    @Test
+    fun dateGroupPayloadMustEndOnTheLastDeclaredRecord() {
+        val record = ptpString("20260620") + uint32(3)
+        val sized = uint32(record.size + 4) + record
+        val ascii = "20260620".toByteArray() + uint32(3)
+        for (body in listOf(record, sized, ascii)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                CameraVendorPtpDataParser.objectCountsByDate(uint32(1) + body + byteArrayOf(1))
+            }
+        }
+        assertEquals(
+            listOf(CameraVendorObjectCountByDate("20260620", 3)),
+            CameraVendorPtpDataParser.objectCountsByDate(sized),
+        )
+    }
+
+    @Test
+    fun onlyExplicitZeroCanRepresentNoDateGroups() {
+        for (data in listOf(byteArrayOf(), uint32(0) + byteArrayOf(0), uint32(1) + uint32(Int.MAX_VALUE))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                CameraVendorPtpDataParser.objectCountsByDate(data)
+            }
+        }
+        assertTrue(CameraVendorPtpDataParser.objectCountsByDate(uint32(0)).isEmpty())
     }
 
     @Test

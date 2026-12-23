@@ -35,19 +35,18 @@ class PtpCameraGallerySource(
     }
 
     override suspend fun fastInitialFiles(): List<CameraFile> {
-        val handles = CameraVendorGalleryDiscoveryPolicy.initialPlaceholderHandles(
-            connection.cameraVendorSpecifiedObjectHandles
-        )
+        val directory = checkNotNull(connection.directory) { "Camera catalog has not been loaded" }
+        val handles = CameraVendorGalleryDiscoveryPolicy.initialPlaceholderHandles(directory.handles)
         if (handles.isEmpty()) return emptyList()
         val captureDatesByHandle = CameraVendorGalleryDiscoveryPolicy.captureDatesByHandle(
-            specifiedHandles = connection.cameraVendorSpecifiedObjectHandles,
-            countsByDate = connection.cameraVendorSpecifiedObjectCountsByDate,
+            specifiedHandles = directory.handles,
+            countsByDate = directory.groups,
         )
-        val formatHintsByHandle = formatHintsByHandle()
+        val formatHintsByHandle = formatHintsByHandle(directory.byFormat)
         DiagnosticLog.append(
             context,
             TAG,
-            "Fast gallery placeholders count=${handles.size} dateGroups=${connection.cameraVendorSpecifiedObjectCountsByDate.size} " +
+            "Fast gallery placeholders count=${handles.size} dateGroups=${directory.groups.size} " +
                 "datedPlaceholders=${captureDatesByHandle.size} formatHints=${formatHintsByHandle.size}",
         )
         return handles.map { handle ->
@@ -190,8 +189,7 @@ class PtpCameraGallerySource(
 
     override suspend fun disconnect() = Unit
 
-    private fun formatHintsByHandle(): Map<Int, Set<CameraFileFormatHint>> {
-        val handlesByMask = connection.cameraVendorSpecifiedObjectHandlesByFormatMask
+    private fun formatHintsByHandle(handlesByMask: Map<Int, List<Int>>): Map<Int, Set<CameraFileFormatHint>> {
         if (handlesByMask.isEmpty()) return emptyMap()
 
         val hints = linkedMapOf<Int, MutableSet<CameraFileFormatHint>>()

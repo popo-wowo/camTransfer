@@ -39,6 +39,10 @@ data class PtpInitAcknowledgement(
     val connectionNumber: Int,
 )
 
+private class PtpOperationRejectedException(opCode: Int, val responseCode: Int) : IllegalStateException(
+    "PTP operation 0x${opCode.toString(16)} returned 0x${responseCode.toString(16)}",
+)
+
 class PtpInitRejectedException(message: String) : IllegalStateException(message)
 
 data class CameraVendorFunctionInspection(
@@ -53,16 +57,11 @@ class PtpConnection {
     private var transactionId = 0
     private var sessionOpen = false
     private val commandMutex = Mutex()
-    private var specifiedObjectHandles: List<Int> = emptyList()
-    private var specifiedObjectCount: Int? = null
-    private var specifiedObjectCountsByDate: List<CameraVendorObjectCountByDate> = emptyList()
-    private var specifiedObjectHandlesByFormatMask: Map<Int, List<Int>> = emptyMap()
+    @Volatile
+    internal var directory: SpecifiedHandleSnapshot? = null
+        private set
 
     val isConnected: Boolean get() = sessionOpen
-    val cameraVendorSpecifiedObjectHandles: List<Int> get() = specifiedObjectHandles
-    val cameraVendorSpecifiedObjectCount: Int? get() = specifiedObjectCount
-    val cameraVendorSpecifiedObjectCountsByDate: List<CameraVendorObjectCountByDate> get() = specifiedObjectCountsByDate
-    val cameraVendorSpecifiedObjectHandlesByFormatMask: Map<Int, List<Int>> get() = specifiedObjectHandlesByFormatMask
     val nextTransactionId: Int get() = ++transactionId
 
     suspend fun connect(
@@ -271,10 +270,7 @@ class PtpConnection {
 
     private fun resetProtocolState() {
         transactionId = 0
-        specifiedObjectHandles = emptyList()
-        specifiedObjectCount = null
-        specifiedObjectCountsByDate = emptyList()
-        specifiedObjectHandlesByFormatMask = emptyMap()
+        directory = null
     }
 
     suspend fun inspectCameraVendorGalleryFunctionOnce(): CameraVendorFunctionInspection {
@@ -362,7 +358,7 @@ class PtpConnection {
                 listOf(0, CameraVendorReferenceApp.SPECIFIED_OBJECT_COUNT_LIMIT),
             )
         }
-        specifiedObjectCountsByDate = CameraVendorPtpDataParser.objectCountsByDate(objectCountGroupData)
+        val specifiedObjectCountsByDate = CameraVendorPtpDataParser.objectCountsByDate(objectCountGroupData)
         Log.d(
             TAG,
             "SpecifiedObjectCountsByDate " +
@@ -375,10 +371,10 @@ class PtpConnection {
         val specifiedObjectCountData = traceGalleryStartupStep("D620-specified-object-count") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
         }
-        specifiedObjectCount = CameraVendorPtpDataParser.parseSpecifiedObjectCount(specifiedObjectCountData)
+        val specifiedObjectCount = CameraVendorPtpDataParser.parseSpecifiedObjectCount(specifiedObjectCountData)
         Log.d(
             TAG,
-            "SpecifiedObjectCount expected=${specifiedObjectCount ?: "unknown"} " +
+            "SpecifiedObjectCount expected=$specifiedObjectCount " +
                 "bytes=${specifiedObjectCountData.size} head=${specifiedObjectCountData.headHex()}",
         )
         val specifiedObjectHandlesData = traceGalleryStartupStep("D621-specified-object-handles") {
@@ -396,21 +392,20 @@ class PtpConnection {
                     expectedCount = specifiedObjectCount,
                 ) + " bytes=${specifiedObjectHandlesData.size} head=${specifiedObjectHandlesData.headHex()}",
         )
-        specifiedObjectHandles = validatedHandles
         CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
             handles = validatedHandles,
             expectedHandleCount = specifiedObjectCount,
             countsByDate = specifiedObjectCountsByDate,
         )
-        specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask +
-            (CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask() to specifiedObjectHandles)
-        traceGalleryStartupStep("D604-format-hints-JPG-HEIF-RAW") {
-            readFormatHintSpecifiedHandlesForOfficialStartup()
+        val base = SpecifiedHandleSnapshot(specifiedObjectCountsByDate, validatedHandles)
+        val complete = traceGalleryStartupStep("D604-format-hints-JPG-HEIF-RAW") {
+            readFormatHintSpecifiedHandlesForOfficialStartup(base)
         }
+        directory = complete
         Log.d(
             TAG,
             "GalleryStartup complete elapsedMs=${SystemClock.elapsedRealtime() - startupMs} " +
-                "handles=${specifiedObjectHandles.size} dateGroups=${specifiedObjectCountsByDate.size}",
+                "handles=${complete.handles.size} dateGroups=${complete.groups.size}",
         )
     }
 
@@ -502,7 +497,10 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readFormatHintSpecifiedHandlesForOfficialStartup() {
+    private suspend fun readFormatHintSpecifiedHandlesForOfficialStartup(
+        base: SpecifiedHandleSnapshot,
+    ): SpecifiedHandleSnapshot {
+        val byFormat = mutableMapOf(CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask() to base.handles)
         for (mask in CameraVendorOfficialGalleryStartupPolicy.formatHintMasks()) {
             val label = when (mask) {
                 CameraVendorSearchMode.FORMAT_JPEG -> "JPG"
@@ -510,33 +508,28 @@ class PtpConnection {
                 CameraVendorSearchMode.FORMAT_RAW -> "RAW"
                 else -> "0x${mask.toString(16)}"
             }
-            runCatching {
-                val startedMs = SystemClock.elapsedRealtime()
-                val snapshot = readSpecifiedHandlesForFormatMask(label, mask)
-                Log.d(
-                    TAG,
-                    "FormatSpecifiedHandles $label probe elapsedMs=${SystemClock.elapsedRealtime() - startedMs} " +
-                        "handles=${snapshot.handles.size} groups=${snapshot.groups.size} count=${snapshot.count ?: "unknown"}",
-                )
-                if (
-                    snapshot.handles.size > specifiedObjectHandles.size &&
-                    snapshot.groups.sumOf { it.numberOfImages } == snapshot.handles.size
-                ) {
-                    val previousCount = specifiedObjectHandles.size
-                    specifiedObjectHandles = snapshot.handles
-                    specifiedObjectCount = snapshot.count
-                    specifiedObjectCountsByDate = snapshot.groups
-                    Log.d(
-                        TAG,
-                        "FormatSpecifiedHandles $label promotedToInitial " +
-                            "count=${snapshot.handles.size} previous=$previousCount",
-                    )
-                    return
+            val snapshot = try {
+                traceGalleryStartupStep("D604-format-$label") { readSpecifiedHandlesForFormatMask(label, mask) }
+            } catch (error: PtpOperationRejectedException) {
+                when (error.responseCode) {
+                    PtpResponseCode.SESSION_NOT_OPEN,
+                    PtpResponseCode.INVALID_TRANSACTION_ID,
+                    PtpResponseCode.INCOMPLETE_TRANSFER,
+                    -> throw error
                 }
-            }.onFailure {
-                Log.d(TAG, "FormatSpecifiedHandles $label failed: ${it.message}")
+                Log.d(TAG, "FormatSpecifiedHandles $label unavailable: ${error.message}")
+                continue
+            } ?: continue
+            byFormat[mask] = snapshot.handles
+            if (snapshot.handles.size <= base.handles.size) continue
+            if (!snapshot.handles.toHashSet().containsAll(base.handles)) {
+                Log.w(TAG, "FormatSpecifiedHandles $label missing base handles, retaining original catalog")
+                continue
             }
+            Log.d(TAG, "FormatSpecifiedHandles $label promotedToInitial count=${snapshot.handles.size} previous=${base.handles.size}")
+            return snapshot.copy(byFormat = byFormat.toMap())
         }
+        return base.copy(byFormat = byFormat.toMap())
     }
 
     private suspend fun <T> traceGalleryStartupStep(label: String, block: suspend () -> T): T {
@@ -562,7 +555,7 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readSpecifiedHandlesForFormatMask(label: String, mask: Int): SpecifiedHandleSnapshot {
+    private suspend fun readSpecifiedHandlesForFormatMask(label: String, mask: Int): SpecifiedHandleSnapshot? {
         val payload = CameraVendorPtpDataParser.officialObjectFormatSearchModeAllPayload(mask)
         val response = sendCommandWithData(PtpOpCode.CAMERA_VENDOR_SET_SEARCH_MODE_ALL, data = payload)
         Log.d(
@@ -574,32 +567,32 @@ class PtpConnection {
             PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE,
             listOf(0, CameraVendorReferenceApp.SPECIFIED_OBJECT_COUNT_LIMIT),
         )
-        val groups = CameraVendorPtpDataParser.objectCountsByDate(groupsData)
         val countData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
-        val count = CameraVendorPtpDataParser.parseSpecifiedObjectCount(countData)
         val handlesData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
-        val handles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(handlesData, count)
-        specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask + (mask to handles)
-        Log.d(
-            TAG,
-            "FormatSpecifiedHandles $label " +
-                "${CameraVendorGalleryDiagnosticPolicy.dateGroupSummary(groups)} " +
-                CameraVendorGalleryDiagnosticPolicy.handleSummary(
-                    handles = handles,
-                    expectedCount = count,
-                ) + " countHead=${countData.headHex()} handlesHead=${handlesData.headHex()}",
-        )
-        return SpecifiedHandleSnapshot(
-            groups = groups,
-            count = count,
-            handles = handles,
-        )
+        // Only ignore bad optional evidence after all responses have been consumed.
+        // Framing errors, cancellation and transport loss must escape to the scheduler.
+        return try {
+            val groups = CameraVendorPtpDataParser.objectCountsByDate(groupsData)
+            val count = CameraVendorPtpDataParser.parseSpecifiedObjectCount(countData)
+            val handles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(handlesData, count)
+            CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(handles, count, groups)
+            Log.d(
+                TAG,
+                "FormatSpecifiedHandles $label " +
+                    "${CameraVendorGalleryDiagnosticPolicy.dateGroupSummary(groups)} " +
+                    CameraVendorGalleryDiagnosticPolicy.handleSummary(handles, count),
+            )
+            SpecifiedHandleSnapshot(groups, handles)
+        } catch (error: IllegalArgumentException) {
+            Log.w(TAG, "FormatSpecifiedHandles $label invalid evidence: ${error.message}")
+            null
+        }
     }
 
-    private data class SpecifiedHandleSnapshot(
+    internal data class SpecifiedHandleSnapshot(
         val groups: List<CameraVendorObjectCountByDate>,
-        val count: Int?,
         val handles: List<Int>,
+        val byFormat: Map<Int, List<Int>> = emptyMap(),
     )
 
     suspend fun readDeviceProperty(code: Int, readTimeoutMs: Int? = null): ByteArray =
@@ -692,9 +685,7 @@ class PtpConnection {
             offset += 4
         }
         if (responseCode != PtpResponseCode.OK) {
-            throw IllegalStateException(
-                "PTP operation 0x${opCode.toString(16)} returned 0x${responseCode.toString(16)}"
-            )
+            throw PtpOperationRejectedException(opCode, responseCode)
         }
         return PtpOperationResponse(responseCode, tid, params)
     }
