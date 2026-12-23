@@ -647,6 +647,8 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertTrue(
             productionSource.contains("ptpConnection.reopenTransportForInitRetry()"),
         )
+        assertFalse(productionSource.contains("socketBoundToTargetNetwork = true"))
+        assertTrue(productionSource.contains("socketEvidence.socketBoundToTargetNetwork"))
     }
 
     @Test
