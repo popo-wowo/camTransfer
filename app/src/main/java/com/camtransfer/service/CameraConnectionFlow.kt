@@ -36,7 +36,6 @@ enum class CameraConnectionAction {
     RetryStep,
     RetryConnection,
     RestartPairing,
-    ResetConnection,
     EnterGallery,
     ConfirmCameraPairingMode,
     ConfirmCameraReady,
@@ -92,9 +91,9 @@ data class CameraConnectionIssue(
                 failure = CameraConnectionFailure.StaleSystemBond,
                 title = "需要清理旧蓝牙配对",
                 detail = "手机系统里还保留${cameraName?.let { " $it " } ?: "这台相机"}的旧蓝牙配对记录。\n" +
-                    "请点“重置连接”让 App 尝试删除旧注册；如果系统没有允许删除，再到 系统设置 > 蓝牙 手动取消配对。",
-                primaryAction = CameraConnectionAction.ResetConnection,
-                secondaryAction = CameraConnectionAction.OpenSystemBluetoothSettings,
+                    "请打开系统蓝牙设置，核对目标相机后再处理旧配对。",
+                primaryAction = CameraConnectionAction.OpenSystemBluetoothSettings,
+                secondaryAction = CameraConnectionAction.RetryConnection,
             )
 
         fun pairingRegistrationOutOfSync(cameraName: String? = null): CameraConnectionIssue {
@@ -105,9 +104,9 @@ data class CameraConnectionIssue(
                 failure = CameraConnectionFailure.PairingRegistrationOutOfSync,
                 title = "需要删除注册并重新配对",
                 detail = "$name 在 App 里的注册记录和手机系统蓝牙记录已经不一致。\n" +
-                    "这通常发生在原厂 App、系统蓝牙设置或相机端注册记录改动之后。请点“重置连接”删除注册，然后在相机和手机系统蓝牙中确认旧记录已清理，再重新配对。",
-                primaryAction = CameraConnectionAction.ResetConnection,
-                secondaryAction = CameraConnectionAction.OpenSystemBluetoothSettings,
+                    "这通常发生在原厂 App、系统蓝牙设置或相机端注册记录改动之后。请核对系统蓝牙中的目标相机。如需删除注册，请在该相机的菜单中选择“删除相机”，确认后重新配对。",
+                primaryAction = CameraConnectionAction.OpenSystemBluetoothSettings,
+                secondaryAction = CameraConnectionAction.RetryConnection,
             )
         }
 
@@ -167,8 +166,8 @@ data class CameraConnectionIssue(
                 failure = CameraConnectionFailure.PtpNotReady,
                 title = "相册服务还没准备好",
                 detail = "手机已经完成蓝牙授权并连到相机 Wi-Fi，但相机的 PTP 相册通道没有接受连接。\n" +
-                    "如果这台手机也装了原厂 App，可能是原厂 App 或旧配对状态占用了相机传图会话。请先关闭原厂 App，然后点“重置连接”清理本 App 的连接记录，再重新配对。",
-                primaryAction = CameraConnectionAction.ResetConnection,
+                    "请确认相机处于传图模式，关闭可能正在连接相机的原厂 App，然后重新连接。",
+                primaryAction = CameraConnectionAction.RetryConnection,
                 secondaryAction = CameraConnectionAction.ExportDiagnosticLog,
             )
 

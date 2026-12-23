@@ -58,13 +58,6 @@ object CameraVendorPairingRegistrationPolicy {
         return staleCameraBond?.let { CameraConnectionIssue.staleSystemBond(it.name) }
     }
 
-    fun systemCameraBondAddresses(systemBonds: List<CameraVendorSystemBluetoothBond>): List<String> =
-        systemBonds
-            .filter { it.bondState != BluetoothDevice.BOND_NONE }
-            .filter { it.looksLikeCamera() }
-            .map { it.address }
-            .filter { it.isNotBlank() }
-
     private fun CameraVendorPairedCameraRecord.matchesAny(
         systemBonds: List<CameraVendorSystemBluetoothBond>,
     ): Boolean {

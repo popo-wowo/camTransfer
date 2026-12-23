@@ -118,11 +118,11 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
-    fun failureActionUsesResetForStaleSystemBond() {
+    fun failureActionOpensSettingsForStaleSystemBond() {
         val issue = CameraConnectionIssue.staleSystemBond("X-T5")
 
-        assertEquals(CameraConnectionAction.ResetConnection, ConnectionFailureActionPolicy.primaryAction(issue))
-        assertEquals("重置连接", ConnectionFailureActionPolicy.primaryLabel(issue))
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("系统蓝牙设置", ConnectionFailureActionPolicy.primaryLabel(issue))
     }
 
     @Test
@@ -145,11 +145,11 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
-    fun failureActionUsesConnectionResetForPtpConflict() {
+    fun failureActionRetriesConnectionForPtpConflict() {
         val issue = CameraConnectionIssue.ptpNotReady()
 
-        assertEquals(CameraConnectionAction.ResetConnection, ConnectionFailureActionPolicy.primaryAction(issue))
-        assertEquals("重置连接", ConnectionFailureActionPolicy.primaryLabel(issue))
+        assertEquals(CameraConnectionAction.RetryConnection, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("重新检测并连接", ConnectionFailureActionPolicy.primaryLabel(issue))
     }
 
     @Test
@@ -169,11 +169,11 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
-    fun pairedPtpIssueUsesConnectionResetAsPrimaryAction() {
+    fun pairedPtpIssueRetriesGalleryEntry() {
         val issue = CameraConnectionIssue.ptpNotReady()
 
-        assertEquals(CameraConnectionAction.ResetConnection, ConnectionPairedPrimaryActionPolicy.primaryAction(issue))
-        assertEquals("重置连接", ConnectionPairedPrimaryActionPolicy.primaryLabel(issue))
+        assertEquals(CameraConnectionAction.RetryStep, ConnectionPairedPrimaryActionPolicy.primaryAction(issue))
+        assertEquals("重试", ConnectionPairedPrimaryActionPolicy.primaryLabel(issue))
     }
 
     @Test

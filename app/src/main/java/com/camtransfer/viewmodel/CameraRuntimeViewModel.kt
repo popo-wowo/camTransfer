@@ -28,6 +28,7 @@ import com.camtransfer.quickdownload.QuickDownloadRuleStore
 import com.camtransfer.quickdownload.QuickDownloadStartRequest
 import com.camtransfer.quickdownload.QuickDownloadSubmissionAdapter
 import com.camtransfer.service.CameraConnectionIssue
+import com.camtransfer.service.CameraForgetPairingResult
 import com.camtransfer.service.CameraConnectionAction
 import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraVendorPairedCameraRecord
@@ -289,9 +290,9 @@ data class CameraRuntimeConnectionPresentation(
                 phase = barrier.toConnectionStep().phase,
                 step = barrier.toConnectionStep(),
                 failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
-                title = "需要重置相机连接",
+                title = "上次连接已结束，请重新连接",
                 detail = detail,
-                primaryAction = CameraConnectionAction.ResetConnection,
+                primaryAction = CameraConnectionAction.RetryConnection,
             )
             CameraConnectionFailureKind.CANCELLED -> CameraConnectionIssue.unknown(barrier.toConnectionStep(), detail)
             CameraConnectionFailureKind.TIMEOUT -> when (barrier) {
@@ -368,6 +369,8 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
     private val _pairedCameras = MutableStateFlow<List<CameraVendorPairedCameraRecord>>(emptyList())
     val pairedCameras: StateFlow<List<CameraVendorPairedCameraRecord>> = _pairedCameras.asStateFlow()
     private val _selectedCameraId = MutableStateFlow<String?>(null)
+    private val _forgetPairingResult = MutableStateFlow<CameraForgetPairingResult?>(null)
+    val forgetPairingResult = _forgetPairingResult.asStateFlow()
     val selectedCameraId: StateFlow<String?> = _selectedCameraId.asStateFlow()
     val connectionPresentation = combine(snapshot, _pairedCameras) { current, cameras ->
         CameraRuntimeConnectionPresentation.from(current, cameras.isNotEmpty())
@@ -526,19 +529,29 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun resetConnectionForFreshPairing() {
+    fun prepareForgetPairing(cameraID: String): CameraRuntimeCommand.ForgetPairing? =
+        pairingStore.selectionRevision(cameraID)?.let { CameraRuntimeCommand.ForgetPairing(cameraID, it) }
+
+    fun forgetPairing(command: CameraRuntimeCommand.ForgetPairing) {
         viewModelScope.launch {
             val result = client.send(
-                CameraRuntimeCommand.ResetPairing,
-                idempotencyKey = disconnectIntentKeys.take("disconnect-reset") ?: return@launch,
-                payloadFingerprint = "reset-pairing",
+                command,
+                idempotencyKey = "${command.fingerprint}:${command.confirmationID}",
+                payloadFingerprint = command.fingerprint,
             )
-            if (result is CameraRuntimeCommandResult.Completed) refreshPairedCameras()
+            val reference = when (result) {
+                is CameraRuntimeCommandResult.Completed -> result.resultReference
+                is CameraRuntimeCommandResult.Replayed -> result.resultReference
+                else -> null
+            }
+            refreshPairedCameras()
+            _forgetPairingResult.value = CameraForgetPairingResult.entries.firstOrNull { it.name == reference }
+                ?: CameraForgetPairingResult.UNCONFIRMED
         }
     }
 
-    fun forgetPairing() {
-        resetConnectionForFreshPairing()
+    fun dismissForgetPairingResult() {
+        _forgetPairingResult.value = null
     }
 
     fun selectPairedCamera(cameraID: String) {

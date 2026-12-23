@@ -88,7 +88,7 @@ class CameraRuntimeClientTest {
         assertFalse(service.contains("idempotencyKey = \"notification-disconnect\""))
         assertFalse(service.contains("idempotencyKey = \"service-destroy-disconnect\""))
         assertTrue(viewModel.contains("idempotencyKey = disconnectIntentKeys.take(\"disconnect-user\")"))
-        assertTrue(viewModel.contains("idempotencyKey = disconnectIntentKeys.take(\"disconnect-reset\")"))
+        assertFalse(viewModel.contains("idempotencyKey = disconnectIntentKeys.take(\"disconnect-reset\")"))
         assertFalse(viewModel.contains("\"disconnect-user\", \"user-disconnect\""))
         assertFalse(viewModel.contains("\"disconnect-reset\", \"reset-pairing\""))
         assertTrue(source.contains("finally"))

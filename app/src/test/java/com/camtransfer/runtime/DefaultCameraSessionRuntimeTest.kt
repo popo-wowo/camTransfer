@@ -47,6 +47,7 @@ import com.camtransfer.runtime.connection.CameraConnectionFailureKind
 import com.camtransfer.runtime.telemetry.CameraRuntimeEvent as DiagnosticRuntimeEvent
 import com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState as DiagnosticExecutionState
 import com.camtransfer.runtime.telemetry.RecordingCameraRuntimeTelemetrySink
+import com.camtransfer.service.CameraForgetPairingResult
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraPairingIssueException
 import java.io.OutputStream
@@ -614,21 +615,56 @@ class DefaultCameraSessionRuntimeTest {
     }
 
     @Test
-    fun resetPairingRunsThroughRuntimeOwnerAndReturnsToIdle() = runBlocking {
+    fun explicitForgetCapturesTargetAndDuplicateConfirmationDoesNotExecuteTwice() = runBlocking {
         var resetCalls = 0
         val runtime = DefaultCameraSessionRuntime(
             journal = journal,
             mutation = SessionMutationCoordinator(CameraSessionFactory { error("must not open") }),
             sink = NoOpSink,
-            resetPairingAction = { resetCalls += 1 },
+            forgetPairingAction = { id, revision ->
+                assertEquals("camera-A", id)
+                assertEquals(9L, revision)
+                resetCalls += 1
+                CameraForgetPairingResult.FORGOTTEN
+            },
         )
 
-        val result = runtime.send(envelope(CameraRuntimeCommand.ResetPairing, "reset-pairing", "reset-pairing"))
+        val command = CameraRuntimeCommand.ForgetPairing("camera-A", 9)
+        val result = runtime.send(envelope(command, "forget-A-9", command.fingerprint))
+        val replay = runtime.send(envelope(command, "forget-A-9", command.fingerprint))
+        assertTrue(replay is CameraRuntimeCommandResult.Replayed)
 
         assertTrue(result is CameraRuntimeCommandResult.Completed)
         assertEquals(1, resetCalls)
         assertEquals(CameraRuntimeSnapshot.initial(), runtime.snapshot.value)
         runtime.close()
+    }
+
+    @Test
+    fun forgettingAnotherCameraDuringGallerySessionDoesNotDisconnectOrDelete() = runBlocking {
+        var forgetCalls = 0
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { context -> preparedOrchestrator(context, FakeOperations()) }),
+            sink = NoOpSink,
+            forgetPairingAction = { _, _ ->
+                forgetCalls++
+                CameraForgetPairingResult.FORGOTTEN
+            },
+        )
+        try {
+            runtime.send(envelope(CameraRuntimeCommand.Connect("camera-B"), "connect-B", "camera-B"))
+            runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "gallery-B", "all"))
+            val session = runtime.snapshot.value
+            val command = CameraRuntimeCommand.ForgetPairing("camera-A", 1)
+            val busy = runtime.send(envelope(command, "forget-A", command.fingerprint))
+            assertEquals("SESSION_BUSY", (busy as CameraRuntimeCommandResult.Completed).resultReference)
+            assertEquals(session, runtime.snapshot.value)
+            runtime.send(envelope(CameraRuntimeCommand.Disconnect("user-cancel"), "cancel-B", "cancel"))
+            assertEquals(0, forgetCalls)
+        } finally {
+            runtime.close()
+        }
     }
 
     @Test

@@ -21,7 +21,7 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.PairingRegistrationOutOfSync, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
         assertTrue(issue?.detail.orEmpty().contains("删除注册"))
         assertTrue(issue?.detail.orEmpty().contains("重新配对"))
     }
@@ -35,31 +35,10 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.StaleSystemBond, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
-        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.secondaryAction)
-        assertTrue(issue?.detail.orEmpty().contains("重置连接"))
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.RetryConnection, issue?.secondaryAction)
+        assertTrue(issue?.detail.orEmpty().contains("核对目标相机"))
         assertTrue(issue?.detail.orEmpty().contains("X-T5"))
-    }
-
-    @Test
-    fun staleSystemCameraBondAddressesAreAvailableForOneTapCleanup() {
-        val addresses = CameraVendorPairingRegistrationPolicy.systemCameraBondAddresses(
-            systemBonds = listOf(
-                systemBond(name = "X-T5", address = "AA:BB:CC:DD:EE:FF"),
-                systemBond(name = "FUJIFILM X-H2", address = "11:22:33:44:55:66"),
-                systemBond(name = "Keyboard", address = "22:33:44:55:66:77"),
-                systemBond(
-                    name = "GFX100",
-                    address = "33:44:55:66:77:88",
-                    bondState = BluetoothDevice.BOND_NONE,
-                ),
-            ),
-        )
-
-        assertEquals(
-            listOf("AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"),
-            addresses,
-        )
     }
 
     @Test
@@ -94,7 +73,7 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.PairingRegistrationOutOfSync, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
         assertTrue(issue?.detail.orEmpty().contains("重新配对"))
     }
 
@@ -112,7 +91,7 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.PairingRegistrationOutOfSync, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
     }
 
     @Test
@@ -129,7 +108,7 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.PairingRegistrationOutOfSync, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
     }
 
     @Test
@@ -153,8 +132,8 @@ class CameraVendorPairingRegistrationPolicyTest {
         )
 
         assertEquals(CameraConnectionFailure.StaleSystemBond, issue?.failure)
-        assertEquals(CameraConnectionAction.ResetConnection, issue?.primaryAction)
-        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.secondaryAction)
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue?.primaryAction)
+        assertEquals(CameraConnectionAction.RetryConnection, issue?.secondaryAction)
         assertTrue(issue?.detail.orEmpty().contains("X-T5"))
     }
 

@@ -10,7 +10,7 @@ enum class CameraRuntimeCommandType {
     CONFIRM_PAIRING_AND_CONNECT,
     CONNECT,
     DISCONNECT,
-    RESET_PAIRING,
+    FORGET_PAIRING,
     LOAD_GALLERY,
     START_MANUAL_DOWNLOAD,
     START_QUICK_DOWNLOAD,
@@ -39,8 +39,17 @@ sealed interface CameraRuntimeCommand {
         override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.DISCONNECT
     }
 
-    data object ResetPairing : CameraRuntimeCommand {
-        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.RESET_PAIRING
+    data class ForgetPairing(
+        val cameraID: String,
+        val selectionRevision: Long,
+        val confirmationID: UUID = UUID.randomUUID(),
+    ) : CameraRuntimeCommand {
+        init {
+            require(cameraID.isNotBlank() && selectionRevision >= 0)
+        }
+
+        val fingerprint: String get() = "forget-pairing:$cameraID:$selectionRevision"
+        override val type: CameraRuntimeCommandType = CameraRuntimeCommandType.FORGET_PAIRING
     }
 
     data class LoadGallery(val queryFingerprint: String) : CameraRuntimeCommand {
