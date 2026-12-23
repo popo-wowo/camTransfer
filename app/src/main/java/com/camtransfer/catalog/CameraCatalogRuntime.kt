@@ -292,6 +292,7 @@ class CameraCatalogRuntime(
             }
             media.copy(
                 identity = media.identity.copy(
+                    storageIdentity = details.storageID?.toString() ?: media.identity.storageIdentity,
                     format = resolvedFormat,
                     size = details.size,
                     captureDate = details.captureDate ?: media.identity.captureDate,
@@ -358,6 +359,7 @@ class CameraCatalogRuntime(
                     if (details.size > 0 && details.filename.isNotBlank() && !details.filename.startsWith("0x")) {
                         replacements[index] = media.copy(
                             identity = media.identity.copy(
+                                storageIdentity = details.storageID?.toString() ?: media.identity.storageIdentity,
                                 format = details.format ?: media.identity.format,
                                 size = details.size,
                                 captureDate = details.captureDate ?: media.identity.captureDate,

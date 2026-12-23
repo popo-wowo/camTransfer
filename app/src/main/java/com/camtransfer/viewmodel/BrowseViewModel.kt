@@ -156,7 +156,7 @@ class BrowseViewModel : ViewModel() {
     fun loadPreviewImage(file: CameraFile, displayedFiles: List<CameraFile> = _files.value) {
         val current = galleryIntents ?: return
         val item = mediaByHandle[file.info.handle] ?: return
-        if (item.locator.storageID != Integer.toUnsignedLong(file.info.storageId)) return
+        if ((item.knownStorageID ?: item.locator.storageID) != Integer.toUnsignedLong(file.info.storageId)) return
         val index = displayedFiles.indexOfFirst { it.info.handle == file.info.handle }
         if (index < 0) return
         val neighbors = displayedFiles.subList((index - 1).coerceAtLeast(0), (index + 2).coerceAtMost(displayedFiles.size))
@@ -292,7 +292,7 @@ class BrowseViewModel : ViewModel() {
 
     private fun com.camtransfer.media.CameraMediaReference.toObjectInfo() = ObjectInfo(
         handle = locator.objectHandle.toUInt().toInt(),
-        storageId = locator.storageID.toUInt().toInt(),
+        storageId = (knownStorageID ?: locator.storageID).toUInt().toInt(),
         format = identity.format,
         compressedSize = identity.size.coerceAtMost(UInt.MAX_VALUE.toLong()).toUInt().toInt(),
         thumbFormat = 0,
@@ -301,7 +301,7 @@ class BrowseViewModel : ViewModel() {
         thumbPixHeight = 0,
         imagePixWidth = displayMetadata.imagePixelWidth,
         imagePixHeight = displayMetadata.imagePixelHeight,
-        parentObject = 0,
+        parentObject = displayMetadata.parentObject,
         filename = identity.filename,
         captureDate = identity.captureDate,
         orientation = displayMetadata.orientation,

@@ -60,7 +60,7 @@ class PtpCommands(
     suspend fun getThumb(handle: Int): ByteArray =
         getThumbWithInfo(handle).data
 
-    suspend fun getThumbWithInfo(handle: Int): PtpThumbnailData {
+    suspend fun getThumbWithInfo(handle: Int, validate: (ObjectInfo) -> Unit = {}): PtpThumbnailData {
         val startedMs = SystemClock.elapsedRealtime()
         var objectInfo: ObjectInfo? = null
         if (CameraVendorThumbnailReadPolicy.shouldPrimeObjectContextBeforeStandardThumbnail()) {
@@ -114,6 +114,7 @@ class PtpCommands(
                     )
                 }
         }
+        objectInfo?.let(validate)
         val standardStartedMs = SystemClock.elapsedRealtime()
         val standard = runCatching {
             connection.sendCommandGetData(
@@ -151,7 +152,7 @@ class PtpCommands(
         )
     }
 
-    suspend fun getPreviewImage(handle: Int): ByteArray {
+    suspend fun getPreviewImage(handle: Int, validate: (ObjectInfo) -> Unit = {}): ByteArray {
         val startedMs = SystemClock.elapsedRealtime()
         val prepareProperty = CameraVendorPreviewImageReadPolicy.prepareProperty()
         val resetProperty = CameraVendorPreviewImageReadPolicy.resetProperty(prepareProperty)
@@ -163,6 +164,7 @@ class PtpCommands(
                     "value=${prepareProperty.value} response=0x${prepareResponse.responseCode.toString(16)}",
             )
             val info = getObjectInfo(handle)
+            validate(info)
             val previewSize = CameraVendorPreviewImageReadPolicy.readSize(info)
                 ?: throw IllegalStateException(
                     "Compressed preview unavailable handle=$handle format=0x${info.format.toString(16)} size=${info.compressedSize}",

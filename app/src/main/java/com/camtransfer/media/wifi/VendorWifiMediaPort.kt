@@ -2,6 +2,7 @@ package com.camtransfer.media.wifi
 
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.protocol.PtpConnection
@@ -11,12 +12,13 @@ internal interface VendorWifiMediaPort {
     suspend fun loadCatalog()
     suspend fun fastInitialFiles(): List<CameraFile>
     suspend fun resolveFile(handle: Int): CameraFile?
-    suspend fun readThumbnail(handle: Int): ByteArray
-    suspend fun readPreview(handle: Int): ByteArray
+    suspend fun readThumbnail(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray
+    suspend fun readPreview(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray
     suspend fun writeFile(
         handle: Int,
         mode: TransferDownloadMode,
         sink: CameraDownloadSink,
+        validate: (ObjectInfo) -> Unit,
     ): Long
 
     suspend fun drainCancelledCommand(): PhysicalCleanupOutcome
@@ -34,19 +36,19 @@ internal class PtpVendorWifiMediaPort(
 
     override suspend fun fastInitialFiles(): List<CameraFile> = gallerySource.fastInitialFiles()
 
-
     override suspend fun resolveFile(handle: Int): CameraFile? = gallerySource.resolveFile(handle)
 
-    override suspend fun readThumbnail(handle: Int): ByteArray = gallerySource.getThumbnail(handle)
+    override suspend fun readThumbnail(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray = gallerySource.checkedThumbnail(handle, validate)
 
-    override suspend fun readPreview(handle: Int): ByteArray = gallerySource.getPreviewImage(handle)
+    override suspend fun readPreview(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray = gallerySource.checkedPreview(handle, validate)
 
     override suspend fun writeFile(
         handle: Int,
         mode: TransferDownloadMode,
         sink: CameraDownloadSink,
+        validate: (ObjectInfo) -> Unit,
     ): Long = sink.withOutputStream { output ->
-        gallerySource.writeFile(handle, mode, output)
+        gallerySource.writeFile(handle, mode, output, validate)
     }
 
     override suspend fun drainCancelledCommand(): PhysicalCleanupOutcome {

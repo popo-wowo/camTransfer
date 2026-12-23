@@ -3,7 +3,6 @@ package com.camtransfer.service
 import android.content.Context
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
-import java.io.OutputStream
 
 interface CameraFileSource {
     val context: Context
@@ -24,16 +23,6 @@ interface CameraFileSource {
         handle: Int,
         downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
     ): ByteArray
-
-    suspend fun writeFile(
-        handle: Int,
-        downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
-        output: OutputStream,
-    ): Long {
-        val data = getFile(handle, downloadMode)
-        output.write(data)
-        return data.size.toLong()
-    }
 
     suspend fun disconnect()
 }

@@ -4,6 +4,7 @@ import com.camtransfer.runtime.CameraCatalogQueryIdentity
 import com.camtransfer.model.CameraFileFormatHint
 import java.util.UUID
 
+/** Adapter limits. They do not constitute evidence that a particular camera supports an operation. */
 data class CameraMediaCapabilities(
     val supportsRaw: Boolean,
     val supportsHeif: Boolean,
@@ -63,6 +64,7 @@ data class CameraMediaDisplayMetadata(
     val imagePixelHeight: Int = 0,
     val thumbnailPixelWidth: Int = 0,
     val thumbnailPixelHeight: Int = 0,
+    val parentObject: Int = 0,
 )
 
 data class CameraMediaReference(
@@ -71,7 +73,12 @@ data class CameraMediaReference(
     val formatHints: Set<CameraFileFormatHint> = emptySet(),
     val metadataResolved: Boolean = true,
     val displayMetadata: CameraMediaDisplayMetadata = CameraMediaDisplayMetadata(),
-)
+) {
+    // The initial directory may not include storage. Preserve the installed locator while
+    // carrying a later ObjectInfo storage identifier as evidence, never as a slot number.
+    val knownStorageID: Long? get() = locator.storageID.takeIf { it in 1L..0xffff_fffeL }
+        ?: identity.storageIdentity?.toLongOrNull()?.takeIf { it in 1L..0xffff_fffeL }
+}
 
 data class CameraCatalogQuery(
     val identity: CameraCatalogQueryIdentity,
@@ -91,4 +98,5 @@ data class CameraObjectDetails(
     val captureDate: String? = null,
     val formatHints: Set<CameraFileFormatHint> = emptySet(),
     val displayMetadata: CameraMediaDisplayMetadata = CameraMediaDisplayMetadata(),
+    val storageID: Long? = null,
 )

@@ -271,6 +271,20 @@ class CameraMediaSchedulerTest {
     }
 
     @Test
+    fun disabledPreviewCannotSendAPhysicalRead() = runBlocking {
+        val identity = sessionIdentity()
+        val script = FakeTransportScript().enqueue("preview:7", byteArrayOf(1))
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults().copy(supportsHighDefinitionPreview = false),
+            operations = ScriptedTransportOperations(script, identity),
+        )
+        val gallery = session.acquireGalleryAccess("unsupported").gateway
+        assertTrue(runCatching { gallery.readPreview(mediaReference(7, identity.sessionID)) }.isFailure)
+        assertTrue(script.calls.isEmpty())
+    }
+
+    @Test
     fun cancelledCommandWithClosedSocketTerminatesAdmissionOnce() = runBlocking {
         val script = FakeTransportScript()
             .enqueueSuspending("thumbnail:7")

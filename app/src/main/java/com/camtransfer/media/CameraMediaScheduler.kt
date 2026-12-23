@@ -86,6 +86,7 @@ internal class CameraMediaScheduler(
         }
 
         override suspend fun readPreview(media: CameraMediaReference): ByteArray {
+            check(capabilities.supportsHighDefinitionPreview) { "HD preview is unavailable for this session" }
             validateMediaReference(media)
             return runPhysicalCommand(
                 operation = CameraMediaCommandOperation.READ_PREVIEW,

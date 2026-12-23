@@ -84,6 +84,8 @@ class VendorWifiTransportOperationsTest {
         val details = try { detailsAccess.gateway.readObjectInfo(media) }
         finally { detailsAccess.release() }
         assertEquals(media.displayMetadata, details.displayMetadata)
+        assertEquals(1L, details.storageID)
+        assertEquals(100, details.displayMetadata.parentObject)
     }
 
     @Test
@@ -157,6 +159,37 @@ class VendorWifiTransportOperationsTest {
         } finally { details.release() }
     }
 
+    @Test
+    fun resolvedStorageAndFilenameCannotBeReplacedByFreshMetadataForSameHandle() = runBlocking {
+        val file = cameraFile(7, 3)
+        val port = FakeVendorWifiMediaPort(listOf(file))
+        val identity = sessionIdentity()
+        val session = activeSession(identity, port)
+        val catalog = session.acquireCatalogReplacementAccess("catalog") {}
+        val media = try {
+            catalog.gateway.queryCatalog(CameraCatalogQuery(queryIdentity(identity))).media.single()
+        } finally { catalog.release() }
+        val details = session.acquireGalleryAccess("details")
+        val unknown = media.copy(locator = media.locator.copy(storageID = 0))
+        try {
+            for (candidate in listOf(
+                unknown.copy(identity = media.identity.copy(storageIdentity = "2")),
+                unknown.copy(identity = media.identity.copy(filename = "OTHER.JPG")),
+                unknown.copy(identity = media.identity.copy(size = 9)),
+            )) {
+                assertTrue(runCatching { details.gateway.readObjectInfo(candidate) }.isFailure)
+            }
+        } finally { details.release() }
+        val access = session.acquireDownloadExclusiveAccess("download") {}
+        val changed = unknown.copy(identity = media.identity.copy(storageIdentity = "2"))
+        val sink = RecordingDownloadSink()
+        try {
+            assertTrue(runCatching { access.gateway.writeOriginal(changed, sink) }.isFailure)
+            assertTrue(runCatching { access.gateway.writeCompressed(changed, sink) }.isFailure)
+            assertTrue(sink.bytes().isEmpty())
+        } finally { access.release() }
+    }
+
     private fun activeSession(
         identity: CameraSessionIdentity,
         port: VendorWifiMediaPort,
@@ -181,21 +214,22 @@ class VendorWifiTransportOperationsTest {
             return files
         }
 
-
         override suspend fun resolveFile(handle: Int): CameraFile? {
             resolveCalls += 1
             return files.firstOrNull { it.info.handle == handle }
         }
 
-        override suspend fun readThumbnail(handle: Int): ByteArray = byteArrayOf(4)
+        override suspend fun readThumbnail(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray = byteArrayOf(4)
 
-        override suspend fun readPreview(handle: Int): ByteArray = byteArrayOf(5)
+        override suspend fun readPreview(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray = byteArrayOf(5)
 
         override suspend fun writeFile(
             handle: Int,
             mode: TransferDownloadMode,
             sink: CameraDownloadSink,
+            validate: (ObjectInfo) -> Unit,
         ): Long {
+            validate(files.single { it.info.handle == handle }.info)
             calls += "write:$handle:${mode.name}"
             return sink.withOutputStream { output ->
                 output.write(byteArrayOf(1, 2, 3))

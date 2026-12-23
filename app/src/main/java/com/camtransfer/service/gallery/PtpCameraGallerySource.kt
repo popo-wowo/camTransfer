@@ -118,13 +118,21 @@ class PtpCameraGallerySource(
         return data
     }
 
-    override suspend fun writeFile(
+    internal suspend fun checkedThumbnail(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray =
+        commands.getThumbWithInfo(handle, validate).data
+
+    internal suspend fun checkedPreview(handle: Int, validate: (ObjectInfo) -> Unit): ByteArray =
+        commands.getPreviewImage(handle, validate)
+
+    internal suspend fun writeFile(
         handle: Int,
         downloadMode: TransferDownloadMode,
         output: OutputStream,
+        validate: (ObjectInfo) -> Unit,
     ): Long {
         DiagnosticLog.append(context, TAG, "Stream file handle=$handle mode=${downloadMode.name.lowercase()}")
         val expectedInfo = commands.getObjectInfo(handle)
+        validate(expectedInfo)
         val expectedSize = expectedInfo.compressedSize
         val bytes = commands.writeObjectToStream(
             handle = handle,

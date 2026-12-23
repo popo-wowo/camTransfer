@@ -170,6 +170,7 @@ class CameraCatalogHydrationTest {
         assertTrue(hydrated.all { it.identity.size > 0 })
         assertTrue(hydrated.all { it.identity.strength != CameraMediaIdentityStrength.SESSION_ONLY })
         assertTrue(hydrated.all { it.metadataResolved })
+        assertTrue(hydrated.all { it.knownStorageID == 0xF0000001L && it.locator.storageID == 0L })
     }
 
     @Test
@@ -233,6 +234,7 @@ class CameraCatalogHydrationTest {
             return CameraObjectDetails(
                 filename = "DSCF%04d.JPG".format(handle),
                 size = handle * 100,
+                storageID = 0xF0000001L,
                 format = 0x3801,
                 captureDate = "20260814T120000",
             )

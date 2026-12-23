@@ -13,6 +13,7 @@ import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.CameraTransportOperations
 import com.camtransfer.media.CameraTransportTelemetrySource
 import com.camtransfer.media.PhysicalCleanupOutcome
+import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.runtime.CameraSessionIdentity
@@ -61,11 +62,9 @@ internal class VendorWifiTransportOperations(
         val file = requireNotNull(port.resolveFile(ptpHandle(media))) {
             "camera object is no longer available"
         }
-        val storage = media.locator.storageID
-        require(file.info.handle == ptpHandle(media) &&
-            (storage == 0L || storage == UINT32_MAX || storage == Integer.toUnsignedLong(file.info.storageId))
-        ) { "ObjectInfo does not match the selected storage and handle" }
+        requireMatchingObject(media, file.info)
         return CameraObjectDetails(
+            storageID = Integer.toUnsignedLong(file.info.storageId).takeIf { it in 1 until UINT32_MAX },
             filename = file.info.filename,
             size = Integer.toUnsignedLong(file.info.compressedSize),
             format = file.info.format,
@@ -80,7 +79,7 @@ internal class VendorWifiTransportOperations(
         media: CameraMediaReference,
     ): ByteArray {
         requireContext(context)
-        return port.readThumbnail(ptpHandle(media))
+        return port.readThumbnail(ptpHandle(media)) { requireMatchingObject(media, it, rendition = true) }
     }
 
     override suspend fun readPreview(
@@ -88,7 +87,7 @@ internal class VendorWifiTransportOperations(
         media: CameraMediaReference,
     ): ByteArray {
         requireContext(context)
-        return port.readPreview(ptpHandle(media))
+        return port.readPreview(ptpHandle(media)) { requireMatchingObject(media, it, rendition = true) }
     }
 
     override suspend fun writeOriginal(
@@ -97,7 +96,7 @@ internal class VendorWifiTransportOperations(
         sink: CameraDownloadSink,
     ): Long {
         requireContext(context)
-        return port.writeFile(ptpHandle(media), TransferDownloadMode.ORIGINAL, sink)
+        return port.writeFile(ptpHandle(media), TransferDownloadMode.ORIGINAL, sink) { requireMatchingObject(media, it) }
     }
 
     override suspend fun writeCompressed(
@@ -106,7 +105,7 @@ internal class VendorWifiTransportOperations(
         sink: CameraDownloadSink,
     ): Long {
         requireContext(context)
-        return port.writeFile(ptpHandle(media), TransferDownloadMode.COMPRESSED, sink)
+        return port.writeFile(ptpHandle(media), TransferDownloadMode.COMPRESSED, sink) { requireMatchingObject(media, it) }
     }
 
     override suspend fun drainCancelledCommand(
@@ -149,6 +148,7 @@ internal class VendorWifiTransportOperations(
 
     private fun com.camtransfer.model.ObjectInfo.displayMetadata() = CameraMediaDisplayMetadata(
         orientation = orientation,
+        parentObject = parentObject,
         imagePixelWidth = imagePixWidth,
         imagePixelHeight = imagePixHeight,
         thumbnailPixelWidth = thumbPixWidth,
@@ -159,6 +159,20 @@ internal class VendorWifiTransportOperations(
         format == com.camtransfer.protocol.PtpObjectFormat.UNDEFINED ||
             compressedSize == 0 ||
             filename.startsWith("0x", ignoreCase = true)
+
+    private fun requireMatchingObject(media: CameraMediaReference, info: ObjectInfo, rendition: Boolean = false) {
+        val storage = media.knownStorageID
+        require(info.handle == ptpHandle(media) &&
+            (storage == null || storage == Integer.toUnsignedLong(info.storageId))
+        ) { "ObjectInfo does not match the selected storage and handle" }
+        if (media.metadataResolved) {
+            val selected = media.identity
+            require(selected.filename == info.filename &&
+                (selected.captureDate.isBlank() || selected.captureDate == info.captureDate) &&
+                (rendition || (selected.size == Integer.toUnsignedLong(info.compressedSize) && selected.format == info.format))
+            ) { "Camera object changed since catalog resolution" }
+        }
+    }
 
     private fun ptpHandle(media: CameraMediaReference): Int {
         val handle = media.locator.objectHandle
