@@ -919,11 +919,16 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 throw failure
             }
             wifiConnector.recordConnectionDiagnostic("PTP transport open succeeded")
+            val socketEvidence = wifiConnector.evidenceFor(wifi.configuration, wifi.network)
+            require(socketEvidence.exactTarget) { "PTP socket Network no longer matches camera target" }
+            require(socketEvidence.socketBoundToTargetNetwork) { "PTP socket Network is not process-bound to camera target" }
+            require(!opened.socketLocalIp.isNullOrBlank()) { "PTP socket has no local route address" }
+            wifiConnector.recordConnectionDiagnostic("PTP socket route localIp=${opened.socketLocalIp}")
             FujifilmPtpTransportResult(
                 host = opened.host,
                 port = opened.port,
                 networkHandleDigest = wifi.networkHandleDigest,
-                socketBoundToTargetNetwork = true,
+                socketBoundToTargetNetwork = socketEvidence.socketBoundToTargetNetwork,
                 handle = PtpConnectionHandle(ptpConnection) {
                     ptpConnection.reopenTransportForInitRetry()
                     ptpConnection.openTransportOnce(
