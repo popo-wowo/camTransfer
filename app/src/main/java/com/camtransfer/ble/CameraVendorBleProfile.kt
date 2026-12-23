@@ -35,6 +35,15 @@ object CameraVendorBleProfile {
     val AP_STATE_CHAR = UUID.fromString("a68e3f66-0fcc-4395-8d4c-aa980b5877fa")
     val TRANSFER_STATE_CHAR = UUID.fromString("bd17ba04-b76b-4892-a545-b73ba1f74dae")
 
+    /** Fujirama reads these runtime state channels and inspects bit 4 when present. */
+    val PROTOCOL_FLAG_PROBE_CHARS = linkedSetOf(
+        IDENTIFIER_CHAR,
+        LAUNCH_REQUEST_CHAR,
+        AP_STATE_CHAR,
+        TRANSFER_STATE_CHAR,
+        CAMERA_WIFI_SSID_CHAR,
+    )
+
     val CAMERA_VENDOR_ADVERT_UUIDS = setOf(
         LEGACY_REMOTE_ADVERT, LEGACY_REFERENCE_APP_ADVERT,
         MODERN_SECURE_ADVERT, STANDBY_ADVERT
@@ -60,6 +69,7 @@ data class CameraVendorBleGattFacts(
     val firmwareVersion: String? = null,
     val protocolProbeCharacteristic: UUID? = null,
     val protocolProbeValue: ByteArray? = null,
+    val protocolProbeValues: Map<UUID, ByteArray> = emptyMap(),
     val protocolSelection: CameraVendorBleProtocolSelection = CameraVendorBleProtocolSelection.UNKNOWN,
     val compatibilityFamily: CameraCompatibilityFamily? = null,
 ) {
@@ -69,6 +79,7 @@ data class CameraVendorBleGattFacts(
             advertisedServices: Set<UUID> = emptySet(),
             metadata: CameraVendorBleGattMetadata = CameraVendorBleGattMetadata(),
             protocolProbeValue: ByteArray? = null,
+            protocolProbeValues: Map<UUID, ByteArray> = emptyMap(),
         ): CameraVendorBleGattFacts {
             val services = characteristicsByService.keys.toSet()
             val characteristics = characteristicsByService.values.flatten().toSet()
@@ -82,7 +93,13 @@ data class CameraVendorBleGattFacts(
                     CameraVendorBleProfileType.LEGACY_BASIC
                 else -> CameraVendorBleProfileType.UNKNOWN
             }
-            val protocolSelection = protocolProbeValue?.let { value ->
+            val observedProbeValues = protocolProbeValues.toMutableMap().also {
+                if (protocolProbeValue != null && CameraVendorBleProfile.IDENTIFIER_CHAR !in it) {
+                    it[CameraVendorBleProfile.IDENTIFIER_CHAR] = protocolProbeValue
+                }
+            }
+            val primaryProbe = observedProbeValues[CameraVendorBleProfile.IDENTIFIER_CHAR]
+            val protocolSelection = primaryProbe?.let { value ->
                 if (value.isEmpty()) CameraVendorBleProtocolSelection.UNKNOWN
                 else if ((value[0].toInt() and (1 shl 4)) != 0) {
                     CameraVendorBleProtocolSelection.MODERN
@@ -105,7 +122,8 @@ data class CameraVendorBleGattFacts(
                 modelName = metadata.modelName,
                 firmwareVersion = metadata.firmwareVersion,
                 protocolProbeCharacteristic = CameraVendorBleProfile.IDENTIFIER_CHAR,
-                protocolProbeValue = protocolProbeValue?.copyOf(),
+                protocolProbeValue = primaryProbe?.copyOf(),
+                protocolProbeValues = observedProbeValues.mapValues { (_, value) -> value.copyOf() },
                 protocolSelection = protocolSelection,
                 compatibilityFamily = compatibilityFamily,
             )

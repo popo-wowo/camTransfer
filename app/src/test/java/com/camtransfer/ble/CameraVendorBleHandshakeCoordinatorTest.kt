@@ -58,6 +58,25 @@ class CameraVendorBleHandshakeCoordinatorTest {
     }
 
     @Test
+    fun discoveredGattFactsRetainAllRuntimeProtocolProbeObservations() {
+        val values = mapOf(
+            CameraVendorBleProfile.IDENTIFIER_CHAR to byteArrayOf(0x10),
+            CameraVendorBleProfile.AP_STATE_CHAR to byteArrayOf(0x00),
+            CameraVendorBleProfile.TRANSFER_STATE_CHAR to byteArrayOf(0x10),
+        )
+        val facts = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE to values.keys,
+            ),
+            protocolProbeValues = values,
+        )
+
+        assertEquals(CameraVendorBleProtocolSelection.MODERN, facts.protocolSelection)
+        assertEquals(values.keys, facts.protocolProbeValues.keys)
+        assertEquals(0x00, facts.protocolProbeValues[CameraVendorBleProfile.AP_STATE_CHAR]!![0].toInt())
+    }
+
+    @Test
     fun handshakeWaitsForMetadataReadToFinish() {
         val coordinator = CameraVendorBleHandshakeCoordinator()
         coordinator.registerServiceForCharacteristicDiscovery("91F1")

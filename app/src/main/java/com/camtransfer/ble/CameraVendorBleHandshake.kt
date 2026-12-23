@@ -40,7 +40,7 @@ class CameraVendorBleHandshake(private val context: Context) {
     private var cameraSerialNumber: String? = null
     private var cameraModelName: String? = null
     private var cameraFirmwareVersion: String? = null
-    private var protocolProbeValue: ByteArray? = null
+    private var protocolProbeValues: Map<UUID, ByteArray> = emptyMap()
     private var advertisedServices: Set<UUID> = emptySet()
     private var preferredWifiNetwork: CameraVendorWifiNetworkConfiguration? = null
     @Volatile
@@ -258,7 +258,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         secureIdentificationNumberAlreadyPaired = false
         cameraModelName = null
         cameraFirmwareVersion = null
-        protocolProbeValue = null
+        protocolProbeValues = emptyMap()
 
         connectGatt(device, autoConnect)
         val services = discoverServices()
@@ -271,7 +271,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             coordinator.completeCharacteristicDiscovery(svc.uuid.toString())
         }
         readHandshakeMetadata(services, coordinator)
-        protocolProbeValue = readProtocolProbe(services)
+        protocolProbeValues = readProtocolProbes(services)
         subscribeToNotifiableCharacteristics(services, coordinator)
 
         val serviceUuids = services.map { it.uuid }.toSet()
@@ -285,11 +285,23 @@ class CameraVendorBleHandshake(private val context: Context) {
             CameraVendorBleProtocolSelection.UNKNOWN -> throw Exception("无法根据协议标志选择配对服务")
         }.takeIf { it in serviceUuids } ?: throw Exception("协议标志对应的配对服务不存在")
 
-        val pairChars = services.find { it.uuid == pairService }
-            ?.characteristics?.map { it.uuid } ?: emptyList()
+        val pairCharacteristics = services.find { it.uuid == pairService }
+            ?.characteristics.orEmpty()
+        val pairChars = pairCharacteristics.map { it.uuid }
         val hasSecureStatus = CameraVendorBleProfile.SECURE_STATUS_CHAR in pairChars
         val hasPairToken = CameraVendorBleProfile.PAIR_TOKEN_CHAR in pairChars
         val hasIdentifier = CameraVendorBleProfile.IDENTIFIER_CHAR in pairChars
+        val writablePairingCandidates = pairCharacteristics
+            .filter { it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 }
+            .map { it.uuid }
+        Log.d(
+            TAG,
+            "Pairing register candidates=${writablePairingCandidates.joinToString { it.short() }} " +
+                "knownToken=$hasPairToken identifier=$hasIdentifier",
+        )
+        if (token != null && !hasPairToken) {
+            Log.d(TAG, "No token/flags register found, continuing with discovered identifier/secure flow")
+        }
 
         val protocolSelection = protocolSelectionForServices(services)
 
@@ -440,7 +452,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             modelName = cameraModelName,
             firmwareVersion = cameraFirmwareVersion,
         ),
-        protocolProbeValue = protocolProbeValue,
+        protocolProbeValues = protocolProbeValues,
     )
 
     fun canCompletePhonePairingConfirmation(): Boolean {
@@ -1025,21 +1037,33 @@ class CameraVendorBleHandshake(private val context: Context) {
         }
     }
 
-    private suspend fun readProtocolProbe(services: List<BluetoothGattService>): ByteArray? {
-        val characteristic = services.asSequence()
+    private suspend fun readProtocolProbes(services: List<BluetoothGattService>): Map<UUID, ByteArray> {
+        val candidates = services.asSequence()
             .flatMap { it.characteristics.asSequence() }
-            .firstOrNull { it.uuid == CameraVendorBleProfile.IDENTIFIER_CHAR }
-            ?: return null
-        if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_READ == 0) {
-            Log.w(TAG, "Protocol probe is present but not readable")
-            return null
+            .filter { it.uuid in CameraVendorBleProfile.PROTOCOL_FLAG_PROBE_CHARS }
+            .filter { it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }
+            .distinctBy { it.uuid }
+            .toList()
+        val values = linkedMapOf<UUID, ByteArray>()
+        for (characteristic in candidates) {
+            runCatching {
+                readChar(characteristic.service.uuid, characteristic.uuid, timeoutMs = 8_000L)
+            }.onSuccess { value ->
+                values[characteristic.uuid] = value.copyOf()
+                Log.d(
+                    TAG,
+                    "Protocol probe ${characteristic.uuid.short()} read len=${value.size} " +
+                        "bit4=${value.firstOrNull()?.toInt()?.and(0x10) != 0}",
+                )
+            }.onFailure {
+                Log.w(
+                    TAG,
+                    "Protocol probe ${characteristic.uuid.short()} read failed " +
+                        "errorType=${it.javaClass.simpleName}",
+                )
+            }
         }
-        return runCatching {
-            readChar(characteristic.service.uuid, characteristic.uuid, timeoutMs = 8_000L)
-                .also { Log.d(TAG, "Protocol probe read len=${it.size} bit4=${it.firstOrNull()?.toInt()?.and(0x10) != 0}") }
-        }.onFailure {
-            Log.w(TAG, "Protocol probe read failed errorType=${it.javaClass.simpleName}")
-        }.getOrNull()
+        return values
     }
 
     private fun protocolSelectionForServices(services: List<BluetoothGattService>): CameraVendorBleProtocolSelection =
@@ -1047,7 +1071,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             characteristicsByService = services.associate { service ->
                 service.uuid to service.characteristics.mapTo(linkedSetOf()) { it.uuid }
             },
-            protocolProbeValue = protocolProbeValue,
+            protocolProbeValues = protocolProbeValues,
         ).protocolSelection
 
     private suspend fun subscribeToNotifiableCharacteristics(
