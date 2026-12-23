@@ -1,0 +1,26 @@
+app/src/test/java/com/camtransfer/wifi/WifiConnectorLifecycleTest.kt
+  d334a57e5c9ea1f9 9-11,219-389
+app/src/test/java/com/camtransfer/wifi/WifiNetworkCallbackStateTest.kt
+  d334a57e5c9ea1f9 99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "f482a494762bdc5628171df0527aad13a3105bbd",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 3702,
+      "total_deletions": 15,
+      "accepted_lines": 3687,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/48e9e6c298e42fff0c89cd1264d9b50b59aee9556a5513d840ccf8332a0ff197"
+    }
+  }
+}
