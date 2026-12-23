@@ -1,0 +1,103 @@
+app/src/main/java/com/camtransfer/service/pairing/CameraPairingService.kt
+  a7c371912b34a4e1 1-8,10-11,15-16,19-20,22-37,40,55-56,58,64-73,80,97-100,128,142
+  2e9d5f20480379e5 12-14,21,38-39,41-54,57,59-63,74-79,81-96
+  d334a57e5c9ea1f9 138
+app/src/test/java/com/camtransfer/ble/CameraVendorScanRecordTest.kt
+  d334a57e5c9ea1f9 1-28
+app/src/main/java/com/camtransfer/service/CameraVendorCameraIdentityPolicy.kt
+  d334a57e5c9ea1f9 41
+  983e931dae46869e 1-40,42-52
+app/src/test/java/com/camtransfer/ble/CameraVendorAdvertisementTest.kt
+  d334a57e5c9ea1f9 3,8-10,13-18,22-29
+app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt
+  2e9d5f20480379e5 1-2,15-16,20,24-25,45,86,92-95,115-117,119-120,214,227-239,241-245,247-252,264-265,314-318,382-385,447-457,459-482,560-565,572,624-647,752,756-761,833-836,840-842,846-848,860,876-879,896,898-907,940-960,966-969,973-975,981,990,1027-1032,1068-1070,1091-1094,1160
+  d334a57e5c9ea1f9 7-9,283-285,306-311,527-543,783,788-792,1223-1225
+app/src/main/java/com/camtransfer/ble/CameraVendorBleScanner.kt
+  d334a57e5c9ea1f9 12,87-97,99-102,104-124
+app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshake.kt
+  a7c371912b34a4e1 1029,1031-1034
+  983e931dae46869e 160,172,180,189,199,240-248,271,298-313,328-335,380-426,435,443-446,449,451,489-492,495-497,500,507,511,569-578,710-716,924-928,1027,1035
+  9576f18c92583d9d 740,748-754,757
+  d334a57e5c9ea1f9 17,24,30,142-143,151-152,164-166,168-170,767-768,770,775,814,1055
+  2e9d5f20480379e5 37-39,75-82,162,182,205-206,362,365-369,901-904,1019,1047-1054
+app/src/test/java/com/camtransfer/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt
+  2e9d5f20480379e5 3,20,305-315,317-338,367-396,653-654,656-658,664-670,722-725,732-745,912-915
+  d334a57e5c9ea1f9 250,257,271-292,316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "9f19eccf685db2ca35e25a92d29ee226a17932ae",
+  "prompts": {
+    "2e9d5f20480379e5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019ff489-0e64-7751-8b3b-c980d9947855",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 378,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/f486d57e96b8d4aaa6c7afba69369334a904ae0a29ba6f85eb2f94667a23418c"
+    },
+    "9576f18c92583d9d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019f2a8e-ad93-7861-bcb5-05c7f662883c",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 9,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/3212f14b07733edce2d3158733b2cb3aa9091e3e459ae22a81993dccadaec00d"
+    },
+    "983e931dae46869e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e8daa-1aee-7bb3-9a69-d36426d30591",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 178,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/c2b1731a72df944d82376be2fd2797b6967dbe4cad379b14f0a28b06ee978c26"
+    },
+    "a7c371912b34a4e1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019edf4a-8905-7551-80e8-696054deafd5",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 56,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/731e106fa50535de03ed6cfb5db44b31cd9511d46d813b5839c94104f1761b9a"
+    },
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 422,
+      "total_deletions": 198,
+      "accepted_lines": 167,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/8db6ec0b7a96991a725dd6562eeb416a2ce98e3d9657e002cf79378264b5da9d"
+    }
+  }
+}
