@@ -17,6 +17,7 @@ import com.camtransfer.protocol.CameraVendorPtpInitPolicy
 import com.camtransfer.protocol.CameraVendorPtpInitVariant
 import com.camtransfer.protocol.CameraVendorFunctionInspection
 import com.camtransfer.protocol.PtpConnection
+import com.camtransfer.protocol.PtpTransportOpenResult
 import com.camtransfer.protocol.PtpInitRejectedException
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationID
@@ -35,6 +36,8 @@ import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.WifiConnector
+import com.camtransfer.wifi.WifiConnectionEvidence
+import com.camtransfer.wifi.WifiRequestToken
 import java.util.UUID
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.first
@@ -887,9 +890,9 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             lateinit var network: Network
             FujifilmProductionWifiHandoff.execute(
                 disconnectBle = accessPoint.handshake::disconnectForWifiHandoff,
-                connectWifi = { timeout -> network = wifiConnector.connect(accessPoint.configuration, timeout) },
+                connectWifi = { timeout -> network = wifiConnector.connect(accessPoint.configuration, timeout, resource.token) },
             )
-            val evidence = wifiConnector.evidenceFor(accessPoint.configuration, network)
+            val evidence = wifiConnector.evidenceFor(accessPoint.configuration, network, token = resource.token)
             require(evidence.exactTarget) { "WiFi Network evidence does not match the target camera" }
             FujifilmWifiBindingResult(
                 ssid = evidence.ssid,
@@ -898,7 +901,7 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 routeAddress = evidence.routeAddress,
                 routeMatchesCamera = evidence.exactTarget,
                 socketBoundToTargetNetwork = evidence.socketBoundToTargetNetwork,
-                handle = WifiNetworkHandle(network, accessPoint.configuration, evidence.networkHandleDigest),
+                handle = WifiNetworkHandle(network, accessPoint.configuration, resource.token),
                 resource = resource,
             )
         },
@@ -906,37 +909,35 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             val wifi = handle as WifiNetworkHandle
             val resource = PtpTransportResource(ptpConnection, attempt.fence())
             acquired(resource)
-            wifiConnector.recordConnectionDiagnostic("PTP transport open started")
-            val opened = try {
-                ptpConnection.openTransportOnce(
+            suspend fun openVerifiedSocket(): Pair<PtpTransportOpenResult, WifiConnectionEvidence> {
+                val opened = ptpConnection.openTransportOnce(
                     host = CameraVendorConst.DEFAULT_CAMERA_IP,
                     socketFactory = wifi.network.socketFactory,
                     connectTimeoutMs = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
                     initReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
                 )
+                val socketEvidence = wifiConnector.evidenceFor(
+                    wifi.configuration, wifi.network, opened.socketLocalIp, opened.host, wifi.token,
+                )
+                require(socketEvidence.socketBoundToTargetNetwork) { "PTP socket has no verified camera WiFi route" }
+                wifiConnector.recordConnectionDiagnostic("PTP socket route verified")
+                return opened to socketEvidence
+            }
+            wifiConnector.recordConnectionDiagnostic("PTP transport open started")
+            val (opened, socketEvidence) = try {
+                openVerifiedSocket()
             } catch (failure: Throwable) {
                 wifiConnector.recordConnectionDiagnostic("PTP transport open failed", failure)
                 throw failure
             }
-            wifiConnector.recordConnectionDiagnostic("PTP transport open succeeded")
-            val socketEvidence = wifiConnector.evidenceFor(wifi.configuration, wifi.network)
-            require(socketEvidence.exactTarget) { "PTP socket Network no longer matches camera target" }
-            require(socketEvidence.socketBoundToTargetNetwork) { "PTP socket Network is not process-bound to camera target" }
-            require(!opened.socketLocalIp.isNullOrBlank()) { "PTP socket has no local route address" }
-            wifiConnector.recordConnectionDiagnostic("PTP socket route localIp=${opened.socketLocalIp}")
             FujifilmPtpTransportResult(
                 host = opened.host,
                 port = opened.port,
-                networkHandleDigest = wifi.networkHandleDigest,
+                networkHandleDigest = socketEvidence.networkHandleDigest,
                 socketBoundToTargetNetwork = socketEvidence.socketBoundToTargetNetwork,
                 handle = PtpConnectionHandle(ptpConnection) {
                     ptpConnection.reopenTransportForInitRetry()
-                    ptpConnection.openTransportOnce(
-                        host = CameraVendorConst.DEFAULT_CAMERA_IP,
-                        socketFactory = wifi.network.socketFactory,
-                        connectTimeoutMs = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
-                        initReadTimeoutMs = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
-                    )
+                    openVerifiedSocket()
                 },
                 resource = resource,
             )
@@ -1034,7 +1035,7 @@ private data class AccessPointHandle(
 private data class WifiNetworkHandle(
     val network: Network,
     val configuration: CameraVendorWifiNetworkConfiguration,
-    val networkHandleDigest: String,
+    val token: WifiRequestToken,
 ) : FujifilmBackendHandle
 private data class PtpConnectionHandle(
     val connection: PtpConnection,
@@ -1056,11 +1057,12 @@ private data class BleHandshakeResource(
 private data class WifiNetworkResource(
     val connector: WifiConnector,
     val fence: FujifilmAttemptFence,
+    val token: WifiRequestToken = WifiRequestToken(),
 ) : FujifilmClosableConnectionResource {
     override val resourceID = "wifi:${fence.connectionSessionID}:${fence.generation}"
     override suspend fun close(reason: String) {
         connector.recordConnectionDiagnostic("WiFi cleanup reason=$reason")
-        connector.disconnect()
+        connector.disconnect(token)
     }
 }
 private data class PtpTransportResource(
@@ -1190,6 +1192,9 @@ internal class DefaultFujifilmProtocolEngine(
     ): PtpTransport = from(wifi, attempt, CameraConnectionBarrier.PTP_TRANSPORT_CONNECTED) {
         val result = backend.openPtpTransport(wifi.engineHandle, attempt)
         attempt.acquired(result.resource)
+        require(result.networkHandleDigest == wifi.evidence.network.networkHandleDigest) {
+            "PTP socket belongs to a different Network"
+        }
         PtpTransport(
             attempt.fence(),
             CameraConnectionEvidence.PtpTransportConnected(

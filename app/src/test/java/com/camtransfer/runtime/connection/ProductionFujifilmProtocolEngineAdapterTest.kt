@@ -649,6 +649,9 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         )
         assertFalse(productionSource.contains("socketBoundToTargetNetwork = true"))
         assertTrue(productionSource.contains("socketEvidence.socketBoundToTargetNetwork"))
+        assertTrue(productionSource.contains("ptpConnection.reopenTransportForInitRetry()\n                    openVerifiedSocket()"))
+        assertTrue(productionSource.contains("socketFactory = wifi.network.socketFactory"))
+        assertFalse(productionSource.contains("PTP socket route localIp="))
     }
 
     @Test
@@ -692,7 +695,8 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertEquals("CAMERA-SSID", wifi.evidence.ssid)
         assertEquals("bssid-digest", wifi.evidence.bssid)
         assertEquals("192.168.0.138", wifi.evidence.routeAddress)
-        assertTrue(wifi.evidence.network.socketBoundToTargetNetwork)
+        assertFalse(wifi.evidence.network.socketBoundToTargetNetwork)
+        assertTrue(transport.evidence.network.socketBoundToTargetNetwork)
         assertEquals(setOf(CameraVendorBleProfile.MODERN_SECURE_ADVERT), ble.evidence.advertisedServices)
         assertEquals(CameraCompatibilityFamily.RED, ble.evidence.compatibilityFamily)
         assertEquals("X-CAMERA", ble.evidence.modelName)
@@ -700,6 +704,20 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertEquals(attempt.plan.ptpInitStrategy, initialized.evidence.strategy)
         assertEquals(CameraPtpTransport.CAMERA_VENDOR_LEGACY, initialized.evidence.transport)
         assertTrue(function.evidence.outcome is CameraNegotiationOutcome.Required)
+    }
+
+    @Test
+    fun socketFromDifferentNetworkFailsBeforeInitAndRetainsCleanup() = runTest {
+        val backend = RecordingBackend(socketNetwork = "stale")
+        val engine = DefaultFujifilmProtocolEngine(backend)
+        val attempt = testAttempt()
+        val resolved = engine.resolveIdentity(engine.discover(attempt), attempt)
+        val ble = engine.reconnectOrPair(resolved, attempt)
+        val authorization = engine.authorizeTransfer(ble, attempt)
+        val wifi = engine.joinCameraWifi(engine.activateWirelessGallery(authorization, attempt), attempt)
+        assertTrue(runCatching { engine.openPtpTransport(wifi, attempt) }.isFailure)
+        assertEquals("ptp-transport", attempt.resources().last().resourceID)
+        assertFalse("initializePtp" in backend.calls)
     }
 
     @Test
@@ -841,6 +859,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
 
     private class RecordingBackend(
         private val failAt: String? = null,
+        private val socketNetwork: String = "network-digest",
     ) : FujifilmProtocolEngineBackend {
         val calls = mutableListOf<String>()
         val cleanupBatches = mutableListOf<List<String>>()
@@ -898,7 +917,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
                 networkHandleDigest = "network-digest",
                 routeAddress = "192.168.0.138",
                 routeMatchesCamera = true,
-                socketBoundToTargetNetwork = true,
+                socketBoundToTargetNetwork = false,
                 handle = Handle("wifi-handle"),
                 resource = Resource("wifi"),
             )
@@ -908,7 +927,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             FujifilmPtpTransportResult(
                 host = "192.168.0.1",
                 port = 55740,
-                networkHandleDigest = "network-digest",
+                networkHandleDigest = socketNetwork,
                 socketBoundToTargetNetwork = true,
                 handle = Handle("ptp-transport-handle"),
                 resource = Resource("ptp-transport"),
