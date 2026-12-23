@@ -247,14 +247,14 @@ class ProductionFujifilmProtocolEngineAdapterTest {
     }
 
     @Test
-    fun targetRecordMatcherUsesStoredNameOnlyWhenRecordHasNoAddress() {
+    fun targetRecordMatcherRejectsNameOnlyWhenRecordHasNoAddress() {
         val target = pairedRecord(
             cameraID = "SERIAL_CANONICAL",
             deviceName = "Stored Camera Name",
             bluetoothAddress = null,
         )
 
-        assertTrue(
+        assertFalse(
             FujifilmTargetPairingRecordMatcher.matches(
                 target,
                 FujifilmBleAdvertisement("Stored Camera Name", "AA:BB:CC:DD:EE:02"),
@@ -266,6 +266,28 @@ class ProductionFujifilmProtocolEngineAdapterTest {
                 FujifilmBleAdvertisement("Another Camera", "AA:BB:CC:DD:EE:03"),
             ),
         )
+    }
+
+    @Test
+    fun redAdvertisementChecksSelectedAddressServiceAndAdvertisedIdentity() {
+        val target = pairedRecord("serial-camera", "camera", "AA:00:00:00:00:02").copy(serialNumber = "serial12345")
+        val red = FujifilmBleAdvertisement("camera", "AA:00:00:00:00:02", "12345", red = true, connectedRedService = true)
+        assertTrue(FujifilmTargetPairingRecordMatcher.matches(target, red))
+        assertFalse(FujifilmTargetPairingRecordMatcher.matches(target, red.copy(bluetoothAddress = "AA:00:00:00:00:01")))
+        assertFalse(FujifilmTargetPairingRecordMatcher.matches(target, red.copy(redSerialSuffix = "12346")))
+        assertFalse(FujifilmTargetPairingRecordMatcher.matches(target, red.copy(deviceName = "other")))
+        assertFalse(FujifilmTargetPairingRecordMatcher.matches(target, red.copy(connectedRedService = false)))
+    }
+
+    @Test
+    fun gattWriteFailureStopsBeforeAccessPointWait() = runTest {
+        var waited = false
+        val failure = runCatching {
+            FujifilmProductionActivation.execute(false, { error("write rejected") }, { waited = true })
+        }.exceptionOrNull() as CameraConnectionException
+        assertEquals(CameraConnectionFailureKind.BLE_CONNECTION_FAILED, failure.failure.kind)
+        assertEquals(CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY, failure.failure.barrier)
+        assertFalse(waited)
     }
 
     @Test
@@ -291,7 +313,7 @@ class ProductionFujifilmProtocolEngineAdapterTest {
             FujifilmBleAdvertisement("Same Camera Name", "AA:BB:CC:DD:EE:02"),
         ).filter { FujifilmTargetPairingRecordMatcher.matches(target, it) }
 
-        assertEquals(2, matches.size)
+        assertEquals(0, matches.size)
         assertEquals(null, FujifilmTargetPairingRecordMatcher.requireUnique(target, matches))
     }
 

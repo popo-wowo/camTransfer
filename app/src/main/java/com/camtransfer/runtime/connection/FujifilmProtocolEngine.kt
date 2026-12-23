@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.bluetooth.le.ScanResult
 import android.bluetooth.BluetoothDevice
 import android.net.Network
+import com.camtransfer.ble.CameraAccessPointReadyTimeout
+import com.camtransfer.ble.CameraVendorAdvertisement
+import com.camtransfer.ble.CameraVendorBleProfile
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleHandshakeMode
 import com.camtransfer.ble.CameraVendorBleScanner
@@ -277,6 +280,9 @@ internal data class FujifilmResolvedCameraResult(
 internal data class FujifilmBleAdvertisement(
     val deviceName: String?,
     val bluetoothAddress: String,
+    val redSerialSuffix: String? = null,
+    val red: Boolean = false,
+    val connectedRedService: Boolean = false,
 )
 
 internal object FujifilmBleAdvertisementNameResolver {
@@ -297,11 +303,12 @@ internal object FujifilmTargetPairingRecordMatcher {
         advertisement: FujifilmBleAdvertisement,
     ): Boolean {
         val expectedAddress = record.bluetoothAddress.normalizedBluetoothAddress()
-        if (expectedAddress.isNotBlank()) {
-            return expectedAddress == advertisement.bluetoothAddress.normalizedBluetoothAddress()
-        }
-        val expectedName = record.deviceName.trim()
-        return expectedName.isNotBlank() && expectedName.equals(advertisement.deviceName?.trim(), ignoreCase = true)
+        if (expectedAddress.isBlank() || expectedAddress != advertisement.bluetoothAddress.normalizedBluetoothAddress()) return false
+        if (!advertisement.red) return true
+        if (!advertisement.connectedRedService) return false
+        val suffix = advertisement.redSerialSuffix ?: return true
+        return (record.serialNumber.isBlank() || record.serialNumber.endsWith(suffix)) &&
+            (record.deviceName.isBlank() || advertisement.deviceName == null || record.deviceName == advertisement.deviceName)
     }
 
     fun requireUnique(
@@ -517,8 +524,23 @@ internal object FujifilmProductionActivation {
         write: suspend (Boolean) -> Unit,
         awaitReady: suspend () -> Unit,
     ) {
-        write(preferCompressedDownloads)
-        awaitReady()
+        try {
+            write(preferCompressedDownloads)
+            awaitReady()
+        } catch (timeout: CameraAccessPointReadyTimeout) {
+            throw timeout
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw CameraConnectionException(
+                CameraConnectionFailure(
+                    CameraConnectionFailureKind.BLE_CONNECTION_FAILED,
+                    CameraConnectionBarrier.CAMERA_ACCESS_POINT_READY,
+                    "BLE activation failed before the access point was ready",
+                ),
+                failure,
+            )
+        }
     }
 }
 
@@ -758,10 +780,16 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                     val result = FujifilmOfficialScanCandidateCollector.select(
                         record,
                         scanner.scanAll().map { scan ->
+                            val red = CameraVendorBleScanner.advertisement(scan) as? CameraVendorAdvertisement.Red
                             FujifilmOfficialScanObservation(
                                 FujifilmBleAdvertisement(
                                     deviceName = scanDeviceName(scan),
                                     bluetoothAddress = scan.device.address,
+                                    red = red != null,
+                                    redSerialSuffix = red?.serialSuffix,
+                                    connectedRedService = scan.scanRecord?.serviceUuids.orEmpty().any {
+                                        it.uuid == CameraVendorBleProfile.MODERN_PAIR_SERVICE
+                                    },
                                 ),
                                 scan,
                             )
