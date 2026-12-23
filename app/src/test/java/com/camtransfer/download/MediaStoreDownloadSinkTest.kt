@@ -314,9 +314,20 @@ class MediaStoreDownloadSinkTest {
     }
 
     @Test
-    fun runtimeCancelDuringProviderCopyLeavesCancelledBatchWithoutPendingRow() = runBlocking {
+    fun runtimeCancelDuringProviderCopyLeavesCancelledBatchWithoutPendingRow() =
+        interruptProviderCopy(DownloadStopDisposition.CANCEL)
+
+    @Test
+    fun runtimePauseDuringProviderCopyResumesByHashWithoutCameraOrSecondAllocation() =
+        interruptProviderCopy(DownloadStopDisposition.PAUSE)
+
+    private fun interruptProviderCopy(stop: DownloadStopDisposition) = runBlocking {
         val firstProviderWrite = CompletableDeferred<Unit>()
-        val provider = FakeMediaStoreProvider(writeDelayMillis = 2, firstProviderWrite = firstProviderWrite)
+        val provider = FakeMediaStoreProvider(
+            writeDelayMillis = 2,
+            firstProviderWrite = firstProviderWrite,
+            readback = MediaStoreRow(Uri.parse(PROVIDER_URI), "DSCF0001.RAF", "image/x-fuji-raf", false, 512 * 1024),
+        )
         val database = Room.inMemoryDatabaseBuilder(context, CamTransferDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -359,14 +370,28 @@ class MediaStoreDownloadSinkTest {
         }
         firstProviderWrite.await()
 
-        assertTrue(runtime.requestStop(batchID, DownloadStopDisposition.CANCEL))
+        assertTrue(runtime.requestStop(batchID, stop))
         job.cancelAndJoin()
 
-        assertEquals(DownloadBatchJournalState.CANCELLED, runtimeJournal.downloadBatch(batchID)?.state)
-        assertEquals(DownloadItemJournalState.CANCELLED, runtimeJournal.downloadItems(batchID).single().state)
-        assertTrue(provider.deleted)
-        assertFalse(provider.pending)
-        assertEquals(0, provider.output.size())
+        val restarted = CameraDownloadRuntime(runtimeJournal)
+        if (stop == DownloadStopDisposition.CANCEL) {
+            assertEquals(DownloadBatchJournalState.CANCELLED, runtimeJournal.downloadBatch(batchID)?.state)
+            assertEquals(DownloadItemJournalState.CANCELLED, runtimeJournal.downloadItems(batchID).single().state)
+            assertTrue(provider.deleted)
+            assertFalse(provider.pending)
+            assertEquals(0, provider.output.size())
+            assertEquals(LocalDownloadReconcileResult.NoWork, restarted.reconcileLocal(batchID, sink(provider)))
+        } else {
+            assertEquals(DownloadBatchJournalState.PAUSED, runtimeJournal.downloadBatch(batchID)?.state)
+            assertTrue(provider.pending)
+            assertFalse(provider.deleted)
+            assertEquals(LocalDownloadReconcileResult.Completed, restarted.reconcileLocal(batchID, sink(provider)))
+            assertEquals(DownloadBatchJournalState.COMPLETED, runtimeJournal.downloadBatch(batchID)?.state)
+            assertFalse(provider.pending)
+            assertEquals(512 * 1024, provider.output.size())
+            assertEquals(1, provider.insertCount)
+            assertEquals(1, provider.publishCount)
+        }
         database.close()
     }
 
@@ -484,12 +509,15 @@ class MediaStoreDownloadSinkTest {
     ) : MediaStoreProvider {
         val output = ByteArrayOutputStream()
         var insertedUri: String? = null
+        var insertCount = 0
+        var publishCount = 0
         var pending = false
         var deleted = false
         var deleteCount = 0
         var readCount = 0
         override fun insert(intent: DownloadSinkIntent): Uri {
             insertFailure?.let { throw it }
+            insertCount++
             insertedUri = PROVIDER_URI
             pending = true
             return Uri.parse(PROVIDER_URI)
@@ -501,6 +529,7 @@ class MediaStoreDownloadSinkTest {
         override fun findUri(key: String): String? = insertedUri
         override fun openInput(uri: String) = output.toByteArray().inputStream()
         override fun openOutput(uri: String): OutputStream = object : OutputStream() {
+            init { output.reset() }
             override fun write(b: Int) {
                 copyFailure?.let { throw it }
                 firstProviderWrite?.complete(Unit)
@@ -515,6 +544,7 @@ class MediaStoreDownloadSinkTest {
             }
         }
         override fun publish(uri: String, displayName: String): Int {
+            publishCount++
             publishFailure?.let { throw it }
             pending = false
             return updateCount

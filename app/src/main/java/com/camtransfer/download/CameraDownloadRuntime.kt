@@ -51,6 +51,8 @@ class CameraDownloadRuntime(
     suspend fun reconcileLocal(batchID: UUID, sink: DownloadSink): LocalDownloadReconcileResult =
         executionMutex.withLock {
             val batch = journal.downloadBatch(batchID) ?: return@withLock LocalDownloadReconcileResult.NoWork
+            if (batch.state == DownloadBatchJournalState.COMPLETED) return@withLock LocalDownloadReconcileResult.Completed
+            if (batch.state in TERMINAL_BATCH_STATES) return@withLock LocalDownloadReconcileResult.NoWork
             _progress.value = CameraDownloadProgress(batchID, batch.cameraID, null, emptyList())
             refreshProgress(batchID)
             val recovery = journal.runtimeRecovery()?.takeIf { it.activeBatchID == batchID }
@@ -323,6 +325,9 @@ class CameraDownloadRuntime(
         onAccepted: suspend (UUID) -> Unit = {},
     ): UUID = executionMutex.withLock {
         require(batch.cameraID == gateway.identity.cameraID) { "recovery camera identity does not match" }
+        check(requireNotNull(journal.downloadBatch(batch.batchID)).state !in TERMINAL_BATCH_STATES) {
+            "A terminal download batch cannot be resumed"
+        }
         val records = journal.downloadItems(batch.batchID)
         require(records.isNotEmpty()) { "recoverable batch has no items" }
         val requests = try {
