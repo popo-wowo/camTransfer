@@ -2,7 +2,6 @@ package com.camtransfer.service.pairing
 
 import android.bluetooth.BluetoothDevice
 import android.content.Context
-import android.util.Log
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
 import com.camtransfer.ble.CameraVendorCameraPairingConfirmationPolicy
@@ -45,12 +44,6 @@ class CameraPairingService(
             val scanResult = withTimeout(15_000) {
                 scanner.scanAll().first()
             }
-            val identity = CameraBluetoothPermissionPolicy.readableIdentity(context, scanResult.device)
-            val displayName = identity.name
-                ?: scanResult.scanRecord?.deviceName
-                ?: identity.address
-                ?: "unknown camera"
-            Log.d(TAG, "Found camera: $displayName")
             DiagnosticLog.append(context, TAG, "Found camera")
             step = CameraConnectionStep.StaleBondCheck
             ensureNoStaleSystemBondBeforeFreshPairing(scanResult.device)
@@ -142,7 +135,7 @@ class CameraPairingService(
         DiagnosticLog.append(
             context,
             TAG,
-            "Fresh pairing blocked by existing system BLE bond address=${scannedDevice.address.orEmpty()}",
+            "Fresh pairing blocked by existing system BLE bond for the scanned endpoint",
         )
         throw IllegalStateException(issue.detail)
     }

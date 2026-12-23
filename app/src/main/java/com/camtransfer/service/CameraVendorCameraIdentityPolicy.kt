@@ -38,9 +38,7 @@ object CameraVendorCameraIdentityPolicy {
         val candidateAddress = candidateBluetoothAddress.cleanedAddress()
         if (rememberedAddress.isNotBlank() && candidateAddress.isNotBlank()) return rememberedAddress == candidateAddress
 
-        val rememberedName = remembered.deviceName.cleanedIdentityPart()
-        val candidateName = candidateDeviceName.cleanedIdentityPart()
-        return rememberedName.isNotBlank() && candidateName.isNotBlank() && rememberedName == candidateName
+        return false
     }
 
     private fun String?.cleanedIdentityPart(): String =

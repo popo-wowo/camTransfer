@@ -14,19 +14,20 @@ import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfigurationPolicy
 import kotlinx.coroutines.*
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "CameraVendorBleHandshake"
 
 @SuppressLint("MissingPermission")
 class CameraVendorBleHandshake(private val context: Context) {
 
-    private var gatt: BluetoothGatt? = null
+    @Volatile private var gatt: BluetoothGatt? = null
     private var connected = CompletableDeferred<Unit>()
     private var servicesDiscovered = CompletableDeferred<List<BluetoothGattService>>()
     private var writeResult = CompletableDeferred<Boolean>()
     private var readResult = CompletableDeferred<ByteArray>()
     private var descriptorWriteResult = CompletableDeferred<Boolean>()
-    private val observedCharacteristicValues = mutableMapOf<UUID, ByteArray>()
+    private val observedCharacteristicValues = ConcurrentHashMap<UUID, ByteArray>()
     private var connectedDevice: BluetoothDevice? = null
     private var hasWrittenPairingIdentifier = false
     private var hasPendingHandshakeSummary = false
@@ -138,7 +139,8 @@ class CameraVendorBleHandshake(private val context: Context) {
             c: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            observedCharacteristicValues[c.uuid] = value
+            if (g !== gatt) return
+            observedCharacteristicValues[c.uuid] = value.copyOf()
             Log.d(TAG, "Notify ${c.uuid.short()}: len=${value.size}")
         }
 
@@ -146,7 +148,8 @@ class CameraVendorBleHandshake(private val context: Context) {
         @Deprecated("Deprecated in Android 13")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             val value = c.value ?: ByteArray(0)
-            observedCharacteristicValues[c.uuid] = value
+            if (g !== gatt) return
+            observedCharacteristicValues[c.uuid] = value.copyOf()
             Log.d(TAG, "Notify ${c.uuid.short()}: len=${value.size}")
         }
     }
@@ -158,19 +161,13 @@ class CameraVendorBleHandshake(private val context: Context) {
     ): CameraVendorBleProfileType {
         advertisedServices = scanResult.scanRecord?.serviceUuids.orEmpty().mapTo(linkedSetOf()) { it.uuid }
         val scannedDevice = scanResult.device
-        val scannedAddr = scannedDevice.address
-        val deviceName = scannedDevice.name ?: ""
-
-        val bondedAddr = resolveBondedAddress(scannedAddr, deviceName)
-        val useAddr = bondedAddr ?: scannedAddr
-        Log.d(TAG, "BLE endpoint selected bondedMatch=${bondedAddr != null}")
-
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val device = manager.adapter.getRemoteDevice(useAddr)
+        val advertisement = requireNotNull(CameraVendorBleScanner.advertisement(scanResult)) {
+            "Unrecognized BLE advertisement"
+        }
         return performHandshakeWithDevice(
-            device = device,
-            advertisedName = deviceName,
-            token = extractToken(scanResult),
+            device = scannedDevice,
+            advertisedName = scanResult.scanRecord?.deviceName ?: scannedDevice.name.orEmpty(),
+            token = (advertisement as? CameraVendorAdvertisement.Ordinary)?.pairingKey,
             activateTransfer = activateTransfer,
             mode = mode,
         )
@@ -583,22 +580,6 @@ class CameraVendorBleHandshake(private val context: Context) {
         return secureIdentificationNumberAlreadyPaired
     }
 
-    private fun resolveBondedAddress(scannedAddress: String, name: String): String? {
-        if (name.isEmpty()) return null
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return null
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val bonded = manager.adapter.bondedDevices ?: return null
-        val resolved = CameraVendorBondedDeviceSelectionPolicy.resolveAddress(
-            scannedAddress = scannedAddress,
-            scannedName = name,
-            bondedDevices = bonded.map { CameraVendorBondedDeviceIdentity(it.address, it.name) },
-        )
-        if (resolved != null && resolved != scannedAddress) {
-            Log.d(TAG, "Resolved bonded BLE endpoint from verified name match")
-        }
-        return resolved
-    }
-
     private suspend fun connectGatt(device: BluetoothDevice, autoConnect: Boolean = false) {
         connected = CompletableDeferred()
         Log.d(TAG, "Connecting to BLE endpoint autoConnect=$autoConnect")
@@ -652,19 +633,6 @@ class CameraVendorBleHandshake(private val context: Context) {
         }
         readHandshakeMetadata(services, coordinator)
         subscribeToNotifiableCharacteristics(services, coordinator)
-    }
-
-    private fun extractToken(scanResult: ScanResult): ByteArray? {
-        val mfgData = scanResult.scanRecord?.manufacturerSpecificData ?: return null
-        for (i in 0 until mfgData.size()) {
-            val bytes = mfgData.valueAt(i)
-            if (bytes != null && bytes.size >= 7) {
-                val token = bytes.copyOfRange(3, 7)
-                Log.d(TAG, "Manufacturer token present len=${token.size}")
-                return token
-            }
-        }
-        return null
     }
 
     private suspend fun readCameraName(device: BluetoothDevice) {
@@ -796,14 +764,15 @@ class CameraVendorBleHandshake(private val context: Context) {
         var lastStateSource = "none"
         while (SystemClock.elapsedRealtime() - startedMs < CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS) {
             attempt += 1
-            val notificationState = observedCharacteristicValues[CameraVendorBleProfile.AP_STATE_CHAR]
+            check(hasLiveGattConnection()) { "Bluetooth GATT disconnected while waiting for camera access point" }
+            val notificationState = observedCharacteristicValues.remove(CameraVendorBleProfile.AP_STATE_CHAR)
             val state = notificationState
-                ?: runCatching {
+                ?: withTimeoutOrNull(CameraVendorBleTransferActivationPolicy.AP_READY_READ_TIMEOUT_MS) {
                     readCharAny(
                         CameraVendorBleProfile.AP_STATE_CHAR,
                         timeoutMs = CameraVendorBleTransferActivationPolicy.AP_READY_READ_TIMEOUT_MS,
                     )
-                }.getOrNull()
+                }
             val source = if (notificationState != null) "notification_cache" else if (state != null) "gatt_read" else "unavailable"
             if (state != null) lastStateSource = source
             if (state != null) lastState = state
@@ -833,16 +802,6 @@ class CameraVendorBleHandshake(private val context: Context) {
             }
             delay(CameraVendorBleTransferActivationPolicy.AP_READY_POLL_INTERVAL_MS)
         }
-        if (CameraVendorBleTransferActivationPolicy.shouldProceedToWifiAfterReadyWait(lastState)) {
-            DiagnosticLog.append(
-                context,
-                TAG,
-                "ReferenceApp AP ready wait ended with launching state; proceeding to WiFi " +
-                    "fallbackFromLaunchingState=true " +
-                    "timeoutMs=${CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS}",
-            )
-            return
-        }
         DiagnosticLog.append(
             context,
             TAG,
@@ -852,7 +811,7 @@ class CameraVendorBleHandshake(private val context: Context) {
                 "source=$lastStateSource $connectionDiagnosticContext " +
                 "timeoutMs=${CameraVendorBleTransferActivationPolicy.AP_READY_TIMEOUT_MS}",
         )
-        throw Exception("相机尚未确认配对或 WiFi 未启动，已停止连接 WiFi。请等相机显示配对成功后再继续")
+        throw CameraAccessPointReadyTimeout()
     }
 
     private fun ByteArray.cameraVendorMacAddressString(): String {
@@ -1093,20 +1052,4 @@ internal object CameraVendorBleConnectionLifecyclePolicy {
     ): Boolean = callbackBelongsToCurrentGatt && newState == BluetoothProfile.STATE_DISCONNECTED
 }
 
-internal data class CameraVendorBondedDeviceIdentity(
-    val address: String,
-    val name: String?,
-)
-
-internal object CameraVendorBondedDeviceSelectionPolicy {
-    fun resolveAddress(
-        scannedAddress: String,
-        scannedName: String,
-        bondedDevices: List<CameraVendorBondedDeviceIdentity>,
-    ): String? {
-        if (bondedDevices.any { it.address == scannedAddress }) return scannedAddress
-        val sameName = bondedDevices.filter { it.name == scannedName }
-        check(sameName.size <= 1) { "多个已配对相机使用相同名称，无法安全选择" }
-        return sameName.singleOrNull()?.address
-    }
-}
+internal class CameraAccessPointReadyTimeout : Exception("相机未报告 Wi-Fi 已就绪，请保持传图模式后重试")

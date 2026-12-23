@@ -9,6 +9,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
 import android.util.Log
+import java.util.UUID
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -83,39 +84,44 @@ class CameraVendorBleScanner(private val context: Context) {
     }
 
     companion object {
-        @SuppressLint("MissingPermission")
-        fun isLikelyCameraVendorCamera(result: ScanResult): Boolean {
-            val record = result.scanRecord ?: return false
+        fun isLikelyCameraVendorCamera(result: ScanResult): Boolean = advertisement(result) != null
 
-            val serviceUuids = record.serviceUuids?.map { it.uuid } ?: emptyList()
-            if (serviceUuids.any { it in CameraVendorBleProfile.CAMERA_VENDOR_ADVERT_UUIDS }) return true
+        internal fun advertisement(result: ScanResult): CameraVendorAdvertisement? {
+            val record = result.scanRecord ?: return null
+            return CameraVendorAdvertisement.parse(
+                record.serviceUuids.orEmpty().map { it.uuid },
+                record.getManufacturerSpecificData(CameraVendorAdvertisement.MANUFACTURER_ID),
+            )
+        }
+    }
+}
 
-            val name = result.device.name ?: record.deviceName ?: ""
-            if (name.isNotEmpty()) {
-                val upper = name.uppercase()
-                if (
-                    "CAMERA_VENDOR" in upper ||
-                    "FUJIFILM" in upper ||
-                    upper.startsWith("X-") ||
-                    upper.startsWith("GFX") ||
-                    upper.startsWith("CAMERA-")
-                ) return true
+// The company identifier is the ScanRecord map key. Android has already stripped it from the payload.
+internal sealed interface CameraVendorAdvertisement {
+    class Ordinary(val pairingKey: ByteArray?) : CameraVendorAdvertisement
+    class Red(val serialSuffix: String?) : CameraVendorAdvertisement
+
+    companion object {
+        const val MANUFACTURER_ID = 1240
+
+        fun parse(services: Collection<UUID>, manufacturerData: ByteArray?): CameraVendorAdvertisement? {
+            if (CameraVendorBleProfile.LEGACY_REMOTE_ADVERT in services ||
+                CameraVendorBleProfile.LEGACY_REFERENCE_APP_ADVERT in services
+            ) {
+                if (manufacturerData == null || manufacturerData.isEmpty()) return Ordinary(null)
+                if (manufacturerData.size < 5 || manufacturerData[0] != 2.toByte()) return null
+                return Ordinary(manufacturerData.copyOfRange(1, 5))
             }
-
-            val mfgData = record.manufacturerSpecificData
-            if (mfgData != null) {
-                for (i in 0 until mfgData.size()) {
-                    val bytes = mfgData.valueAt(i)
-                    if (bytes != null && bytes.size >= 2) {
-                        if ((bytes[0].toInt() and 0xFF == 0xD8 && bytes[1].toInt() and 0xFF == 0x04) ||
-                            (bytes[0].toInt() and 0xFF == 0x04 && bytes[1].toInt() and 0xFF == 0xD8)) {
-                            return true
-                        }
-                    }
-                }
+            if (manufacturerData == null) return null
+            if (manufacturerData.isEmpty()) {
+                val redService = CameraVendorBleProfile.MODERN_SECURE_ADVERT in services ||
+                    CameraVendorBleProfile.MODERN_PAIR_SERVICE in services
+                return if (redService) Red(null) else null
             }
-
-            return false
+            if (manufacturerData.size != 6 || manufacturerData[0] != 1.toByte()) return null
+            val serial = manufacturerData.copyOfRange(1, 6).decodeToString(throwOnInvalidSequence = false)
+            if (serial.length != 5 || serial.any { it.isISOControl() || it == '\uFFFD' }) return null
+            return Red(serial)
         }
     }
 }
