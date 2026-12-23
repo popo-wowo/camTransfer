@@ -23,7 +23,7 @@
 ## 2. 提交顺序和退出条件
 
 - [x] **M0 继承已验证的目录改动**。`306ae482` 仅完成 9053、D620、D621 整表一致性、原目录成员保护和读取入口约束。保留合法零项、相机顺序和当前首包解码。分页、无卡、筛选为空分别记录。
-- [ ] **M1a → M1b** 先隔离会话号，再处理错误事务。第一项可独立提交，具体步骤见第 3 节。
+- [x] **M1a** 已隔离应用 PTP session number 与响应 transaction ID，提交为 `f5a90016`。**M1b** 仍待处理错误事务和迟到响应。具体步骤见第 3 节。
 - [ ] **M2** 双相机防误删可独立先行。通过前禁止安排带真实用户注册的重置测试。
 - [ ] **M3 → M4** 目标网络与业务版本分别提交。两者都依赖 M1 的会话证据。M2、M3、M4 都通过后再验主链。
 - [ ] **M5、M6、M7** 分别处理图库、下载、生命周期和升级。独立回放可先做，联合验收必须取同一个 APK。
@@ -49,14 +49,14 @@
 
 范围仅限 OpenSession 证据归属。请求参数仍默认 1，不改请求顺序、重试次数或版本。当前 [PTP 打开](../../../app/src/main/java/com/camtransfer/protocol/PtpConnection.kt#L165) 返回操作响应，[生产适配器](../../../app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt#L965) 取其 transactionId 填 sessionID。两者恰好相等时常规测试发现不了。应用 UUID 和 INIT ACK 的 connectionNumber 保持独立。
 
-- [ ] 在 `T/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt` 的 `productionWireResourcesAreRegisteredBeforeTheirPrimitiveCanFail` 中保留资源先登记的断言，追加以下两项。先跑下方命令，原代码应因第一项失败。
+- [x] 在 `T/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt` 中加入 session number 与 transaction ID 的分离断言。
 
 ```kotlin
 assertTrue(!productionSource.contains("sessionID = response.transactionId"))
 assertTrue(productionSource.contains("sessionID = response.sessionNumber.toUInt().toString()"))
 ```
 
-- [ ] 在 `T/protocol/PtpConnectionInitFallbackTest.kt` 的 `oneAttemptPrimitivesKeepTransportInitAndOpenSessionSeparate` 中，用下面的断言替换末尾无参调用和输出长度断言。沿用真实编码器和现有 FakeSocket，INIT 返回 42，OpenSession 请求 7，响应 TID 为 1。
+- [x] 在 `T/protocol/PtpConnectionInitFallbackTest.kt` 中用 INIT connection number 42、OpenSession number 7、响应 TID 1 的回放验证分离。
 
 ```kotlin
 val opened = connection.openSessionOnce(sessionNumber = 7)
@@ -70,7 +70,7 @@ assertEquals(1, request.getInt(bytesAfterInit + 8))
 assertEquals(7, request.getInt(bytesAfterInit + 12))
 ```
 
-- [ ] 在 `M/protocol/PtpConnection.kt` 顶层声明返回值，替换类内的 `openSessionOnce`。只在成功响应后设置 sessionOpen。
+- [x] 在 `M/protocol/PtpConnection.kt` 增加 `PtpOpenSessionResult`，保留 session number 和响应事务号。
 
 ```kotlin
 data class PtpOpenSessionResult(val sessionNumber: Int, val response: PtpOperationResponse)
@@ -84,7 +84,7 @@ suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOpenSessionResult {
 }
 ```
 
-- [ ] 在 `M/runtime/connection/FujifilmProtocolEngine.kt` 的 `openCameraSession` 保留 `acquired(resource)`，其后修改映射。`CameraConnectionEvidence.PtpSessionOpened.sessionID` 保持字符串类型。
+- [x] 在 `M/runtime/connection/FujifilmProtocolEngine.kt` 使用 session number 作为连接证据，保留资源先登记。
 
 ```kotlin
 val response = connection.openSessionOnce()
@@ -95,7 +95,7 @@ FujifilmOpenCameraSessionResult(
 )
 ```
 
-- [ ] 在分支根目录跑同一命令。两类测试都实际执行且失败为零后独立提交，检查只包含上述四个文件。该步不证明响应与请求已逐包核对，M1b 仍待实施。
+- [x] 定向测试通过并提交为 `f5a90016`。这不证明响应与请求已逐包核对，M1b 仍待实施。
 
 ```bash
 ./gradlew --offline :app:testDebugUnitTest \
