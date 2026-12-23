@@ -1,0 +1,30 @@
+app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt
+  d334a57e5c9ea1f9 56
+app/src/main/java/com/camtransfer/protocol/PtpConnection.kt
+  d334a57e5c9ea1f9 162,389,401,416,444,470,485,538,561,647,663,729,751,777
+app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt
+  d334a57e5c9ea1f9 37-38,64,292-313,322-323,345
+app/src/main/java/com/camtransfer/protocol/PtpCommands.kt
+  d334a57e5c9ea1f9 54,144,186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "abfb38a4b7cf225ef9e9b5354753c60db38c5a60",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 2166,
+      "total_deletions": 47,
+      "accepted_lines": 7573,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/0bb64d1ecddcc40ab4d6c3e16c2d3289bab6373b1cda8bbfb673c839a9217b4a"
+    }
+  }
+}
