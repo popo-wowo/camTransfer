@@ -12,4 +12,7 @@ object CameraVendorBleNotificationSubscriptionPolicy {
      */
     fun shouldSubscribeDuringHandshake(characteristicUuid: UUID): Boolean =
         characteristicUuid == CameraVendorBleProfile.SECURE_STATUS_CHAR
+
+    fun isRequiredDuringHandshake(characteristicUuid: UUID): Boolean =
+        characteristicUuid == CameraVendorBleProfile.SECURE_STATUS_CHAR
 }

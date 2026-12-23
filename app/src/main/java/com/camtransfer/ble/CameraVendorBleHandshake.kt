@@ -13,6 +13,8 @@ import com.camtransfer.runtime.connection.CameraPairingAuthorizationFact
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import com.camtransfer.wifi.CameraVendorWifiNetworkConfigurationPolicy
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -24,9 +26,11 @@ class CameraVendorBleHandshake(private val context: Context) {
     @Volatile private var gatt: BluetoothGatt? = null
     private var connected = CompletableDeferred<Unit>()
     private var servicesDiscovered = CompletableDeferred<List<BluetoothGattService>>()
-    private var writeResult = CompletableDeferred<Boolean>()
-    private var readResult = CompletableDeferred<ByteArray>()
-    private var descriptorWriteResult = CompletableDeferred<Boolean>()
+    private val gattOperationMutex = Mutex()
+    private var gattOperationToken = 0L
+    @Volatile private var pendingWriteOperation: PendingCharacteristicWrite? = null
+    @Volatile private var pendingReadOperation: PendingCharacteristicRead? = null
+    @Volatile private var pendingDescriptorWriteOperation: PendingDescriptorWrite? = null
     private val observedCharacteristicValues = ConcurrentHashMap<UUID, ByteArray>()
     private var connectedDevice: BluetoothDevice? = null
     private var hasWrittenPairingIdentifier = false
@@ -69,9 +73,17 @@ class CameraVendorBleHandshake(private val context: Context) {
             )
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (g !== gatt) {
+                        Log.d(TAG, "Ignoring stale GATT connected callback")
+                        return
+                    }
                     if (!connected.isCompleted) connected.complete(Unit)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (g !== gatt) {
+                        Log.d(TAG, "Ignoring stale GATT disconnected callback")
+                        return
+                    }
                     if (CameraVendorBleConnectionLifecyclePolicy.shouldClearLiveConnection(
                             callbackBelongsToCurrentGatt = gatt === g,
                             newState = newState,
@@ -84,12 +96,17 @@ class CameraVendorBleHandshake(private val context: Context) {
                         connected.completeExceptionally(Exception("GATT连接失败 status=$status"))
                     if (!servicesDiscovered.isCompleted)
                         servicesDiscovered.completeExceptionally(Exception("蓝牙断开"))
+                    failPendingOperations(Exception("蓝牙断开"))
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             Log.d(TAG, "Services: ${g.services.size} status=$status")
+            if (g !== gatt) {
+                Log.d(TAG, "Ignoring stale services callback")
+                return
+            }
             if (status == BluetoothGatt.GATT_SUCCESS) servicesDiscovered.complete(g.services)
             else servicesDiscovered.completeExceptionally(Exception("Discovery failed: $status"))
         }
@@ -98,8 +115,16 @@ class CameraVendorBleHandshake(private val context: Context) {
             g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int
         ) {
             Log.d(TAG, "Write ${c.uuid.short()}: status=$status")
-            if (status == BluetoothGatt.GATT_SUCCESS) writeResult.complete(true)
-            else writeResult.completeExceptionally(Exception("Write failed: $status"))
+            val pending = pendingWriteOperation
+            if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
+                    g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                )
+            ) {
+                Log.d(TAG, "Ignoring stale/unexpected write callback ${c.uuid.short()}")
+                return
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) pending!!.result.complete(true)
+            else pending!!.result.completeExceptionally(Exception("Write failed: $status"))
         }
 
         override fun onCharacteristicRead(
@@ -107,8 +132,16 @@ class CameraVendorBleHandshake(private val context: Context) {
             value: ByteArray, status: Int
         ) {
             Log.d(TAG, "Read ${c.uuid.short()}: status=$status len=${value.size}")
-            if (status == BluetoothGatt.GATT_SUCCESS) readResult.complete(value)
-            else readResult.completeExceptionally(Exception("Read failed: $status"))
+            val pending = pendingReadOperation
+            if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
+                    g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                )
+            ) {
+                Log.d(TAG, "Ignoring stale/unexpected read callback ${c.uuid.short()}")
+                return
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) pending!!.result.complete(value.copyOf())
+            else pending!!.result.completeExceptionally(Exception("Read failed: $status"))
         }
 
         @Suppress("DEPRECATION")
@@ -120,8 +153,16 @@ class CameraVendorBleHandshake(private val context: Context) {
         ) {
             val value = c.value ?: ByteArray(0)
             Log.d(TAG, "Read ${c.uuid.short()}: status=$status len=${value.size}")
-            if (status == BluetoothGatt.GATT_SUCCESS) readResult.complete(value)
-            else readResult.completeExceptionally(Exception("Read failed: $status"))
+            val pending = pendingReadOperation
+            if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
+                    g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                )
+            ) {
+                Log.d(TAG, "Ignoring stale/unexpected read callback ${c.uuid.short()}")
+                return
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) pending!!.result.complete(value.copyOf())
+            else pending!!.result.completeExceptionally(Exception("Read failed: $status"))
         }
 
         override fun onDescriptorWrite(
@@ -583,7 +624,9 @@ class CameraVendorBleHandshake(private val context: Context) {
     private suspend fun connectGatt(device: BluetoothDevice, autoConnect: Boolean = false) {
         connected = CompletableDeferred()
         Log.d(TAG, "Connecting to BLE endpoint autoConnect=$autoConnect")
-        gatt = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        val newGatt = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            ?: throw Exception("GATT connect start failed")
+        gatt = newGatt
         withTimeout(
             if (autoConnect) {
                 CameraVendorBleReconnectPolicy.REMEMBERED_DIRECT_CONNECT_TIMEOUT_MS
@@ -596,7 +639,10 @@ class CameraVendorBleHandshake(private val context: Context) {
 
     private suspend fun discoverServices(): List<BluetoothGattService> {
         servicesDiscovered = CompletableDeferred()
-        gatt!!.discoverServices()
+        val currentGatt = gatt ?: throw Exception("GATT disconnected")
+        if (!currentGatt.discoverServices()) {
+            throw Exception("Service discovery start failed")
+        }
         return withTimeout(15_000) { servicesDiscovered.await() }
     }
 
@@ -825,40 +871,45 @@ class CameraVendorBleHandshake(private val context: Context) {
         val svc = g.getService(serviceUuid) ?: throw Exception("Service missing")
         val ch = svc.getCharacteristic(charUuid) ?: throw Exception("Char missing")
 
-        writeResult = CompletableDeferred()
-        val wt = if (CameraVendorBleWriteTypePolicy.shouldWriteWithResponse(
-                ch.uuid,
-                ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0,
-            )
-        )
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        Log.d(
-            TAG,
-            "Write request ${ch.uuid.short()} properties=${ch.properties} " +
-                "writeType=$wt len=${value.size}",
-        )
-        writeCharacteristic(g, ch, value, wt)
-        withTimeout(10_000) { writeResult.await() }
+        gattOperationMutex.withLock {
+            val operation = PendingCharacteristicWrite(nextGattOperationToken(), g, ch.uuid, CompletableDeferred())
+            pendingWriteOperation = operation
+            try {
+                val wt = if (CameraVendorBleWriteTypePolicy.shouldWriteWithResponse(
+                        ch.uuid,
+                        ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0,
+                    )
+                ) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                Log.d(TAG, "Write request ${ch.uuid.short()} properties=${ch.properties} writeType=$wt len=${value.size}")
+                writeCharacteristic(g, ch, value, wt, operation.result)
+                withTimeout(10_000) { operation.result.await() }
+            } finally {
+                if (pendingWriteOperation === operation) pendingWriteOperation = null
+            }
+        }
     }
 
     private suspend fun writeCharAny(charUuid: UUID, value: ByteArray) {
         val ch = findCharacteristic(charUuid) ?: throw Exception("Char missing: $charUuid")
-        writeResult = CompletableDeferred()
-        val wt = if (CameraVendorBleWriteTypePolicy.shouldWriteWithResponse(
-                ch.uuid,
-                ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0,
-            )
-        )
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        Log.d(
-            TAG,
-            "Write request ${ch.uuid.short()} properties=${ch.properties} " +
-                "writeType=$wt len=${value.size}",
-        )
-        writeCharacteristic(gatt!!, ch, value, wt)
-        withTimeout(10_000) { writeResult.await() }
+        val currentGatt = gatt ?: throw Exception("GATT disconnected")
+        gattOperationMutex.withLock {
+            val operation = PendingCharacteristicWrite(nextGattOperationToken(), currentGatt, ch.uuid, CompletableDeferred())
+            pendingWriteOperation = operation
+            try {
+                val wt = if (CameraVendorBleWriteTypePolicy.shouldWriteWithResponse(
+                        ch.uuid,
+                        ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0,
+                    )
+                ) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                Log.d(TAG, "Write request ${ch.uuid.short()} properties=${ch.properties} writeType=$wt len=${value.size}")
+                writeCharacteristic(currentGatt, ch, value, wt, operation.result)
+                withTimeout(10_000) { operation.result.await() }
+            } finally {
+                if (pendingWriteOperation === operation) pendingWriteOperation = null
+            }
+        }
     }
 
     private suspend fun readChar(
@@ -870,16 +921,31 @@ class CameraVendorBleHandshake(private val context: Context) {
         val svc = g.getService(serviceUuid) ?: throw Exception("Service missing")
         val ch = svc.getCharacteristic(charUuid) ?: throw Exception("Char missing")
 
-        readResult = CompletableDeferred()
-        g.readCharacteristic(ch)
-        return withTimeout(timeoutMs) { readResult.await() }
+        return gattOperationMutex.withLock {
+            val operation = PendingCharacteristicRead(nextGattOperationToken(), g, ch.uuid, CompletableDeferred())
+            pendingReadOperation = operation
+            try {
+                startCharacteristicRead(g, ch, operation.result)
+                withTimeout(timeoutMs) { operation.result.await() }
+            } finally {
+                if (pendingReadOperation === operation) pendingReadOperation = null
+            }
+        }
     }
 
     private suspend fun readCharAny(charUuid: UUID, timeoutMs: Long = 8_000L): ByteArray {
         val ch = findCharacteristic(charUuid) ?: throw Exception("Char missing: $charUuid")
-        readResult = CompletableDeferred()
-        gatt!!.readCharacteristic(ch)
-        return withTimeout(timeoutMs) { readResult.await() }
+        val currentGatt = gatt ?: throw Exception("GATT disconnected")
+        return gattOperationMutex.withLock {
+            val operation = PendingCharacteristicRead(nextGattOperationToken(), currentGatt, ch.uuid, CompletableDeferred())
+            pendingReadOperation = operation
+            try {
+                startCharacteristicRead(currentGatt, ch, operation.result)
+                withTimeout(timeoutMs) { operation.result.await() }
+            } finally {
+                if (pendingReadOperation === operation) pendingReadOperation = null
+            }
+        }
     }
 
     private suspend fun readHandshakeMetadata(
@@ -948,7 +1014,8 @@ class CameraVendorBleHandshake(private val context: Context) {
         coordinator: CameraVendorBleHandshakeCoordinator,
     ) {
         val g = gatt ?: throw Exception("GATT disconnected")
-        val cccd = characteristic.getDescriptor(CLIENT_CHARACTERISTIC_CONFIG) ?: return
+        val cccd = characteristic.getDescriptor(CLIENT_CHARACTERISTIC_CONFIG)
+            ?: throw Exception("Notification descriptor missing: ${characteristic.uuid}")
         coordinator.registerNotificationSubscription(characteristic.uuid.toString())
         if (!g.setCharacteristicNotification(characteristic, true)) {
             throw Exception("Notify start failed: ${characteristic.uuid}")
@@ -960,18 +1027,29 @@ class CameraVendorBleHandshake(private val context: Context) {
             } else {
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             }
-        descriptorWriteResult = CompletableDeferred()
-        writeDescriptor(g, cccd, value)
-        runCatching {
-            withTimeout(8_000) { descriptorWriteResult.await() }
-        }.onFailure {
+        try {
+            gattOperationMutex.withLock {
+                val operation = PendingDescriptorWrite(nextGattOperationToken(), g, cccd, characteristic.uuid, CompletableDeferred())
+                pendingDescriptorWriteOperation = operation
+                try {
+                    writeDescriptor(g, cccd, value, operation.result)
+                    withTimeout(8_000) { operation.result.await() }
+                } finally {
+                    if (pendingDescriptorWriteOperation === operation) pendingDescriptorWriteOperation = null
+                }
+            }
+        } catch (error: Exception) {
             Log.w(
                 TAG,
                 "Notify subscription failed ${characteristic.uuid.short()} " +
-                    "errorType=${it.javaClass.simpleName}",
+                    "errorType=${error.javaClass.simpleName}",
             )
+            if (CameraVendorBleNotificationSubscriptionPolicy.isRequiredDuringHandshake(characteristic.uuid)) {
+                throw error
+            }
+        } finally {
+            coordinator.completeNotificationSubscription(characteristic.uuid.toString())
         }
-        coordinator.completeNotificationSubscription(characteristic.uuid.toString())
     }
 
     private fun findCharacteristic(charUuid: UUID): BluetoothGattCharacteristic? {
@@ -988,6 +1066,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
         writeType: Int,
+        resultDeferred: CompletableDeferred<Boolean>,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val result = gatt.writeCharacteristic(characteristic, value, writeType)
@@ -997,14 +1076,25 @@ class CameraVendorBleHandshake(private val context: Context) {
                     "Write start failed ${characteristic.uuid.short()} result=$result " +
                         "properties=${characteristic.properties} writeType=$writeType",
                 )
-                writeResult.completeExceptionally(Exception("Write start failed: $result"))
+                resultDeferred.completeExceptionally(Exception("Write start failed: $result"))
             }
             return
         }
         characteristic.writeType = writeType
         characteristic.value = value
         if (!gatt.writeCharacteristic(characteristic)) {
-            writeResult.completeExceptionally(Exception("Write start failed"))
+            resultDeferred.completeExceptionally(Exception("Write start failed"))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startCharacteristicRead(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        resultDeferred: CompletableDeferred<ByteArray>,
+    ) {
+        if (!gatt.readCharacteristic(characteristic)) {
+            resultDeferred.completeExceptionally(Exception("Read start failed"))
         }
     }
 
@@ -1013,19 +1103,28 @@ class CameraVendorBleHandshake(private val context: Context) {
         gatt: BluetoothGatt,
         descriptor: BluetoothGattDescriptor,
         value: ByteArray,
+        resultDeferred: CompletableDeferred<Boolean>,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val result = gatt.writeDescriptor(descriptor, value)
             if (result != BluetoothStatusCodes.SUCCESS) {
-                descriptorWriteResult.completeExceptionally(Exception("Descriptor write start failed: $result"))
+                resultDeferred.completeExceptionally(Exception("Descriptor write start failed: $result"))
             }
             return
         }
         descriptor.value = value
         if (!gatt.writeDescriptor(descriptor)) {
-            descriptorWriteResult.completeExceptionally(Exception("Descriptor write start failed"))
+            resultDeferred.completeExceptionally(Exception("Descriptor write start failed"))
         }
     }
+
+    private fun failPendingOperations(error: Exception) {
+        pendingWriteOperation?.result?.completeExceptionally(error)
+        pendingReadOperation?.result?.completeExceptionally(error)
+        pendingDescriptorWriteOperation?.result?.completeExceptionally(error)
+    }
+
+    private fun nextGattOperationToken(): Long = ++gattOperationToken
 
     fun disconnect() {
         gatt?.disconnect()
@@ -1035,8 +1134,7 @@ class CameraVendorBleHandshake(private val context: Context) {
     }
 
     private fun isInsufficientEncryptionError(error: Exception): Boolean {
-        val text = error.message?.lowercase() ?: ""
-        return "encryption" in text || "133" in text || "5" in text
+        return CameraVendorBleEncryptionErrorPolicy.isInsufficientEncryption(error.message)
     }
 
     private fun appName(): ByteArray {
@@ -1054,6 +1152,28 @@ class CameraVendorBleHandshake(private val context: Context) {
             .trim()
     private fun UUID.short() = toString().take(8)
 
+    private data class PendingCharacteristicWrite(
+        val token: Long,
+        val gatt: BluetoothGatt,
+        val characteristicUuid: UUID,
+        val result: CompletableDeferred<Boolean>,
+    )
+
+    private data class PendingCharacteristicRead(
+        val token: Long,
+        val gatt: BluetoothGatt,
+        val characteristicUuid: UUID,
+        val result: CompletableDeferred<ByteArray>,
+    )
+
+    private data class PendingDescriptorWrite(
+        val token: Long,
+        val gatt: BluetoothGatt,
+        val descriptor: BluetoothGattDescriptor,
+        val characteristicUuid: UUID,
+        val result: CompletableDeferred<Boolean>,
+    )
+
     companion object {
         private val CLIENT_CHARACTERISTIC_CONFIG =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -1065,6 +1185,47 @@ internal object CameraVendorBleConnectionLifecyclePolicy {
         callbackBelongsToCurrentGatt: Boolean,
         newState: Int,
     ): Boolean = callbackBelongsToCurrentGatt && newState == BluetoothProfile.STATE_DISCONNECTED
+}
+
+internal object CameraVendorBleCallbackPolicy {
+    fun matchesCharacteristic(
+        callbackGatt: BluetoothGatt,
+        currentGatt: BluetoothGatt?,
+        callbackUuid: UUID,
+        operationGatt: BluetoothGatt?,
+        operationUuid: UUID?,
+    ): Boolean = callbackGatt === currentGatt &&
+        callbackGatt === operationGatt &&
+        callbackUuid == operationUuid
+
+    fun matchesDescriptor(
+        callbackGatt: BluetoothGatt,
+        currentGatt: BluetoothGatt?,
+        callbackDescriptor: BluetoothGattDescriptor,
+        operationGatt: BluetoothGatt?,
+        operationDescriptor: BluetoothGattDescriptor?,
+        operationCharacteristicUuid: UUID?,
+    ): Boolean = callbackGatt === currentGatt &&
+        callbackGatt === operationGatt &&
+        callbackDescriptor === operationDescriptor &&
+        callbackDescriptor.characteristic.uuid == operationCharacteristicUuid
+}
+
+internal object CameraVendorBleEncryptionErrorPolicy {
+    private val explicitTokens = setOf(
+        "insufficient encryption",
+        "insufficient authentication",
+        "authentication required",
+        "encryption required",
+        "insufficient security",
+    )
+
+    fun isInsufficientEncryption(message: String?): Boolean {
+        val text = message?.lowercase()?.trim().orEmpty()
+        if (text.isEmpty()) return false
+        return explicitTokens.any { it in text } ||
+            Regex("\\b(?:gatt|status|failed:)\\s*(?:error\\s*)?(5|15)\\b").containsMatchIn(text)
+    }
 }
 
 internal class CameraAccessPointReadyTimeout : Exception("相机未报告 Wi-Fi 已就绪，请保持传图模式后重试")

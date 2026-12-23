@@ -11,7 +11,10 @@ object CameraVendorBlePairingPolicy {
 
     fun maxSecureHandshakeAttempts(mode: CameraVendorBleHandshakeMode): Int {
         return when (mode) {
-            CameraVendorBleHandshakeMode.Pairing -> 1
+            // Fujirama performs one fresh secure reconnect when the camera
+            // rejects the first encrypted read. Remembered reconnects keep a
+            // single attempt because their system bond is already established.
+            CameraVendorBleHandshakeMode.Pairing -> 2
             CameraVendorBleHandshakeMode.RememberedGallery -> 1
             CameraVendorBleHandshakeMode.RememberedGalleryAuthorizationRequired -> 1
         }

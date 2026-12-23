@@ -28,4 +28,18 @@ class CameraVendorBleNotificationSubscriptionPolicyTest {
             assertFalse(CameraVendorBleNotificationSubscriptionPolicy.shouldSubscribeDuringHandshake(uuid))
         }
     }
+
+    @Test
+    fun secureStatusSubscriptionIsARequiredHandshakeGate() {
+        assertTrue(
+            CameraVendorBleNotificationSubscriptionPolicy.isRequiredDuringHandshake(
+                CameraVendorBleProfile.SECURE_STATUS_CHAR,
+            ),
+        )
+        assertFalse(
+            CameraVendorBleNotificationSubscriptionPolicy.isRequiredDuringHandshake(
+                CameraVendorBleProfile.AP_STATE_CHAR,
+            ),
+        )
+    }
 }

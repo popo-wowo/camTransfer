@@ -93,9 +93,9 @@ class CameraVendorBlePairingPolicyTest {
     }
 
     @Test
-    fun freshSecurePairingDoesNotRetryAfterAnUnconfirmedFailure() {
+    fun freshSecurePairingAllowsOneEncryptionRecoveryReconnect() {
         assertEquals(
-            1,
+            2,
             CameraVendorBlePairingPolicy.maxSecureHandshakeAttempts(CameraVendorBleHandshakeMode.Pairing),
         )
     }
