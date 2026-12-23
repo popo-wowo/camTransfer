@@ -96,6 +96,7 @@ class WifiNetworkCallbackStateTest {
 
     @Test
     fun existingNetworkRequiresSiteLocalCameraRoute() {
+        assertFalse(CameraWifiRoutePolicy.hasCameraRoute(listOf(InetAddress.getByName("fec0::2"))))
         assertFalse(
             CameraWifiRoutePolicy.hasCameraRoute(
                 listOf(InetAddress.getByName("8.8.8.8")),
