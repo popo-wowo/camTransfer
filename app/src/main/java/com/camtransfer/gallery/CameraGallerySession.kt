@@ -100,7 +100,7 @@ internal class CameraGallerySession(
     }
 
     fun replaceGateway(next: GalleryMediaGateway) {
-        require(next.identity.sessionID == snapshot.identity.sessionID) {
+        require(next.identity == gateway.identity) {
             "replacement Gallery gateway belongs to a stale session"
         }
         gateway = next
@@ -112,8 +112,18 @@ internal class CameraGallerySession(
     }
 
     suspend fun activateHighDefinitionFocus(focus: CameraGalleryHDPreviewFocus) {
+        if (!containsFocus(focus)) return
         mode = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
         hdPreviewPipeline.activate(focus)
+    }
+
+    private fun containsFocus(focus: CameraGalleryHDPreviewFocus): Boolean {
+        val current = snapshot
+        if (!isCurrentCatalog(current.identity)) return false
+        val members = current.media.mapTo(HashSet()) { it.locator }
+        return (listOfNotNull(focus.current, focus.previous, focus.next) + focus.visible).all {
+            it.identity.cameraID == current.identity.cameraID && it.locator in members
+        }
     }
 
     suspend fun suspendMediaPipelines() {
@@ -130,6 +140,7 @@ internal class CameraGallerySession(
     }
 
     suspend fun activateOnlyHighDefinition(focus: CameraGalleryHDPreviewFocus) {
+        if (!containsFocus(focus)) return
         mode = CameraGalleryMode.HIGH_DEFINITION_PREVIEW
         hdPreviewPipeline.activate(focus)
         hdPreviewPipeline.resume()
@@ -163,15 +174,16 @@ internal class CameraGallerySession(
         val submission = synchronized(thumbnailViewportStateLock) {
             val previous = snapshot
             val current = previous.identity
-            if (next.identity.cameraID != current.cameraID ||
-                next.identity.sessionID != current.sessionID ||
-                next.identity.catalogGeneration != current.catalogGeneration ||
-                next.metadataRevision <= previous.metadataRevision
+            if (next.identity != current || next.metadataRevision <= previous.metadataRevision ||
+                next.media.size != previous.media.size || next.media.indices.any {
+                    next.media[it].locator != previous.media[it].locator ||
+                        next.media[it].identity.cameraID != current.cameraID
+                }
             ) return false
             val previousViewport = latestThumbnailViewport
-            val nextByHandle = next.media.associateBy { it.locator.objectHandle }
+            val nextByLocator = next.media.associateBy { it.locator }
             val refreshedViewport = previousViewport.mapNotNull { item ->
-                nextByHandle[item.locator.objectHandle]
+                nextByLocator[item.locator]
             }
             val preservesViewport = refreshedViewport.size == previousViewport.size
             val displayMetadataChanged = preservesViewport && previousViewport.indices.any { index ->
@@ -203,9 +215,9 @@ internal class CameraGallerySession(
     private fun stageThumbnailViewport(media: List<CameraMediaReference>): ThumbnailViewportSubmission =
         synchronized(thumbnailViewportStateLock) {
             val current = snapshot
-            val currentByHandle = current.media.associateBy { it.locator.objectHandle }
-            val refreshed = media.map { item ->
-                currentByHandle[item.locator.objectHandle] ?: item
+            val currentByLocator = current.media.associateBy { it.locator }
+            val refreshed = media.mapNotNull { item ->
+                currentByLocator[item.locator]?.takeIf { item.identity.cameraID == current.identity.cameraID }
             }
             latestThumbnailViewport = refreshed
             latestThumbnailViewportToken += 1
@@ -220,9 +232,9 @@ internal class CameraGallerySession(
             val currentSubmission = synchronized(thumbnailViewportStateLock) {
                 if (latestThumbnailViewportToken != submission.token) return@synchronized null
                 val current = snapshot
-                val currentByHandle = current.media.associateBy { it.locator.objectHandle }
+                val currentByLocator = current.media.associateBy { it.locator }
                 val refreshed = submission.media.mapNotNull { item ->
-                    currentByHandle[item.locator.objectHandle]
+                    currentByLocator[item.locator]
                 }
                 if (refreshed.size != submission.media.size) null else current.identity to refreshed
             }

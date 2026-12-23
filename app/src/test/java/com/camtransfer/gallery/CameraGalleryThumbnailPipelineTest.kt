@@ -403,6 +403,22 @@ class CameraGalleryThumbnailPipelineTest {
         pipeline.cancelAndJoin()
     }
 
+    @Test
+    fun sameHandleOnReplacementSnapshotCannotReuseLoadedBytes() = runBlocking {
+        val session = session()
+        var current = fence(session)
+        val gateway = RecordingGateway(session) { jpeg(it) }
+        val pipeline = pipeline(gateway, currentFence = { it == current })
+        val first = media(session, 1)
+        pipeline.submitViewport(current, listOf(first))
+        await { 1L in pipeline.state.value.loadedHandles }
+        current = current.copy(catalog = current.catalog.copy(snapshotID = UUID.randomUUID()))
+        pipeline.submitViewport(current, listOf(first.copy(locator = first.locator.copy(storageID = 2))))
+        await { pipeline.state.value.inFlightHandle == null && 1L in pipeline.state.value.loadedHandles }
+        assertEquals(listOf(1L, 1L), gateway.reads)
+        pipeline.cancelAndJoin()
+    }
+
     private fun pipeline(
         gateway: GalleryMediaGateway,
         currentFence: (CameraGalleryThumbnailFence) -> Boolean,

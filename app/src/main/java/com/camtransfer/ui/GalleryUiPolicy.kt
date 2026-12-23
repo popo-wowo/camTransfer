@@ -186,6 +186,7 @@ object GalleryFilterStatsPolicy {
         GalleryFilterStats(
             totalCount = files.size,
             folderCounts = files
+                .filter { it.info.storageId != 0 && it.info.storageId != -1 }
                 .groupBy(GalleryUiPolicy::folderFilter)
                 .map { (folder, folderFiles) ->
                     GalleryFolderCount(
@@ -202,7 +203,7 @@ object GalleryFilterStatsPolicy {
         if (folder.parentObject > 0) {
             "文件夹 ${folder.parentObject}"
         } else {
-            "存储卡 ${folder.storageId}"
+            "存储 0x%08X".format(folder.storageId)
         }
 
     private fun localFormatCounts(files: List<CameraFile>): Map<GalleryFormatFilter, Int> =
