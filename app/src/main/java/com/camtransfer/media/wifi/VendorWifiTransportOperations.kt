@@ -61,6 +61,10 @@ internal class VendorWifiTransportOperations(
         val file = requireNotNull(port.resolveFile(ptpHandle(media))) {
             "camera object is no longer available"
         }
+        val storage = media.locator.storageID
+        require(file.info.handle == ptpHandle(media) &&
+            (storage == 0L || storage == UINT32_MAX || storage == Integer.toUnsignedLong(file.info.storageId))
+        ) { "ObjectInfo does not match the selected storage and handle" }
         return CameraObjectDetails(
             filename = file.info.filename,
             size = Integer.toUnsignedLong(file.info.compressedSize),
