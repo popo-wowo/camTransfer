@@ -83,16 +83,6 @@ data class CameraVendorBleGattFacts(
         ): CameraVendorBleGattFacts {
             val services = characteristicsByService.keys.toSet()
             val characteristics = characteristicsByService.values.flatten().toSet()
-            val profile = when {
-                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services &&
-                    CameraVendorBleProfile.SECURE_STATUS_CHAR in characteristics ->
-                    CameraVendorBleProfileType.MODERN_SECURE
-                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services ->
-                    CameraVendorBleProfileType.MODERN_TOKEN
-                CameraVendorBleProfile.LEGACY_PAIR_SERVICE in services ->
-                    CameraVendorBleProfileType.LEGACY_BASIC
-                else -> CameraVendorBleProfileType.UNKNOWN
-            }
             val observedProbeValues = protocolProbeValues.toMutableMap().also {
                 if (protocolProbeValue != null && CameraVendorBleProfile.IDENTIFIER_CHAR !in it) {
                     it[CameraVendorBleProfile.IDENTIFIER_CHAR] = protocolProbeValue
@@ -107,6 +97,22 @@ data class CameraVendorBleGattFacts(
                     CameraVendorBleProtocolSelection.LEGACY
                 }
             } ?: CameraVendorBleProtocolSelection.UNKNOWN
+            val profile = when (protocolSelection) {
+                CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfileType.LEGACY_BASIC
+                CameraVendorBleProtocolSelection.MODERN -> if (
+                    CameraVendorBleProfile.SECURE_STATUS_CHAR in characteristics
+                ) CameraVendorBleProfileType.MODERN_SECURE else CameraVendorBleProfileType.MODERN_TOKEN
+                CameraVendorBleProtocolSelection.UNKNOWN -> when {
+                    CameraVendorBleProfile.MODERN_PAIR_SERVICE in services &&
+                        CameraVendorBleProfile.SECURE_STATUS_CHAR in characteristics ->
+                        CameraVendorBleProfileType.MODERN_SECURE
+                    CameraVendorBleProfile.MODERN_PAIR_SERVICE in services ->
+                        CameraVendorBleProfileType.MODERN_TOKEN
+                    CameraVendorBleProfile.LEGACY_PAIR_SERVICE in services ->
+                        CameraVendorBleProfileType.LEGACY_BASIC
+                    else -> CameraVendorBleProfileType.UNKNOWN
+                }
+            }
             // Advertisement and GATT profile identify candidates. The protocol
             // flag is the only source used to assign the compatibility family.
             val compatibilityFamily = when (protocolSelection) {
