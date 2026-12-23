@@ -1,0 +1,26 @@
+app/src/test/java/com/camtransfer/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt
+  d334a57e5c9ea1f9 650-651
+app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt
+  d334a57e5c9ea1f9 922-926,931
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "84c59e15f376048b89c0bb1cc886e55c44d904ee",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 8,
+      "total_deletions": 1,
+      "accepted_lines": 8,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/9471ba2305abf487d7fdc249e3357bd05d57abb1bc49358919356eac7540a6ee"
+    }
+  }
+}
