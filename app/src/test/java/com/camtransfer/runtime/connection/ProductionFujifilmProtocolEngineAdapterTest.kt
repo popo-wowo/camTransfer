@@ -637,6 +637,8 @@ class ProductionFujifilmProtocolEngineAdapterTest {
         assertTrue(
             productionSource.indexOf("acquired(resource)\n            val response = connection.openSessionOnce") >= 0,
         )
+        assertFalse(productionSource.contains("sessionID = response.transactionId"))
+        assertTrue(productionSource.contains("sessionID = response.sessionNumber.toUInt().toString()"))
         assertTrue(
             productionSource.contains(
                 "mediaSession(\n                attempt.expectedIdentity,\n                inspected.connection,\n                attempt.plan.initialCatalogStrategy,\n                acquired,\n            )",

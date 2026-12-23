@@ -38,9 +38,15 @@ class PtpConnectionInitFallbackTest {
         )
         val bytesAfterInit = socket.output.size()
 
-        connection.openSessionOnce()
-
+        val opened = connection.openSessionOnce(sessionNumber = 7)
+        assertEquals(42, init.connectionNumber)
+        assertEquals(7, opened.sessionNumber)
+        assertEquals(1, opened.response.transactionId)
         assertEquals(bytesAfterInit + 16, socket.output.size())
+        val request = java.nio.ByteBuffer.wrap(socket.output.toByteArray())
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(1, request.getInt(bytesAfterInit + 8))
+        assertEquals(7, request.getInt(bytesAfterInit + 12))
     }
 
     @Test

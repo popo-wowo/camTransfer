@@ -964,7 +964,7 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             acquired(resource)
             val response = connection.openSessionOnce()
             FujifilmOpenCameraSessionResult(
-                sessionID = response.transactionId.toUInt().toString(),
+                sessionID = response.sessionNumber.toUInt().toString(),
                 handle = OpenPtpSessionHandle(connection),
                 resource = resource,
             )

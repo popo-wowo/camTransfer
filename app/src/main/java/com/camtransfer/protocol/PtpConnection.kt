@@ -26,6 +26,11 @@ data class PtpOperationResponse(
     val params: List<Int> = emptyList(),
 )
 
+data class PtpOpenSessionResult(
+    val sessionNumber: Int,
+    val response: PtpOperationResponse,
+)
+
 data class PtpTransportOpenResult(
     val host: String,
     val port: Int,
@@ -162,10 +167,10 @@ class PtpConnection {
         PtpInitAcknowledgement(variant, socketLocalIp, initClientIp, connectionNumber)
     }
 
-    suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOperationResponse {
+    suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOpenSessionResult {
         val response = sendCommand(PtpOpCode.OPEN_SESSION, listOf(sessionNumber))
         sessionOpen = true
-        return response
+        return PtpOpenSessionResult(sessionNumber, response)
     }
 
     suspend fun confirmCameraVendorGalleryMode() {
