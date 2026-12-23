@@ -135,6 +135,11 @@ class CameraDownloadRuntimeTest {
         assertEquals(3L, verified.evidence.bytes)
         assertEquals(submission.submissionID.toString(), verified.correlations.batchID?.value)
         assertEquals(submission.submissionID.toString(), verified.correlations.submissionID?.value)
+        val saved = telemetry.events(CameraRuntimeEvent.DOWNLOAD_ITEM_COMPLETED).single()
+        assertEquals(verified.correlations, saved.correlations)
+        assertEquals(verified.evidence.bytes, saved.evidence.bytes)
+        assertEquals(DownloadItemJournalState.COMPLETED,
+            journal.downloadItem(UUID.fromString(saved.correlations.transferID!!.value))?.state)
     }
 
     @Test

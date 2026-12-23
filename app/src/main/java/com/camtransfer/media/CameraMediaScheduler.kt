@@ -310,7 +310,9 @@ internal class CameraMediaScheduler(
             }
             throw error
         } finally {
-            if (registered) lifecycleMutex.withLock { activeJobs -= job }
+            if (registered) withContext(NonCancellable) {
+                lifecycleMutex.withLock { activeJobs -= job }
+            }
             if (granted && terminalError !is CancellationException) {
                 emitCommandEvent(
                     event = CameraRuntimeEvent.MEDIA_ADMISSION_RELEASED,

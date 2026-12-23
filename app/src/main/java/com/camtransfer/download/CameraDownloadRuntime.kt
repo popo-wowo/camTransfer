@@ -91,14 +91,14 @@ class CameraDownloadRuntime(
                 )
                 when (val result = sink.reconcile(intent, commit.commitStage, commit.appStagingPath, commit.providerUri ?: commit.finalUri)) {
                     is DownloadReconciliation.AlreadyCommitted -> {
-                        completeReconciledItem(batch.cameraID, record, commit, result.finalUri)
+                        completeReconciledItem(batch.cameraID, record, commit, result.finalUri, intent)
                         sink.cleanupVerified(commit.appStagingPath)
                     }
                     is DownloadReconciliation.ResumeLocal -> {
                         val allocation = requireNotNull(sink.resumeLocal(intent, result.stagingDescriptor, result.providerUri))
                         val committed = completeLocalCommit(record, allocation, commit)
                         recordDownloaded(batch.cameraID, record, committed.finalUri)
-                        transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, committed.verifiedSize)
+                        completeItem(intent, committed.verifiedSize)
                     }
                     DownloadReconciliation.Allocate,
                     is DownloadReconciliation.Adopt,
@@ -462,7 +462,7 @@ class CameraDownloadRuntime(
                 )
             ) {
                 is DownloadReconciliation.AlreadyCommitted -> {
-                    completeReconciledItem(gateway.identity.cameraID, record, existingCommit, reconciliation.finalUri)
+                    completeReconciledItem(gateway.identity.cameraID, record, existingCommit, reconciliation.finalUri, recoveryIntent)
                     sink.cleanupVerified(existingCommit.appStagingPath)
                     return
                 }
@@ -472,7 +472,7 @@ class CameraDownloadRuntime(
                     )
                     val committed = completeLocalCommit(record, allocation, existingCommit)
                     recordDownloaded(gateway, request.media, record, committed.finalUri)
-                    transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, committed.verifiedSize)
+                    completeItem(intent, committed.verifiedSize)
                     return
                 }
                 DownloadReconciliation.Allocate,
@@ -569,7 +569,7 @@ class CameraDownloadRuntime(
                 committed.finalUri,
                 committed.verifiedHash,
             )
-            transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, bytes)
+            completeItem(intent, bytes)
         } catch (error: Throwable) {
             val evidence = error as? DownloadCommitException
             withContext(NonCancellable) {
@@ -605,6 +605,7 @@ class CameraDownloadRuntime(
         record: DownloadItemJournalRecord,
         commit: DownloadCommitJournalRecord,
         finalUri: String,
+        intent: DownloadSinkIntent,
     ) {
         val size = requireNotNull(commit.verifiedSize)
         check(size > 0 && commit.commitStage >= DownloadCommitJournalPhase.TRANSFER_VERIFIED)
@@ -615,7 +616,7 @@ class CameraDownloadRuntime(
             current = checkNotNull(journal.downloadCommit(record.itemID))
         }
         recordDownloaded(cameraID, record, finalUri)
-        transitionItem(record.itemID, DownloadItemJournalState.COMPLETED, size)
+        completeItem(intent, size)
     }
 
     private suspend fun completeLocalCommit(
@@ -727,6 +728,20 @@ class CameraDownloadRuntime(
         check(journal.compareAndSetDownloadBatchState(batchID, current.stateVersion, state, clock())) {
             "download batch state changed concurrently: $batchID"
         }
+    }
+
+    private suspend fun completeItem(intent: DownloadSinkIntent, bytes: Long) {
+        transitionItem(intent.itemID, DownloadItemJournalState.COMPLETED, bytes)
+        val context = intent.telemetryContext ?: return
+        telemetry.emitSafely(
+            CameraRuntimeLogEvent.create(
+                event = CameraRuntimeEvent.DOWNLOAD_ITEM_COMPLETED,
+                context = context,
+                owner = CameraRuntimeOwner.DOWNLOAD_RUNTIME,
+                evidence = CameraRuntimeLogEvidence(outcome = CameraRuntimeOutcome.SUCCESS, bytes = bytes),
+                correlations = intent.telemetryCorrelations,
+            ),
+        )
     }
 
     private suspend fun transitionItem(itemID: UUID, state: DownloadItemJournalState, bytes: Long) {

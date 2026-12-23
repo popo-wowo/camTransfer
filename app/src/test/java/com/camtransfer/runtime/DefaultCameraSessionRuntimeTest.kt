@@ -141,7 +141,10 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(prepared.context.sessionID, connecting.context.sessionID)
         assertEquals(prepared.context.generation, connecting.context.generation)
         assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.SESSION_PREPARED })
-        assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.GALLERY_READY })
+        val installed = telemetry.events(DiagnosticRuntimeEvent.CATALOG_INSTALLED).single()
+        val ready = transitions.first { it.context.executionState == DiagnosticExecutionState.GALLERY_READY }
+        assertTrue(installed.correlations.catalogID != null)
+        assertEquals(installed.correlations.catalogID, ready.correlations.catalogID)
         assertTrue(transitions.any { it.context.executionState == DiagnosticExecutionState.DOWNLOADING })
         val summary = telemetry.events(DiagnosticRuntimeEvent.DOWNLOAD_GALLERY_REQUEST_SUMMARY).single()
         assertEquals(0, summary.evidence.requestedCount)

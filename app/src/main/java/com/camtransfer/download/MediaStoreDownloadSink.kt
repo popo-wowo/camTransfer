@@ -221,7 +221,11 @@ class MediaStoreDownloadSink internal constructor(
             }
             emit(CameraRuntimeEvent.MEDIA_STORE_PUBLISHED, CameraRuntimeOutcome.SUCCESS, expectedBytes)
             val row = try {
-                readbackWithRetry(uri, expectedBytes)
+                readbackWithRetry(uri, expectedBytes).also { row ->
+                    if (isCompatibleReadback(row, expectedBytes) && digest { provider.openInput(uri) } != hash) {
+                        throw IOException("Published MediaStore bytes differ from staging")
+                    }
+                }
             } catch (error: Throwable) {
                 emitFailure("READBACK_QUERY")
                 throw DownloadCommitException(
@@ -253,7 +257,7 @@ class MediaStoreDownloadSink internal constructor(
         }
 
         private fun isCompatibleReadback(row: MediaStoreRow?, expectedBytes: Long): Boolean =
-            row != null && !row.pending && row.size == expectedBytes &&
+            row != null && row.uri.toString() == providerUri && !row.pending && row.size == expectedBytes &&
                 compatibleDisplayName(intent.displayName, row.displayName) &&
                 compatibleMime(intent.mimeType, row.mimeType)
 

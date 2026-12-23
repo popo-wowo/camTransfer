@@ -68,6 +68,10 @@ class CameraCatalogRuntimeTest {
         assertTrue(sink.events.all { it.context.sessionID.value == session.sessionID.toString() })
         assertTrue(sink.events.all { it.context.generation == 7L })
         assertEquals(
+            com.camtransfer.runtime.telemetry.CameraRuntimeExecutionState.CATALOG_LOADING,
+            sink.events(CameraRuntimeEvent.CATALOG_INSTALLED).single().context.executionState,
+        )
+        assertEquals(
             "00000000-0000-0000-0000-000000000111",
             sink.events(CameraRuntimeEvent.CATALOG_RESOLVED).single().correlations.queryID?.value,
         )

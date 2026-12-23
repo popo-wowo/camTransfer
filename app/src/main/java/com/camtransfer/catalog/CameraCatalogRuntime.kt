@@ -201,7 +201,7 @@ class CameraCatalogRuntime(
             catalogEvent(
                 event = CameraRuntimeEvent.CATALOG_INSTALLED,
                 identity = identity,
-                executionState = CameraRuntimeExecutionState.GALLERY_READY,
+                executionState = CameraRuntimeExecutionState.CATALOG_LOADING,
                 outcome = CameraRuntimeOutcome.SUCCESS,
                 queryID = queryID,
                 catalogID = installed.identity.snapshotID,

@@ -458,6 +458,28 @@ class MediaStoreDownloadSinkTest {
     }
 
     @Test
+    fun replacedBytesAndWrongUriCannotPassReadbackWithMatchingMetadata() = runBlocking {
+        for (wrongUri in listOf(false, true)) {
+            val provider = FakeMediaStoreProvider(readback = MediaStoreRow(
+                Uri.parse(if (wrongUri) "$PROVIDER_URI-other" else PROVIDER_URI),
+                "DSCF0001.RAF", "image/x-fuji-raf", false, 3,
+            ))
+            val allocation = sink(provider).acquire(intent())
+            allocation.withOutputStream { it.write(BYTES) }
+            allocation.prepareProvider()
+            allocation.copyToProvider()
+            if (!wrongUri) {
+                provider.output.reset()
+                provider.output.write(byteArrayOf(3, 2, 1))
+            }
+            val error = runCatching { allocation.publishAndReadback(3) }.exceptionOrNull()
+            assertTrue(error is DownloadCommitException)
+            assertTrue(File(allocation.stagingDescriptor).exists())
+            assertFalse(provider.deleted)
+        }
+    }
+
+    @Test
     fun unverifiedPendingMediaCannotBePublished() = runBlocking {
         val provider = FakeMediaStoreProvider()
         val allocation = sink(provider).acquire(intent())

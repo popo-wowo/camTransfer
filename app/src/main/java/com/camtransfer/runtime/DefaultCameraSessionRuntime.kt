@@ -1961,6 +1961,9 @@ class DefaultCameraSessionRuntime(
     }
 
     private fun telemetryCorrelations(execution: CameraExecutionState): CameraRuntimeCorrelationIDs = when (execution) {
+        is CameraExecutionState.GalleryReady -> CameraRuntimeCorrelationIDs(
+            catalogID = CameraRuntimeCorrelationID.of(execution.catalog.snapshotID.toString()),
+        )
         is CameraExecutionState.QuickQuerying -> CameraRuntimeCorrelationIDs(
             queryID = CameraRuntimeCorrelationID.of(execution.queryID.toString()),
         )
