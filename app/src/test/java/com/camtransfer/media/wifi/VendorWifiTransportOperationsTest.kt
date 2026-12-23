@@ -140,6 +140,23 @@ class VendorWifiTransportOperationsTest {
         assertTrue(snapshot.media.all { DownloadRecoveryPolicy.stableMediaKey(it.identity) == null })
     }
 
+    @Test
+    fun objectInfoFromAnotherStorageCannotHydrateSameHandle() = runBlocking {
+        val file = cameraFile(handle = 7, size = 3)
+        val port = FakeVendorWifiMediaPort(listOf(file))
+        val identity = sessionIdentity()
+        val session = activeSession(identity, port)
+        val catalog = session.acquireCatalogReplacementAccess("catalog") {}
+        val media = try {
+            catalog.gateway.queryCatalog(CameraCatalogQuery(queryIdentity(identity))).media.single()
+        } finally { catalog.release() }
+        val details = session.acquireGalleryAccess("details")
+        val foreign = media.copy(locator = media.locator.copy(storageID = 2))
+        try {
+            assertTrue(runCatching { details.gateway.readObjectInfo(foreign) }.isFailure)
+        } finally { details.release() }
+    }
+
     private fun activeSession(
         identity: CameraSessionIdentity,
         port: VendorWifiMediaPort,

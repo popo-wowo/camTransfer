@@ -287,7 +287,6 @@ class BrowseViewModelSnapshotTest {
             RecordingGalleryIntents(),
         )
         val revised = requireNotNull(presentation.catalog).copy(
-            identity = presentation.catalog.identity.copy(snapshotID = UUID.randomUUID()),
             media = listOf(media.copy(metadataResolved = true)),
             metadataRevision = 1,
         )
@@ -367,6 +366,46 @@ class BrowseViewModelSnapshotTest {
             exitFailure?.let { throw it }
             return exitAccepted
         }
+    }
+
+    @Test
+    fun unsignedHandleSurvivesViewportAndPreviewProjection() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        val viewModel = BrowseViewModel()
+        val intents = RecordingGalleryIntents()
+        val handle = 0xf1234567L
+        val media = item.copy(locator = item.locator.copy(objectHandle = handle))
+        viewModel.attach(presentation.copy(catalog = presentation.catalog!!.copy(media = listOf(media))), intents)
+        viewModel.loadVisibleThumbnails(listOf(handle.toInt()))
+        viewModel.loadPreviewImage(viewModel.files.value.single())
+        advanceUntilIdle()
+        assertEquals(listOf(handle), intents.viewportHandles)
+        assertEquals(listOf(handle), intents.hdHandles)
+        viewModel.prioritizeHighDefinitionPreviewVisibleHandles(listOf(handle.toInt()))
+        advanceUntilIdle()
+        assertEquals(listOf(handle), intents.hdHandles)
+    }
+
+    @Test
+    fun catalogReplacementDropsPriorSelectionsAndFencedThumbnails() = runTest(dispatcher) {
+        val (presentation, item) = presentation()
+        val viewModel = BrowseViewModel()
+        val catalog = requireNotNull(presentation.catalog)
+        val identity = catalog.identity
+        val session = CameraSessionIdentity(identity.sessionID, identity.cameraID, CameraTransportKind.WIFI_PTP, 1)
+        val old = presentation.copy(thumbnails = CameraGalleryThumbnailPipelineState(
+            fence = com.camtransfer.gallery.CameraGalleryThumbnailFence(session, identity),
+            cache = mapOf(1L to byteArrayOf(9)),
+        ))
+        viewModel.attach(old, RecordingGalleryIntents())
+        viewModel.toggleSelection(1)
+        val replacement = catalog.copy(
+            identity = identity.copy(snapshotID = UUID.randomUUID(), catalogGeneration = 2),
+            media = listOf(item.copy(locator = item.locator.copy(storageID = 2))),
+        )
+        viewModel.attach(old.copy(catalog = replacement), RecordingGalleryIntents())
+        assertTrue(viewModel.selectedHandles.value.isEmpty())
+        assertTrue(viewModel.cachedThumbnails().isEmpty())
     }
 
     private fun presentation(): Pair<CameraGalleryPresentation, CameraMediaReference> {

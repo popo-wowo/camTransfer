@@ -69,11 +69,19 @@ class BrowseViewModel : ViewModel() {
             reset()
             return
         }
-        if (!catalogIdentity.sameCatalogGeneration(catalog.identity)) {
+        if (catalogIdentity != catalog.identity) {
+            selection.clear()
+            projectedThumbnails = null
+            projectedDecodedThumbnails = null
+            projectedHd = null
+            _runtimeDecodedThumbnails.value = emptyMap()
+            _runtimeDecodedPreviews.value = emptyMap()
             thumbnailStore.clear()
             previewStore.clear()
             viewportRevision = 0L
             latestRequestedViewport = null
+        } else if (catalog.metadataRevision < (projectedCatalog?.metadataRevision ?: 0)) {
+            return
         }
         val intentsChanged = galleryIntents !== intents
         catalogIdentity = catalog.identity
@@ -84,20 +92,24 @@ class BrowseViewModel : ViewModel() {
             if (browseMode.state.value.mode == GalleryBrowseMode.HD_PREVIEW) syncHighDefinitionSession()
         }
         _isLoading.value = false
-        if (projectedThumbnails !== presentation.thumbnails.cache) {
-            thumbnailStore.replaceSnapshot(presentation.thumbnails.cache.mapKeys { it.key.toInt() })
-            projectedThumbnails = presentation.thumbnails.cache
+        val thumbnails = presentation.thumbnails
+        if (thumbnails.fence == null || thumbnails.fence.catalog == catalog.identity) {
+            if (projectedThumbnails !== thumbnails.cache) {
+                thumbnailStore.replaceSnapshot(thumbnails.cache.mapKeys { it.key.toInt() })
+                projectedThumbnails = thumbnails.cache
+            }
+            if (projectedDecodedThumbnails !== thumbnails.decodedCache) {
+                _runtimeDecodedThumbnails.value = thumbnails.decodedCache.mapNotNull { (handle, decoded) ->
+                    decoded.bitmapOrNull()?.let { handle.toInt() to it }
+                }.toMap()
+                projectedDecodedThumbnails = thumbnails.decodedCache
+            }
+            thumbnails.terminalFailure?.cause?.message?.let { _error.value = it }
         }
-        if (projectedDecodedThumbnails !== presentation.thumbnails.decodedCache) {
-            _runtimeDecodedThumbnails.value = presentation.thumbnails.decodedCache.mapNotNull { (handle, decoded) ->
-                decoded.bitmapOrNull()?.let { handle.toInt() to it }
-            }.toMap()
-            projectedDecodedThumbnails = presentation.thumbnails.decodedCache
-        }
-        presentation.thumbnails.terminalFailure?.cause?.message?.let { _error.value = it }
-        if (projectedHd !== presentation.hd) {
-            projectedHd = presentation.hd
-            val entries = presentation.hd?.entries.orEmpty()
+        val hd = presentation.hd?.takeIf { it.catalogIdentity == catalog.identity }
+        if (projectedHd !== hd) {
+            projectedHd = hd
+            val entries = hd?.entries.orEmpty()
             _runtimeDecodedPreviews.value = entries.mapNotNull { (handle, loadState) ->
                 (loadState as? CameraGalleryHDPreviewLoadState.Loaded)
                     ?.decoded
@@ -111,7 +123,7 @@ class BrowseViewModel : ViewModel() {
                 loading = entries.filterValues { it == CameraGalleryHDPreviewLoadState.Loading }.keys.map { it.toInt() }.toSet(),
                 failed = entries.filterValues { it is CameraGalleryHDPreviewLoadState.Failed }.keys.map { it.toInt() }.toSet(),
             )
-            presentation.hd?.terminalFailure?.message?.let { _error.value = it }
+            hd?.terminalFailure?.message?.let { _error.value = it }
         }
         if (intentsChanged && intents != null && presentation.mode == com.camtransfer.gallery.CameraGalleryMode.THUMBNAILS) {
             latestRequestedViewport?.let(::loadVisibleThumbnails)
@@ -129,13 +141,13 @@ class BrowseViewModel : ViewModel() {
         val current = galleryIntents ?: return
         val nextRevision = ++viewportRevision
         viewModelScope.launch {
-            runCatching { current.submitViewport(handles.distinct().map(Int::toLong), nextRevision) }
+            runCatching { current.submitViewport(handles.distinct().map(Integer::toUnsignedLong), nextRevision) }
                 .onSuccess { accepted ->
                     if (!accepted && nextRevision == viewportRevision && galleryIntents === current) {
                         _error.value = "Gallery viewport request was rejected"
                     }
                 }
-                .onFailure { _error.value = it.message }
+                .onFailure { if (galleryIntents === current && nextRevision == viewportRevision) _error.value = it.message }
         }
     }
 
@@ -143,22 +155,24 @@ class BrowseViewModel : ViewModel() {
 
     fun loadPreviewImage(file: CameraFile, displayedFiles: List<CameraFile> = _files.value) {
         val current = galleryIntents ?: return
-        if (mediaByHandle[file.info.handle] == null) return
+        val item = mediaByHandle[file.info.handle] ?: return
+        if (item.locator.storageID != Integer.toUnsignedLong(file.info.storageId)) return
         val index = displayedFiles.indexOfFirst { it.info.handle == file.info.handle }
         if (index < 0) return
         val neighbors = displayedFiles.subList((index - 1).coerceAtLeast(0), (index + 2).coerceAtMost(displayedFiles.size))
-            .map { it.info.handle.toLong() }
+            .map { Integer.toUnsignedLong(it.info.handle) }
         previewStore.markLoading(file.info.handle)
         viewModelScope.launch {
-            runCatching { current.activateHd(file.info.handle.toLong(), CameraGalleryHDPreviewMode.FULLSCREEN, neighbors) }
+            runCatching { current.activateHd(Integer.toUnsignedLong(file.info.handle), CameraGalleryHDPreviewMode.FULLSCREEN, neighbors) }
                 .onSuccess { accepted ->
-                    if (!accepted) {
+                    if (!accepted && galleryIntents === current) {
                         previewStore.clearLoading(file.info.handle)
                         previewStore.markFailed(file.info.handle)
                         _error.value = "HD preview request was rejected"
                     }
                 }
                 .onFailure {
+                    if (galleryIntents !== current) return@onFailure
                     previewStore.clearLoading(file.info.handle)
                     previewStore.markFailed(file.info.handle)
                     _error.value = it.message
@@ -228,13 +242,13 @@ class BrowseViewModel : ViewModel() {
         val visible = handles.distinct().filter { it in mediaByHandle }
         if (visible.isEmpty()) return
         viewModelScope.launch {
-            runCatching { current.submitHdViewport(visible.map(Int::toLong)) }
+            runCatching { current.submitHdViewport(visible.map(Integer::toUnsignedLong)) }
                 .onSuccess { accepted ->
-                    if (!accepted) {
+                    if (!accepted && galleryIntents === current) {
                         visible.forEach { previewStore.clearLoading(it); previewStore.markFailed(it) }
                     }
                 }
-                .onFailure { visible.forEach(previewStore::markFailed) }
+                .onFailure { if (galleryIntents === current) visible.forEach(previewStore::markFailed) }
         }
     }
 
@@ -292,11 +306,4 @@ class BrowseViewModel : ViewModel() {
         captureDate = identity.captureDate,
         orientation = displayMetadata.orientation,
     )
-
-    private fun com.camtransfer.runtime.CameraCatalogIdentity?.sameCatalogGeneration(
-        other: com.camtransfer.runtime.CameraCatalogIdentity,
-    ): Boolean = this != null &&
-        cameraID == other.cameraID &&
-        sessionID == other.sessionID &&
-        catalogGeneration == other.catalogGeneration
 }
