@@ -54,13 +54,15 @@ class PtpDownloadTest {
     @Test
     fun cancellationIsNotRetriedWithSmallerRequest() = runBlocking {
         var interruptions = 0
-        val session = session(info(jpeg.size), emptyList(), interrupted = {
+        var resetRead = false
+        val session = session(info(jpeg.size), emptyList(), reset = { resetRead = true }, interrupted = {
             interruptions++
             throw CancellationException("interrupted")
         })
         val error = runCatching { session.getObject(9) }.exceptionOrNull()
         assertTrue(error is CancellationException)
         assertEquals(1, interruptions)
+        assertTrue(resetRead)
     }
 
     private suspend fun session(
@@ -68,6 +70,7 @@ class PtpDownloadTest {
         chunks: List<ByteArray>,
         compressed: Boolean = false,
         interrupted: (() -> Unit)? = null,
+        reset: () -> Unit = {},
     ): PtpCommands {
         val stream = ByteArrayOutputStream()
         var tid = 0
@@ -80,10 +83,19 @@ class PtpDownloadTest {
         repeat(if (compressed) 2 else 1) { reply(PtpOpCode.SET_DEVICE_PROP_VALUE) }
         reply(PtpOpCode.GET_OBJECT_INFO, info, if (info == null) PtpResponseCode.OPERATION_NOT_SUPPORTED else PtpResponseCode.OK)
         chunks.forEach { reply(PtpOpCode.GET_PARTIAL_OBJECT, it) }
-        if (interrupted == null) reply(PtpOpCode.SET_DEVICE_PROP_VALUE)
+        val beforeReset = stream.size()
+        if (interrupted != null) tid++ // interrupted partial read consumed its TID
+        reply(PtpOpCode.SET_DEVICE_PROP_VALUE)
         val socket = FakeSocket(object : ByteArrayInputStream(stream.toByteArray()) {
+            private var didInterrupt = false
             override fun read(bytes: ByteArray, off: Int, len: Int): Int {
-                if (available() == 0) interrupted?.invoke()
+                if (pos == beforeReset && interrupted != null) {
+                    if (!didInterrupt) {
+                        didInterrupt = true
+                        interrupted()
+                    }
+                    reset()
+                }
                 return super.read(bytes, off, len)
             }
         })

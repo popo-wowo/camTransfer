@@ -15,6 +15,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 
 private const val TAG = "PtpCommands"
@@ -376,14 +378,16 @@ class PtpCommands(
             }
             val prepareProperties = CameraVendorDownloadModePolicy.prepareProperties(downloadMode, objectInfo)
             prepareProperties.forEach { prepareProperty ->
-                val response = setDeviceProperty(prepareProperty)
+                currentCoroutineContext().ensureActive()
+                // Finish the accepted transaction and register cleanup before observing cancellation.
+                val response = withContext(NonCancellable) { setDeviceProperty(prepareProperty) }
+                CameraVendorDownloadModePolicy.resetProperty(prepareProperty)?.let(resetProperties::add)
                 val message = "Download mode prepare handle=$handle mode=${downloadMode.name.lowercase()} " +
                     "format=${objectInfo?.formatLabel ?: "unknown"} " +
                     "prop=0x${prepareProperty.code.toString(16)} value=${prepareProperty.value} " +
                     "width=${prepareProperty.width.name.lowercase()} response=0x${response.responseCode.toString(16)}"
                 Log.d(TAG, message)
                 diagnostic(message)
-                CameraVendorDownloadModePolicy.resetProperty(prepareProperty)?.let(resetProperties::add)
             }
             // ObjectCompressedSize describes the selected rendition only after mode selection.
             val rawInfo = connection.sendCommandGetData(PtpOpCode.GET_OBJECT_INFO, listOf(handle))
@@ -402,11 +406,13 @@ class PtpCommands(
             }
             return readObjectByPartialObjectsToStream(freshInfo, size, output)
         } catch (error: Throwable) {
-            canReset = error !is CancellationException && error !is PtpTransactionMismatchException &&
+            canReset = error !is PtpTransactionMismatchException &&
                 !CameraMediaTransportFailurePolicy.isFatal(error)
             throw error
         } finally {
-            if (canReset) resetProperties.asReversed().forEach { setDeviceProperty(it) }
+            if (canReset && resetProperties.isNotEmpty()) withContext(NonCancellable) {
+                resetProperties.asReversed().forEach { setDeviceProperty(it) }
+            }
         }
     }
 
