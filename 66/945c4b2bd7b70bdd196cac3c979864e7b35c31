@@ -1,0 +1,24 @@
+docs/superpowers/plans/2026-12-23-android-runtime-migration.md
+  d334a57e5c9ea1f9 27-30,149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "66945c4b2bd7b70bdd196cac3c979864e7b35c31",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 5,
+      "total_deletions": 5,
+      "accepted_lines": 5406,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/8505aa373207e3113c31d526958f1bc58bc8c9f1e91c9c15f4360ab26f0031be"
+    }
+  }
+}
