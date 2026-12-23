@@ -73,7 +73,7 @@ interface DownloadSink {
     val sinkType: DownloadSinkType
     suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation
     suspend fun resumeLocal(intent: DownloadSinkIntent, stagingDescriptor: String, providerUri: String?): DownloadAllocation? = null
-    suspend fun cleanupVerified(stagingDescriptor: String?) = Unit
+    suspend fun cleanupVerified(intent: DownloadSinkIntent, stagingDescriptor: String?) = Unit
     suspend fun reconcile(
         intent: DownloadSinkIntent,
         persistedPhase: DownloadCommitJournalPhase,
@@ -82,9 +82,9 @@ interface DownloadSink {
     ): DownloadReconciliation
 
     suspend fun discard(
-        externalAllocationKey: String,
+        intent: DownloadSinkIntent,
         stagingDescriptor: String?,
-        finalUri: String?,
+        providerUri: String?,
     ) = Unit
 }
 
@@ -171,11 +171,14 @@ open class ProviderBackedDownloadSink(
     }
 
     override suspend fun discard(
-        externalAllocationKey: String,
+        intent: DownloadSinkIntent,
         stagingDescriptor: String?,
-        finalUri: String?,
+        providerUri: String?,
     ) {
-        val objectRef = provider.find(externalAllocationKey, stagingDescriptor) ?: return
-        if (!objectRef.committed) provider.delete(objectRef)
+        if (stagingDescriptor == null) return
+        val objectRef = provider.find(intent.externalAllocationKey, stagingDescriptor) ?: return
+        if (!objectRef.committed && objectRef.allocationKey == intent.externalAllocationKey &&
+            objectRef.stagingDescriptor == stagingDescriptor && objectRef.finalDisplayName == intent.displayName
+        ) provider.delete(objectRef)
     }
 }

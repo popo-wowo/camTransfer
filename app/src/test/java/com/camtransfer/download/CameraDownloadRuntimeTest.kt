@@ -12,6 +12,8 @@ import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.DownloadMediaGateway
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.persistence.DownloadCommitJournalRecord
+import com.camtransfer.persistence.DownloadItemJournalRecord
 import com.camtransfer.persistence.DownloadBatchJournalRecord
 import com.camtransfer.persistence.DownloadBatchJournalState
 import com.camtransfer.persistence.DownloadItemJournalState
@@ -490,23 +492,19 @@ class CameraDownloadRuntimeTest {
         )
         val batchID = UUID.randomUUID()
         val runtime = CameraDownloadRuntime(journal, clock = { 100L })
-        runtime.execute(
-            gateway = RecordingDownloadGateway(originalIdentity, mutableListOf()),
-            request = DownloadBatchRequest(
-                batchID = batchID,
-                origin = DownloadBatchOrigin.GALLERY_MANUAL,
-                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
-                entitlementLeaseID = "lease",
-                items = listOf(DownloadItemRequest(original, DownloadTransferMode.ORIGINAL)),
+        val stableKey = requireNotNull(DownloadRecoveryPolicy.stableMediaKey(original.identity))
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID, originalIdentity.cameraID, DownloadBatchOrigin.GALLERY_MANUAL.name,
+                completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY.name,
+                entitlementLeaseID = "lease", state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0, createdAtEpochMillis = 1, updatedAtEpochMillis = 1,
             ),
-            sink = RecordingDownloadSink(mutableListOf()),
-        )
-        val completed = requireNotNull(journal.downloadBatch(batchID))
-        journal.compareAndSetDownloadBatchState(
-            batchID,
-            completed.stateVersion,
-            com.camtransfer.persistence.DownloadBatchJournalState.FAILED_RECOVERABLE,
-            200,
+            listOf(DownloadItemJournalRecord(
+                UUID.randomUUID(), batchID, 0, stableKey, stableKey, original.identity.strength.name,
+                state = DownloadItemJournalState.FAILED_RECOVERABLE, stateVersion = 0,
+                bytesTransferred = 0, expectedBytes = original.identity.size, updatedAtEpochMillis = 1,
+            )),
         )
 
         val result = runCatching {
@@ -547,10 +545,15 @@ class CameraDownloadRuntimeTest {
                 updatedAtEpochMillis = 1,
             ),
             listOf(
+                DownloadItemJournalRecord(
+                    UUID.randomUUID(), batchID, 0, "previously-saved", null, "SESSION_ONLY",
+                    state = DownloadItemJournalState.COMPLETED, stateVersion = 0,
+                    bytesTransferred = 3, expectedBytes = 3, updatedAtEpochMillis = 1,
+                ),
                 com.camtransfer.persistence.DownloadItemJournalRecord(
                     itemID = UUID.randomUUID(),
                     batchID = batchID,
-                    ordinal = 0,
+                    ordinal = 1,
                     batchMediaKey = stableKey,
                     stableMediaKey = stableKey,
                     identityStrength = oldMedia.identity.strength.name,
@@ -584,6 +587,9 @@ class CameraDownloadRuntimeTest {
         )
 
         assertEquals(DownloadAttemptKind.RECOVERY.name, journal.downloadBatch(batchID)?.attemptKind)
+        assertEquals(listOf(DownloadItemJournalState.COMPLETED, DownloadItemJournalState.COMPLETED),
+            journal.downloadItems(batchID).map { it.state })
+        assertNull(journal.downloadCommit(journal.downloadItems(batchID).first().itemID))
     }
 
     @Test
@@ -634,6 +640,65 @@ class CameraDownloadRuntimeTest {
                 transportHealthy = false,
             ),
         )
+    }
+
+    @Test
+    fun discardRequiresTheCurrentBatchAndOnlyCleansItsOwnUnpublishedAllocations() = runBlocking {
+        val batchID = UUID.randomUUID()
+        val other = UUID.randomUUID()
+        val records = (0..4).map { ordinal ->
+            DownloadItemJournalRecord(
+                UUID.randomUUID(), batchID, ordinal, "media-$ordinal", null, "SESSION_ONLY",
+                state = if (ordinal == 1) DownloadItemJournalState.COMPLETED else DownloadItemJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0, bytesTransferred = 3, expectedBytes = 3, updatedAtEpochMillis = 1,
+            )
+        }
+        journal.createDownloadBatch(
+            DownloadBatchJournalRecord(
+                batchID, "camera", "GALLERY_MANUAL", completionPolicy = "KEEP_SESSION_AND_RETURN_GALLERY",
+                entitlementLeaseID = "lease", state = DownloadBatchJournalState.FAILED_RECOVERABLE,
+                stateVersion = 0, createdAtEpochMillis = 1, updatedAtEpochMillis = 1,
+            ),
+            records,
+        )
+        records.forEach { record ->
+            val index = record.ordinal
+            journal.persistDownloadCommit(DownloadCommitJournalRecord(
+                itemID = record.itemID,
+                externalAllocationKey = if (index == 2) "$other:2" else "$batchID:$index",
+                sinkType = DownloadSinkType.MEDIA_STORE.name,
+                targetDescriptor = "Pictures/CamTransfer/$index.JPG",
+                appStagingPath = "/staging/$index",
+                providerUri = "content://media/$index",
+                finalUri = if (index == 4) "content://media/4" else null,
+                commitStage = DownloadCommitJournalPhase.INTENT_PERSISTED,
+                phaseVersion = 0, verifiedSize = 3, verifiedHash = null,
+            ))
+            val end = if (index == 3) DownloadCommitJournalPhase.COMMIT_PUBLISHED
+                else DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED
+            for (phase in DownloadCommitJournalPhase.entries.drop(1).take(end.ordinal)) {
+                assertTrue(journal.compareAndSetDownloadCommitPhase(
+                    record.itemID, phase.ordinal - 1L, phase, "/staging/$index",
+                    "content://media/$index", if (index == 4) "content://media/4" else null, 3, null,
+                ))
+            }
+        }
+        val cleaned = mutableListOf<Int>()
+        val sink = object : DownloadSink by RecordingDownloadSink(mutableListOf()) {
+            override suspend fun discard(intent: DownloadSinkIntent, stagingDescriptor: String?, providerUri: String?) {
+                assertNull(journal.downloadBatch(batchID))
+                cleaned += intent.ordinal
+                throw SecurityException("provider permission revoked")
+            }
+        }
+        val runtime = CameraDownloadRuntime(journal)
+        assertFalse(runtime.discard(other, sink))
+        assertTrue(cleaned.isEmpty())
+        assertTrue(runtime.discard(batchID, sink))
+        assertNull(journal.findRecoverableBatch())
+        assertEquals(listOf(0), cleaned)
+        assertFalse(runtime.discard(batchID, sink))
+        assertEquals(listOf(0), cleaned)
     }
 
     @Test

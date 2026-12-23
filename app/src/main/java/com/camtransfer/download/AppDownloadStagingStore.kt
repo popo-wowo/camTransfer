@@ -13,6 +13,14 @@ internal class AppDownloadStagingStore(context: Context) {
         return File(root, "$safeKey-$safeName.staging")
     }
 
+    fun ownedFile(intent: DownloadSinkIntent, descriptor: String?): File? {
+        if (descriptor == null) return null
+        val expected = fileFor(intent.externalAllocationKey, intent.displayName)
+        return expected.takeIf {
+            it.path == descriptor && it.canonicalFile == File(root.canonicalFile, it.name)
+        }
+    }
+
     companion object {
         const val DIRECTORY_NAME = "camera-download-staging"
         private val UNSAFE_FILE_CHARS = Regex("[^A-Za-z0-9._-]")

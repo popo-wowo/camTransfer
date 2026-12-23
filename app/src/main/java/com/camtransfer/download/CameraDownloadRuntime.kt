@@ -92,7 +92,7 @@ class CameraDownloadRuntime(
                 when (val result = sink.reconcile(intent, commit.commitStage, commit.appStagingPath, commit.providerUri ?: commit.finalUri)) {
                     is DownloadReconciliation.AlreadyCommitted -> {
                         completeReconciledItem(batch.cameraID, record, commit, result.finalUri, intent)
-                        sink.cleanupVerified(commit.appStagingPath)
+                        sink.cleanupVerified(intent, commit.appStagingPath)
                     }
                     is DownloadReconciliation.ResumeLocal -> {
                         val allocation = requireNotNull(sink.resumeLocal(intent, result.stagingDescriptor, result.providerUri))
@@ -224,7 +224,8 @@ class CameraDownloadRuntime(
                     require(batch.completionPolicy == submission.completionPolicy.name) {
                         "recovery completion policy does not match persisted batch"
                     }
-                    val mediaByStableKey = journal.downloadItems(batchID).associate { record ->
+                    val pending = journal.downloadItems(batchID).filter { it.state != DownloadItemJournalState.COMPLETED }
+                    val mediaByStableKey = pending.associate { record ->
                         val stableKey = requireNotNull(record.stableMediaKey) {
                             "session-only media cannot be recovered automatically"
                         }
@@ -328,7 +329,7 @@ class CameraDownloadRuntime(
         check(requireNotNull(journal.downloadBatch(batch.batchID)).state !in TERMINAL_BATCH_STATES) {
             "A terminal download batch cannot be resumed"
         }
-        val records = journal.downloadItems(batch.batchID)
+        val records = journal.downloadItems(batch.batchID).filter { it.state != DownloadItemJournalState.COMPLETED }
         require(records.isNotEmpty()) { "recoverable batch has no items" }
         val requests = try {
             records.map { record ->
@@ -395,12 +396,38 @@ class CameraDownloadRuntime(
     }
 
     suspend fun discard(batchID: UUID, sink: DownloadSink): Boolean = executionMutex.withLock {
-        journal.downloadItems(batchID).forEach { item ->
-            journal.downloadCommit(item.itemID)?.let { commit ->
-                sink.discard(commit.externalAllocationKey, commit.appStagingPath, commit.providerUri ?: commit.finalUri)
+        if (journal.findRecoverableBatch()?.batchID != batchID) return@withLock false
+        val cleanup = journal.downloadItems(batchID).mapNotNull { item ->
+            if (item.batchID != batchID || item.state in TERMINAL_ITEM_STATES) return@mapNotNull null
+            val commit = journal.downloadCommit(item.itemID) ?: return@mapNotNull null
+            if (commit.itemID != item.itemID || commit.sinkType != sink.sinkType.name ||
+                commit.externalAllocationKey != "$batchID:${item.ordinal}" ||
+                commit.commitStage >= DownloadCommitJournalPhase.COMMIT_PUBLISHED || commit.finalUri != null
+            ) return@mapNotNull null
+            val name = commit.targetDescriptor.substringAfterLast('/')
+            val intent = DownloadSinkIntent(
+                item.itemID, item.ordinal, commit.externalAllocationKey, name,
+                MediaStoreCollectionPolicy.inferredMimeType(name), commit.targetDescriptor.substringBeforeLast('/', ""),
+            )
+            intent to commit
+        }
+        // The journal is authoritative. A stale confirmation must not delete any file.
+        if (!journal.discardRecoverableBatch(batchID)) return@withLock false
+        if (_progress.value?.batchID == batchID) {
+            _progress.value = null
+            _state.value = DownloadRuntimeState.Idle
+        }
+        stopRequests.remove(batchID)
+        cleanup.forEach { (intent, commit) ->
+            try {
+                sink.discard(intent, commit.appStagingPath, commit.providerUri)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Losing provider access cannot turn an explicitly discarded task back into a blocker.
             }
         }
-        journal.discardRecoverableBatch(batchID)
+        true
     }
 
     private suspend fun runBatch(
@@ -463,7 +490,7 @@ class CameraDownloadRuntime(
             ) {
                 is DownloadReconciliation.AlreadyCommitted -> {
                     completeReconciledItem(gateway.identity.cameraID, record, existingCommit, reconciliation.finalUri, recoveryIntent)
-                    sink.cleanupVerified(existingCommit.appStagingPath)
+                    sink.cleanupVerified(recoveryIntent, existingCommit.appStagingPath)
                     return
                 }
                 is DownloadReconciliation.ResumeLocal -> {
@@ -478,11 +505,11 @@ class CameraDownloadRuntime(
                 DownloadReconciliation.Allocate,
                 is DownloadReconciliation.Adopt,
                 -> {
-                    sink.discard(
-                        existingCommit.externalAllocationKey,
-                        existingCommit.appStagingPath,
-                        existingCommit.providerUri ?: existingCommit.finalUri,
-                    )
+                    check(existingCommit.externalAllocationKey == intent.externalAllocationKey &&
+                        existingCommit.sinkType == sink.sinkType.name && existingCommit.finalUri == null &&
+                        existingCommit.commitStage < DownloadCommitJournalPhase.COMMIT_PUBLISHED
+                    ) { "Unverified download allocation cannot be replaced" }
+                    sink.discard(intent, existingCommit.appStagingPath, existingCommit.providerUri)
                     check(journal.deleteDownloadCommit(record.itemID))
                 }
             }

@@ -2,6 +2,7 @@ package com.camtransfer.download
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.MimeTypeMap
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.camtransfer.media.CameraDownloadSink
@@ -40,6 +41,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class MediaStoreDownloadSinkTest {
@@ -431,6 +433,142 @@ class MediaStoreDownloadSinkTest {
     }
 
     @Test
+    fun pendingOwnershipIsCheckedAtRecoveryAndAgainBeforeOpeningTheTruncatingStream() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val sink = sink(provider)
+        val request = intent()
+        val allocation = sink.acquire(request)
+        allocation.withOutputStream { it.write(BYTES) }
+        val verified = request.copy(verifiedHash = allocation.verifyStaging(3))
+        val uri = allocation.prepareProvider()
+        val row = requireNotNull(provider.pendingRow)
+        val path = allocation.stagingDescriptor
+        val phase = DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED
+        assertEquals(DownloadReconciliation.ResumeLocal(path, uri), sink.reconcile(verified, phase, path, uri))
+        val resumed = sink.resumeLocal(verified, path, uri)
+        val existing = byteArrayOf(9, 8, 7)
+        provider.output.write(existing)
+        for (invalid in listOf(
+            null,
+            row.copy(ownedByApp = false),
+            row.copy(pending = false),
+            row.copy(displayName = row.displayName + "-other"),
+            row.copy(displayName = ".camtransfer-batch-a-0-unrelated.RAF.part"),
+            row.copy(uri = Uri.parse("$uri-other")),
+        )) {
+            provider.pendingRow = invalid
+            assertTrue(runCatching { sink.reconcile(verified, phase, path, uri) }.isFailure)
+            assertTrue(runCatching { resumed.copyToProvider() }.isFailure)
+        }
+        val foreignUri = "content://media/external_primary/video/media/1"
+        provider.pendingRow = row.copy(uri = Uri.parse(foreignUri))
+        assertTrue(runCatching { sink.resumeLocal(verified, path, foreignUri).copyToProvider() }.isFailure)
+        assertEquals(0, provider.openCount)
+        assertEquals(0, provider.publishCount)
+        assertEquals(1, provider.insertCount)
+        assertEquals(existing.toList(), provider.output.toByteArray().toList())
+    }
+
+    @Test
+    fun publicationRequiresTheSameOwnedPendingRowAsTheVerifiedCopy() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val allocation = preparedAllocation(provider)
+        val row = requireNotNull(provider.pendingRow)
+        for (invalid in listOf(
+            row.copy(ownedByApp = false), row.copy(pending = false), row.copy(displayName = "other"),
+        )) {
+            provider.pendingRow = invalid
+            val error = runCatching { allocation.publishAndReadback(3) }.exceptionOrNull()
+            assertTrue(error is DownloadCommitException && error.providerUpdateCount == 0)
+        }
+        assertEquals(0, provider.publishCount)
+        assertTrue(File(allocation.stagingDescriptor).exists())
+    }
+
+    @Test
+    fun pendingNameUsesSafeCharactersAndOnlyAcceptsKnownProviderExtensionsOrExactLegacyNames() = runBlocking {
+        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("raf", "image/x-fuji-raf")
+        val request = intent().copy(externalAllocationKey = "${UUID.randomUUID()}:0")
+        val name = MediaStorePending.name(request)
+        assertTrue(name.matches(Regex("[A-Za-z0-9-]+")))
+        val legacy = ".camtransfer-${request.externalAllocationKey}-${request.displayName}.part"
+        for (pendingName in listOf("$name.raf", legacy)) {
+            val provider = FakeMediaStoreProvider()
+            val sink = sink(provider)
+            val allocation = sink.acquire(request)
+            allocation.withOutputStream { it.write(BYTES) }
+            val verified = request.copy(verifiedHash = allocation.verifyStaging(3))
+            val uri = allocation.prepareProvider()
+            provider.pendingRow = requireNotNull(provider.pendingRow).copy(displayName = pendingName)
+            val path = allocation.stagingDescriptor
+            assertEquals(
+                DownloadReconciliation.ResumeLocal(path, uri),
+                sink.reconcile(verified, DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, path, uri),
+            )
+            assertEquals(uri, sink.resumeLocal(verified, path, uri).commit(3).finalUri)
+            assertEquals(1, provider.insertCount)
+        }
+    }
+
+    @Test
+    fun legacyPublishedRowWithoutDigestCannotCountAsVerifiedOrBeRemoved() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val telemetry = RecordingCameraRuntimeTelemetrySink()
+        val sink = sink(provider, telemetry)
+        val request = intent(withTelemetry = true)
+        val allocation = sink.acquire(request)
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.commit(3)
+        val verifiedBefore = telemetry.events(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED).size
+        for (hash in listOf(null, "")) {
+            val failure = runCatching {
+                sink.reconcile(request.copy(verifiedHash = hash), DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+                    allocation.stagingDescriptor, PROVIDER_URI)
+            }.exceptionOrNull()
+            assertTrue(failure is java.io.IOException)
+        }
+        assertEquals(verifiedBefore, telemetry.events(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED).size)
+        assertTrue(File(allocation.stagingDescriptor).isFile)
+        sink.discard(request, allocation.stagingDescriptor, PROVIDER_URI)
+        assertFalse(provider.deleted)
+        assertEquals(BYTES.toList(), provider.output.toByteArray().toList())
+        assertEquals(1, provider.insertCount)
+        assertEquals(1, provider.publishCount)
+    }
+
+    @Test
+    fun discardCannotFollowAnUnrelatedPathOrGuessAnUnrecordedProviderUri() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val sink = sink(provider)
+        val owned = intent()
+        val other = owned.copy(externalAllocationKey = "batch-b-0")
+        val first = sink.acquire(owned)
+        val second = sink.acquire(other)
+        first.withOutputStream { it.write(BYTES) }
+        second.withOutputStream { it.write(BYTES) }
+        val uri = first.prepareProvider()
+        val foreign = File(context.filesDir, "unrelated.staging").apply { writeBytes(BYTES) }
+        try {
+            sink.discard(owned, foreign.path, uri)
+            sink.discard(owned, second.stagingDescriptor, uri)
+            sink.cleanupVerified(owned, second.stagingDescriptor)
+            assertTrue(foreign.isFile)
+            assertTrue(File(second.stagingDescriptor).isFile)
+            assertFalse(provider.deleted)
+            sink.discard(other, second.stagingDescriptor, uri)
+            assertFalse(provider.deleted)
+            sink.discard(owned, first.stagingDescriptor, null)
+            assertFalse(provider.deleted)
+            assertFalse(File(first.stagingDescriptor).exists())
+            sink.discard(owned, first.stagingDescriptor, uri)
+            assertTrue(provider.deleted)
+            assertEquals(1, provider.deleteCount)
+        } finally {
+            foreign.delete()
+        }
+    }
+
+    @Test
     fun restartChecksBothPrivateAndPublishedContentAgainstVerifiedHash() = runBlocking {
         val provider = FakeMediaStoreProvider()
         val sink = sink(provider)
@@ -531,6 +669,8 @@ class MediaStoreDownloadSinkTest {
     ) : MediaStoreProvider {
         val output = ByteArrayOutputStream()
         var insertedUri: String? = null
+        var pendingRow: MediaStoreRow? = null
+        var openCount = 0
         var insertCount = 0
         var publishCount = 0
         var pending = false
@@ -541,17 +681,22 @@ class MediaStoreDownloadSinkTest {
             insertFailure?.let { throw it }
             insertCount++
             insertedUri = PROVIDER_URI
+            pendingRow = MediaStoreRow(
+                Uri.parse(PROVIDER_URI), MediaStorePending.name(intent), intent.mimeType, true, 0, ownedByApp = true,
+            )
             pending = true
             return Uri.parse(PROVIDER_URI)
         }
-        override fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow? {
+        override fun find(uri: String): MediaStoreRow? {
             findFailure?.let { throw it }
-            return descriptor?.let { readback.copy(uri = Uri.parse(it), pending = pending) }
+            return if (pending) pendingRow else readback
         }
-        override fun findUri(key: String): String? = insertedUri
         override fun openInput(uri: String) = output.toByteArray().inputStream()
         override fun openOutput(uri: String): OutputStream = object : OutputStream() {
-            init { output.reset() }
+            init {
+                openCount++
+                output.reset()
+            }
             override fun write(b: Int) {
                 copyFailure?.let { throw it }
                 firstProviderWrite?.complete(Unit)
@@ -565,7 +710,11 @@ class MediaStoreDownloadSinkTest {
                 output.write(b, off, len)
             }
         }
-        override fun publish(uri: String, displayName: String): Int {
+        override fun publish(uri: String, displayName: String, pendingName: String): Int {
+            val row = pendingRow ?: return 0
+            if (!pending || !row.pending || !row.ownedByApp || row.uri.toString() != uri ||
+                row.displayName != pendingName
+            ) return 0
             publishCount++
             publishFailure?.let { throw it }
             pending = false
@@ -577,8 +726,8 @@ class MediaStoreDownloadSinkTest {
             readbackSequence?.removeFirstOrNull()?.let { return it }
             return readback
         }
-        override fun deleteIfPending(uri: String?) {
-            if (uri == null || !pending || deleted) return
+        override fun deleteIfPending(uri: String, intent: DownloadSinkIntent) {
+            if (!pending || deleted || !MediaStorePending.matches(intent, uri, pendingRow)) return
             deleted = true
             pending = false
             deleteCount += 1
@@ -588,6 +737,6 @@ class MediaStoreDownloadSinkTest {
 
     private companion object {
         val BYTES = byteArrayOf(1, 2, 3)
-        const val PROVIDER_URI = "content://media/external/images/media/1"
+        const val PROVIDER_URI = "content://media/external_primary/images/media/1"
     }
 }
