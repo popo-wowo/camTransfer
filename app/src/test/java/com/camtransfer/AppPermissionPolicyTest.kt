@@ -8,6 +8,14 @@ import org.junit.Test
 
 class AppPermissionPolicyTest {
     @Test
+    fun notificationOptOutDoesNotDenyCameraAccess() {
+        val permissions = AppPermissionPolicy.requiredRuntimePermissions(33)
+        assertFalse(Manifest.permission.POST_NOTIFICATIONS in permissions)
+        assertTrue(Manifest.permission.POST_NOTIFICATIONS in AppPermissionPolicy.requestedPermissions(33))
+        assertFalse(Manifest.permission.POST_NOTIFICATIONS in AppPermissionPolicy.requestedPermissions(32))
+    }
+
+    @Test
     fun android12RequestsNearbyBluetoothButNotLocationOrMediaRead() {
         val permissions = AppPermissionPolicy.requiredRuntimePermissions(Build.VERSION_CODES.S)
 

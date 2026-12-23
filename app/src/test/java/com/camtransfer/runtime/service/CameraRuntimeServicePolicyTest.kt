@@ -27,6 +27,25 @@ import java.io.File
 
 class CameraRuntimeServicePolicyTest {
     @Test
+    fun backgroundCannotStartANewServiceButAnExistingOneCanFinishItsGallery() {
+        fun issue(cameraPermission: Boolean, foreground: Boolean, running: Boolean) =
+            CameraRuntimeServiceStartPolicy.accessIssue(
+                CameraRuntimeCommand.LoadGallery("all"), foreground, running, cameraPermission,
+            )
+        assertEquals(CameraRuntimeAccessIssue.CAMERA_PERMISSION, issue(false, true, true))
+        assertEquals(CameraRuntimeAccessIssue.FOREGROUND_DENIED, issue(true, false, false))
+        assertEquals(null, issue(true, false, true))
+        assertEquals(null, issue(true, true, false))
+        listOf(
+            CameraRuntimeCommand.Disconnect("cleanup"),
+            CameraRuntimeCommand.PauseDownload(UUID.randomUUID()),
+            CameraRuntimeCommand.DiscardRecovery(UUID.randomUUID()),
+        ).forEach { command ->
+            assertEquals(null, CameraRuntimeServiceStartPolicy.accessIssue(command, false, false, false))
+        }
+    }
+
+    @Test
     fun connectionPreflightUsesClickedCameraRecordInsteadOfChangedSelection() {
         val service = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
         val cameraService = File("src/main/java/com/camtransfer/service/CameraService.kt").readText()

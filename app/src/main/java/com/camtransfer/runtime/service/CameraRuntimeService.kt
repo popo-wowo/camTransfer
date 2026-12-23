@@ -14,7 +14,9 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import com.camtransfer.AppPermissionPolicy
 import com.camtransfer.R
+import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.download.MediaStoreDownloadSink
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.RoomRuntimeJournal
@@ -39,6 +41,13 @@ import kotlinx.coroutines.runBlocking
 class CameraRuntimeService : LifecycleService() {
     inner class RuntimeBinder : Binder() {
         val runtime: CameraSessionRuntime get() = this@CameraRuntimeService.runtime
+        val isForeground: Boolean get() = foreground
+        fun beginCameraCommand() { pendingCameraCommands++ }
+
+        fun finishCameraCommand() {
+            pendingCameraCommands = (pendingCameraCommands - 1).coerceAtLeast(0)
+            applySnapshot(runtime.snapshot.value)
+        }
     }
 
     private val binder = RuntimeBinder()
@@ -47,6 +56,7 @@ class CameraRuntimeService : LifecycleService() {
     private lateinit var telemetry: CameraRuntimeTelemetrySink
     private var boundClients = 0
     private var foreground = false
+    private var pendingCameraCommands = 0
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -99,6 +109,7 @@ class CameraRuntimeService : LifecycleService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         boundClients = (boundClients - 1).coerceAtLeast(0)
+        if (boundClients == 0) pendingCameraCommands = 0
         applySnapshot(runtime.snapshot.value)
         return true
     }
@@ -111,7 +122,14 @@ class CameraRuntimeService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_ENSURE_CAMERA_FOREGROUND -> showForegroundNotification("正在准备相机会话")
+            ACTION_ENSURE_CAMERA_FOREGROUND -> {
+                val promoted = AppPermissionPolicy.hasCameraAccess(this) &&
+                    (foreground || promoteCameraSession())
+                CameraRuntimeServiceController.acknowledge(intent, promoted)
+                if (!promoted && !foreground) stopSelfResult(startId)
+                // A cancelled or timed-out caller must not leave a delayed start running.
+                if (pendingCameraCommands == 0) applySnapshot(runtime.snapshot.value)
+            }
             ACTION_DISCONNECT -> lifecycleScope.launch {
                 CameraRuntimeServiceDisconnect.execute(
                     runtime = runtime,
@@ -206,50 +224,74 @@ class CameraRuntimeService : LifecycleService() {
 
     private fun applySnapshot(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot) {
         val decision = CameraRuntimeServicePolicy.decide(snapshot, boundClients > 0)
-        if (decision.foregroundRequired) {
-            showForegroundNotification(CameraRuntimeNotificationPolicy.text(snapshot))
-        } else if (foreground) {
+        if (decision.foregroundRequired && foreground) {
+            val text = CameraRuntimeNotificationPolicy.text(snapshot)
+            if (text != notificationText) {
+                try {
+                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+                    notificationText = text
+                } catch (_: SecurityException) {
+                    // Notification visibility is optional. Keep the existing foreground service.
+                }
+            }
+        } else if (foreground && pendingCameraCommands == 0) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             foreground = false
         }
-        if (decision.holdWifiLock || decision.holdWakeLock) acquireLocks() else releaseLocks()
+        if (foreground && (decision.holdWifiLock || decision.holdWakeLock)) acquireLocks() else releaseLocks()
         if (decision.stopSelf) stopSelf()
     }
 
-    private fun showForegroundNotification(text: String) {
+    private var notificationText: String? = null
+
+    private fun promoteCameraSession(): Boolean = try {
         ensureNotificationChannel()
+        val text = "正在准备相机会话"
+        startForeground(NOTIFICATION_ID, notification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        notificationText = text
+        foreground = true
+        true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: IllegalStateException) {
+        false
+    }
+
+    private fun notification(text: String): Notification {
         val disconnectIntent = PendingIntent.getService(
             this,
             0,
             Intent(this, CameraRuntimeService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_camtransfer)
             .setContentTitle("CamTransfer 相机会话")
             .setContentText(text)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "断开", disconnectIntent).build())
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        foreground = true
     }
 
     private fun acquireLocks() {
-        if (wifiLock?.isHeld != true) {
-            wifiLock = (getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "$TAG:wifi")
-                ?.apply { setReferenceCounted(false); acquire() }
-        }
-        if (wakeLock?.isHeld != true) {
-            wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:wake")
-                .apply { setReferenceCounted(false); acquire() }
-        }
+        val acquired = CameraRuntimeServiceCleanup.acquireSessionLocks(
+            acquireWifi = {
+                if (wifiLock?.isHeld != true) {
+                    wifiLock = getSystemService(WifiManager::class.java)
+                        .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "$TAG:wifi")
+                    requireNotNull(wifiLock).apply { setReferenceCounted(false); acquire() }
+                }
+            },
+            acquireWake = {
+                if (wakeLock?.isHeld != true) {
+                    wakeLock = getSystemService(PowerManager::class.java)
+                        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:wake")
+                    requireNotNull(wakeLock).apply { setReferenceCounted(false); acquire() }
+                }
+            },
+            releaseLocks = ::releaseLocks,
+        )
+        if (!acquired) DiagnosticLog.append(this, TAG, "Camera session locks unavailable")
     }
 
     private fun releaseLocks() {
@@ -281,6 +323,19 @@ class CameraRuntimeService : LifecycleService() {
 }
 
 internal object CameraRuntimeServiceCleanup {
+    fun acquireSessionLocks(
+        acquireWifi: () -> Unit,
+        acquireWake: () -> Unit,
+        releaseLocks: () -> Unit,
+    ): Boolean = try {
+        acquireWifi()
+        acquireWake()
+        true
+    } catch (_: RuntimeException) {
+        releaseLocks()
+        false
+    }
+
     fun execute(
         closeRuntime: () -> Unit,
         releaseLocks: () -> Unit,

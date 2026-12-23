@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
+import com.camtransfer.AppPermissionPolicy
+import kotlinx.coroutines.withTimeoutOrNull
 import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandEnvelope
 import com.camtransfer.runtime.CameraRuntimeCommandResult
@@ -32,6 +34,10 @@ class CameraRuntimeClient(
     private val appContext = context.applicationContext
     private val controller = CameraRuntimeServiceController(appContext)
     private val binding = CameraRuntimeServiceBinding(appContext)
+    private val _accessIssue = MutableStateFlow<CameraRuntimeAccessIssue?>(null)
+    val accessIssue = _accessIssue.asStateFlow()
+
+    fun dismissAccessIssue() { _accessIssue.value = null }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _snapshot = MutableStateFlow(CameraRuntimeSnapshot.initial())
     val snapshot: StateFlow<CameraRuntimeSnapshot> = _snapshot.asStateFlow()
@@ -54,15 +60,20 @@ class CameraRuntimeClient(
     private var downloadProgressCollector: Job? = null
     private var collectorGeneration = 0L
 
-    private val connection = object : ServiceConnection {
+    private var connection: ServiceConnection = newConnection()
+
+    private fun newConnection(): ServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val runtimeBinder = service as CameraRuntimeService.RuntimeBinder
+            if (connection !== this) return
+            val runtimeBinder = service as? CameraRuntimeService.RuntimeBinder ?: return retireBinding(this)
+            if (binder === runtimeBinder) return
+            val automaticReconnect = bindingLifecycle.awaitingSystemReconnect
             binder = runtimeBinder
+            val generation = ++collectorGeneration
             if (!bindingLifecycle.serviceConnected()) {
                 binder = null
                 return
             }
-            val generation = ++collectorGeneration
             val previousSnapshotCollector = snapshotCollector
             val previousGalleryPresentationCollector = galleryPresentationCollector
             val previousGalleryIntentCollector = galleryIntentCollector
@@ -85,6 +96,9 @@ class CameraRuntimeClient(
                 previousNavigationEffectCollector?.cancelAndJoin()
                 previousDownloadProgressCollector?.cancelAndJoin()
                 if (generation != collectorGeneration || binder !== runtimeBinder) return@launch
+                if (automaticReconnect && appForeground) {
+                    launch { runtimeBinder.runtime.setAppForeground(true) }
+                }
                 snapshotCollector = launch {
                     runtimeBinder.runtime.snapshot.collect {
                         if (generation == collectorGeneration) _snapshot.value = it
@@ -113,7 +127,11 @@ class CameraRuntimeClient(
             }
         }
 
+        override fun onBindingDied(name: ComponentName?) = retireBinding(this)
+        override fun onNullBinding(name: ComponentName?) = retireBinding(this)
+
         override fun onServiceDisconnected(name: ComponentName?) {
+            if (connection !== this) return
             binder = null
             bindingLifecycle.serviceDisconnected()
             collectorGeneration += 1
@@ -147,27 +165,54 @@ class CameraRuntimeClient(
         }
     }
 
-    suspend fun bind() {
-        if (bindingLifecycle.isBound()) return
+    private fun retireBinding(retired: ServiceConnection) {
+        if (retired !== connection) return
+        retired.onServiceDisconnected(null)
+        connection = newConnection()
+        bindingLifecycle.bindRejected(IllegalStateException("Camera service binding ended"))
+        runCatching { appContext.unbindService(retired) }
+        _accessIssue.value = CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE
+    }
+
+    suspend fun bind(): Boolean {
+        if (bindingLifecycle.isBound()) return true
+        val requested = connection
         val ready = bindingLifecycle.beginBind()
         if (bindingLifecycle.markBindCallIssued()) {
-            if (binding.bind(connection)) {
+            val accepted = try {
+                binding.bind(requested)
+            } catch (_: SecurityException) {
+                false
+            } catch (_: IllegalStateException) {
+                false
+            }
+            if (accepted) {
                 bindingLifecycle.bindAccepted()
             } else {
-                val failure = IllegalStateException("failed to bind CameraRuntimeService")
-                bindingLifecycle.bindRejected(failure)
-                throw failure
+                bindingLifecycle.bindRejected(IllegalStateException("failed to bind CameraRuntimeService"))
+                connection = newConnection()
             }
         }
-        ready.await()
+        val connected = try {
+            withTimeoutOrNull(SERVICE_RESPONSE_TIMEOUT_MS) { ready.await(); true } ?: false
+        } catch (error: IllegalStateException) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            false
+        }
+        if (!connected) {
+            if (requested === connection && bindingLifecycle.pendingBind() === ready) retireBinding(requested)
+            _accessIssue.value = CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE
+        }
+        return connected && requested === connection && binder != null
     }
 
     suspend fun bindForForegroundLocalRecovery() {
-        bind()
-        if (appForeground) requireNotNull(binder).runtime.setAppForeground(true)
+        val automaticReconnect = bindingLifecycle.awaitingSystemReconnect
+        if (bind() && appForeground && !automaticReconnect) requireNotNull(binder).runtime.setAppForeground(true)
     }
 
     suspend fun setAppForeground(isForeground: Boolean) {
+        if (appForeground == isForeground && bindingLifecycle.isBound()) return
         appForeground = isForeground
         if (isForeground) {
             bindForForegroundLocalRecovery()
@@ -181,17 +226,40 @@ class CameraRuntimeClient(
         idempotencyKey: String,
         payloadFingerprint: String,
     ): CameraRuntimeCommandResult {
-        if (CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(command)) {
-            controller.ensureCameraForegroundStarted()
+        val commandID = UUID.randomUUID()
+        fun denied(issue: CameraRuntimeAccessIssue): CameraRuntimeCommandResult.Failed {
+            _accessIssue.value = issue
+            return CameraRuntimeCommandResult.Failed(commandID, UUID.randomUUID(), IllegalStateException(issue.name))
         }
-        bind()
-        val runtime = requireNotNull(binder).runtime
+        val cameraCommand = CameraRuntimeServiceStartPolicy.requiresCameraForegroundService(command)
+        fun accessIssue() = CameraRuntimeServiceStartPolicy.accessIssue(
+            command, appForeground, binder?.isForeground == true,
+            cameraPermission = !cameraCommand || AppPermissionPolicy.hasCameraAccess(appContext),
+        )
+        accessIssue()?.let { return denied(it) }
+        if (!bind()) return denied(CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE)
+        val activeBinder = binder ?: return denied(CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE)
+        val runtime = activeBinder.runtime
         val generation = collectorGeneration
+        if (cameraCommand) activeBinder.beginCameraCommand()
         return try {
+            accessIssue()?.let { return denied(it) }
+            if (cameraCommand && !activeBinder.isForeground) {
+                val promoted = withTimeoutOrNull(SERVICE_RESPONSE_TIMEOUT_MS) {
+                    controller.ensureCameraForegroundStarted().await()
+                }
+                accessIssue()?.let { return denied(it) }
+                if (promoted != true || !activeBinder.isForeground) {
+                    return denied(CameraRuntimeAccessIssue.FOREGROUND_DENIED)
+                }
+            }
+            if (generation != collectorGeneration || binder !== activeBinder) {
+                return denied(CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE)
+            }
             if (command is CameraRuntimeCommand.Disconnect) runtime.requestConnectionCancellation()
             runtime.send(
                 CameraRuntimeCommandEnvelope(
-                    commandID = UUID.randomUUID(),
+                    commandID = commandID,
                     idempotencyKey = idempotencyKey,
                     payloadFingerprint = payloadFingerprint,
                     command = command,
@@ -205,18 +273,22 @@ class CameraRuntimeClient(
                 }
             }
         } finally {
-            runCatching { controller.stopIfIdle() }
+            if (cameraCommand) {
+                if (binder === activeBinder) activeBinder.finishCameraCommand()
+                else runCatching { controller.stopIfIdle() }
+            }
         }
     }
 
     suspend fun acknowledgeNavigationEffect(effectID: Long) {
-        bind()
-        val runtime = requireNotNull(binder).runtime
+        if (!bind()) return
+        val runtime = binder?.runtime ?: return
         runtime.acknowledgeNavigationEffect(effectID)
     }
 
     override fun close() {
-        if (bindingLifecycle.close()) appContext.unbindService(connection)
+        runCatching { if (bindingLifecycle.close()) appContext.unbindService(connection) }
+        connection = newConnection()
         binder = null
         collectorGeneration += 1
         snapshotCollector?.cancel()
@@ -231,7 +303,11 @@ class CameraRuntimeClient(
         downloadProgressCollector = null
         _downloadProgress.value = null
         scope.cancel()
-        controller.stopIfIdle()
+        // onUnbind reevaluates idle state. Never start an idle service during teardown.
+    }
+
+    private companion object {
+        const val SERVICE_RESPONSE_TIMEOUT_MS = 5_000L
     }
 }
 
@@ -243,14 +319,16 @@ internal class CameraRuntimeClientBindingLifecycle {
     private var bindAccepted = false
     private var bound = false
     private var closed = false
+    var awaitingSystemReconnect = false
+        private set
 
     fun beginBind(): CompletableDeferred<Unit> {
         check(!closed) { "CameraRuntimeClient is closed" }
         pending?.let { return it }
         return CompletableDeferred<Unit>().also {
             pending = it
-            bindCallIssued = false
-            bindAccepted = false
+            // A temporary disconnect retains Android's original registration.
+            bindCallIssued = bindAccepted
         }
     }
 
@@ -269,18 +347,21 @@ internal class CameraRuntimeClientBindingLifecycle {
         pending = null
         bindCallIssued = false
         bindAccepted = false
+        awaitingSystemReconnect = false
         bound = false
     }
 
     fun serviceConnected(): Boolean {
         if (closed || !bindCallIssued) return false
         bound = true
+        awaitingSystemReconnect = false
         pending?.complete(Unit)
         pending = null
         return true
     }
 
     fun serviceDisconnected() {
+        awaitingSystemReconnect = bindAccepted
         bound = false
     }
 

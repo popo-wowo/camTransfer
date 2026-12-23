@@ -359,6 +359,9 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    val accessIssue = client.accessIssue
+    fun dismissAccessIssue() = client.dismissAccessIssue()
+
     val snapshot = client.snapshot
     val galleryPresentation = client.galleryPresentation
     val galleryIntents = client.galleryIntents
