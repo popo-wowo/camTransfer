@@ -65,11 +65,12 @@ object CameraVendorPairedCameraStorePolicy {
     fun encodeRecords(records: List<CameraVendorPairedCameraRecord>): String =
         records.joinToString("\n", transform = ::encodeRecord)
 
-    fun decodeRecords(raw: String?): List<CameraVendorPairedCameraRecord> =
-        raw
-            ?.split("\n")
-            ?.mapNotNull { decodeRecord(it) }
-            .orEmpty()
+    fun decodeRecords(raw: String?): List<CameraVendorPairedCameraRecord> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val records = raw.split("\n").map { decodeRecord(it) ?: return emptyList() }
+        if (records.distinctBy { it.cameraId }.size != records.size) return emptyList()
+        return records
+    }
 
     fun encodeWifiConfiguration(configuration: CameraVendorWifiNetworkConfiguration): String {
         return listOf(
@@ -87,7 +88,7 @@ object CameraVendorPairedCameraStorePolicy {
         return CameraVendorWifiNetworkConfiguration(
             ssid = ssid,
             passphrase = parts[1].decodeField(),
-            isHidden = parts[2].toBoolean(),
+            isHidden = parts[2].toBooleanStrictOrNull() ?: return null,
             bssid = parts.getOrNull(3)?.decodeField()?.takeIf { it.isNotBlank() },
         )
     }
@@ -110,19 +111,19 @@ object CameraVendorPairedCameraStorePolicy {
     private fun decodeRecord(raw: String): CameraVendorPairedCameraRecord? {
         if (raw.isBlank()) return null
         val parts = raw.split("|")
-        if (parts.size < 6) return null
+        if (parts.size !in 6..8) return null
         val cameraId = parts[0].decodeField().takeIf { it.isNotBlank() } ?: return null
         val wifiConfigurations = parts[5]
             .takeIf { it.isNotBlank() }
             ?.split(";")
-            ?.mapNotNull { decodeWifiConfiguration(it.decodeField()) }
+            ?.map { decodeWifiConfiguration(it.decodeField()) ?: return null }
             .orEmpty()
         return CameraVendorPairedCameraRecord(
             cameraId = cameraId,
             deviceName = parts[1].decodeField(),
             serialNumber = parts[2].decodeField(),
             bluetoothAddress = parts[3].decodeField().takeIf { it.isNotBlank() },
-            lastConnectedAtMillis = parts[4].toLongOrNull() ?: 0L,
+            lastConnectedAtMillis = parts[4].toLongOrNull() ?: return null,
             wifiConfigurations = wifiConfigurations,
             registeredTerminalName = parts.getOrNull(6)?.decodeField()?.takeIf { it.isNotBlank() },
             localDisplayName = parts.getOrNull(7)?.decodeField()?.takeIf { it.isNotBlank() },

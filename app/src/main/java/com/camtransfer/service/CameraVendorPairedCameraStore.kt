@@ -31,8 +31,9 @@ class CameraVendorPairedCameraStore(context: Context) {
             ?: return null
         val serialNumber = prefs.getString(KEY_SERIAL_NUMBER, "") ?: ""
         val wifiConfigurations = prefs.getString(KEY_WIFI_CONFIGURATIONS, null)
+            ?.takeIf { it.isNotEmpty() }
             ?.split("\n")
-            ?.mapNotNull(CameraVendorPairedCameraStorePolicy::decodeWifiConfiguration)
+            ?.map { CameraVendorPairedCameraStorePolicy.decodeWifiConfiguration(it) ?: return null }
             .orEmpty()
         val bluetoothAddress = prefs.getString(KEY_BLUETOOTH_ADDRESS, null)?.takeIf { it.isNotBlank() }
         return CameraVendorPairedCameraRecord(
@@ -58,11 +59,13 @@ class CameraVendorPairedCameraStore(context: Context) {
             loadAll().firstOrNull { it.cameraId == cameraId }
         }
 
-    fun loadAll(): List<CameraVendorPairedCameraRecord> =
-        CameraVendorPairedCameraStorePolicy.decodeRecords(prefs.getString(KEY_CAMERA_RECORDS, null))
-            .ifEmpty {
-                legacyRecord()?.let { listOf(it) }.orEmpty()
-            }
+    fun loadAll(): List<CameraVendorPairedCameraRecord> {
+        if (prefs.contains(KEY_CAMERA_RECORDS) || prefs.getBoolean(KEY_MULTI_CAMERA_MIGRATED, false)) {
+            // A damaged multi-record store cannot be reconstructed from a one-camera mirror.
+            return CameraVendorPairedCameraStorePolicy.decodeRecords(prefs.getString(KEY_CAMERA_RECORDS, null))
+        }
+        return listOfNotNull(legacyRecord())
+    }
 
     fun selectedCameraId(): String? =
         load()?.cameraId
@@ -80,11 +83,21 @@ class CameraVendorPairedCameraStore(context: Context) {
     }
 
     fun save(record: CameraVendorPairedCameraRecord): Unit = synchronized(prefs) {
-        if (record.cameraId.isBlank()) return
-        forgetDeletedBluetoothAddress(record.bluetoothAddress)
-        val update = CameraVendorPairedCameraStorePolicy.saveAndSelect(loadAll(), record)
+        require(record.cameraId.isNotBlank()) { "No stable pairing identity" }
+        val existing = loadAll()
+        check(existing.isNotEmpty() || (!prefs.contains(KEY_CAMERA_RECORDS) &&
+            !prefs.getBoolean(KEY_MULTI_CAMERA_MIGRATED, false) && !prefs.contains(KEY_DEVICE_NAME))) {
+            "Saved camera registrations could not be decoded"
+        }
+        val update = CameraVendorPairedCameraStorePolicy.saveAndSelect(existing, record)
+        val encoded = CameraVendorPairedCameraStorePolicy.encodeRecords(update.records)
+        check(CameraVendorPairedCameraStorePolicy.decodeRecords(encoded) == update.records) {
+            "Pairing data did not round-trip"
+        }
         prefs.edit().advanceSelectionRevision()
-            .putString(KEY_CAMERA_RECORDS, CameraVendorPairedCameraStorePolicy.encodeRecords(update.records))
+            .putString(KEY_CAMERA_RECORDS, encoded)
+            .putStringSet(KEY_DELETED_BLUETOOTH_ADDRESSES, deletedBluetoothAddresses() -
+                CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(record.bluetoothAddress.orEmpty()))
             .putString(KEY_SELECTED_CAMERA_ID, update.selectedCameraId)
             .putBoolean(KEY_MULTI_CAMERA_MIGRATED, true)
             .writeLegacyRecord(record)
@@ -127,9 +140,11 @@ class CameraVendorPairedCameraStore(context: Context) {
             .putString(KEY_REGISTERED_TERMINAL_NAME, record?.registeredTerminalName)
 
     fun renameLocalDisplayName(cameraId: String, localDisplayName: String?): Unit = synchronized(prefs) {
+        val records = loadAll()
+        if (records.none { it.cameraId == cameraId }) return
         val normalizedName = localDisplayName?.trim()?.takeIf { it.isNotBlank() }
         val updated = CameraVendorPairedCameraStorePolicy.renameLocalDisplayName(
-            records = loadAll(),
+            records = records,
             cameraId = cameraId,
             localDisplayName = normalizedName,
         )
@@ -143,16 +158,6 @@ class CameraVendorPairedCameraStore(context: Context) {
         prefs.getStringSet(KEY_DELETED_BLUETOOTH_ADDRESSES, emptySet())
             .orEmpty()
             .mapTo(mutableSetOf(), CameraVendorPairingForgetPolicy::normalizeBluetoothAddress)
-
-    private fun forgetDeletedBluetoothAddress(bluetoothAddress: String?) {
-        if (bluetoothAddress.isNullOrBlank()) return
-        val normalizedAddress = CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(bluetoothAddress)
-        val deletedAddresses = deletedBluetoothAddresses().toMutableSet()
-        if (!deletedAddresses.remove(normalizedAddress)) return
-        prefs.edit()
-            .putStringSet(KEY_DELETED_BLUETOOTH_ADDRESSES, deletedAddresses)
-            .apply()
-    }
 
     private companion object {
         const val KEY_SELECTION_REVISION = "selection_revision"

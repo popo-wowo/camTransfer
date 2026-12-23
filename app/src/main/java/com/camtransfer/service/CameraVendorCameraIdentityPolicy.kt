@@ -11,12 +11,8 @@ object CameraVendorCameraIdentityPolicy {
         val name = deviceName.cleanedIdentityPart()
         if (serial.isNotBlank() && name.isNotBlank()) return "${serial}_$name"
 
-        return listOf(
-            serial,
-            name,
-            bluetoothAddress.cleanedIdentityPart(),
-            wifiSsid.cleanedIdentityPart(),
-        ).firstOrNull { it.isNotBlank() }.orEmpty()
+        // Display names and SSIDs are shared by different cameras.
+        return serial.ifBlank { bluetoothAddress.cleanedAddress() }
     }
 
     fun matches(
@@ -28,11 +24,13 @@ object CameraVendorCameraIdentityPolicy {
     ): Boolean {
         val rememberedId = remembered.cameraId.cleanedIdentityPart()
         val candidateId = candidateCameraId.cleanedIdentityPart()
-        if (rememberedId.isOfficialCameraId() && candidateId.isOfficialCameraId()) return rememberedId == candidateId
-
         val rememberedSerial = remembered.serialNumber.cleanedIdentityPart()
         val candidateSerial = candidateSerialNumber.cleanedIdentityPart()
-        if (rememberedSerial.isNotBlank() && candidateSerial.isNotBlank()) return rememberedSerial == candidateSerial
+        if (rememberedSerial.isNotBlank()) {
+            if (candidateSerial != rememberedSerial) return false
+            val canonical = "${rememberedSerial}_${remembered.deviceName.trim()}"
+            return rememberedId != canonical || candidateId == canonical
+        }
 
         val rememberedAddress = remembered.bluetoothAddress.cleanedAddress()
         val candidateAddress = candidateBluetoothAddress.cleanedAddress()
@@ -46,7 +44,4 @@ object CameraVendorCameraIdentityPolicy {
 
     private fun String?.cleanedAddress(): String =
         this?.trim()?.uppercase().orEmpty()
-
-    private fun String.isOfficialCameraId(): Boolean =
-        contains("_")
 }

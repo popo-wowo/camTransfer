@@ -21,6 +21,35 @@ class CameraVendorPairedCameraRemovalTest {
     private val second = first.copy(cameraId = "B", bluetoothAddress = "AA:BB:CC:DD:EE:02", registeredTerminalName = "terminal-B")
 
     @Test
+    fun damagedOrPartlyDecodedStoreCannotRestoreMirrorOrOverwriteUnparsedCameras() {
+        store.save(first)
+        val prefs = context.getSharedPreferences("camera_vendor_pairing", Context.MODE_PRIVATE)
+        val valid = requireNotNull(prefs.getString("camera_records", null))
+        for (raw in listOf("broken", "$valid\nbroken", "$valid\n$valid", "A|cam||addr|0|bad-wifi")) {
+            prefs.edit().putString("camera_records", raw).apply()
+            assertNull(store.load())
+            assertNull(store.remove("A", 1))
+            store.renameLocalDisplayName("A", "new name")
+            assertTrue(runCatching { store.save(second) }.isFailure)
+            assertEquals(raw, prefs.getString("camera_records", null))
+        }
+    }
+
+    @Test
+    fun validSingleRecordSurvivesMigrationAndNoSerialCamerasDoNotAliasByName() {
+        val prefs = context.getSharedPreferences("camera_vendor_pairing", Context.MODE_PRIVATE)
+        prefs.edit().putString("device_name", first.deviceName).putString("camera_id", "old-id")
+            .putString("bluetooth_address", first.bluetoothAddress).apply()
+        val key = CameraVendorCameraIdentityPolicy.cameraId("", second.deviceName, second.bluetoothAddress)
+        assertEquals(second.bluetoothAddress, key)
+        store.save(second.copy(cameraId = key))
+        assertEquals(setOf("old-id", key), CameraVendorPairedCameraStore(context).loadAll().map { it.cameraId }.toSet())
+        assertFalse(CameraVendorCameraIdentityPolicy.matches(
+            first.copy(cameraId = "same_name"), "same_name", "", "same_name", second.bluetoothAddress,
+        ))
+    }
+
+    @Test
     fun changedSelectionRejectsOldConfirmationEvenAfterSwitchingBack() {
         store.save(second)
         store.save(first)

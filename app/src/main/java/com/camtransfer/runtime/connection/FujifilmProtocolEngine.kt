@@ -859,12 +859,25 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
                 )
             }
             val gatt = handshake.currentGattFacts()
-            val cameraID = CameraVendorCameraIdentityPolicy.cameraId(
+            val observedID = CameraVendorCameraIdentityPolicy.cameraId(
                 serialNumber = handshake.cameraSerial(),
                 deviceName = handshake.cameraName(),
                 bluetoothAddress = handshake.bluetoothAddress(),
                 wifiSsid = handshake.referenceAppWifiConfigurations().firstOrNull()?.ssid,
             )
+            val record = requireNotNull(targetPairingRecord(attempt.expectedIdentity.cameraID))
+            if (!CameraVendorCameraIdentityPolicy.matches(
+                    record, observedID, handshake.cameraSerial(), handshake.cameraName(), handshake.bluetoothAddress(),
+                )
+            ) {
+                throw CameraConnectionException(CameraConnectionFailure(
+                    CameraConnectionFailureKind.IDENTITY_MISMATCH,
+                    CameraConnectionBarrier.PAIRED_OR_RECONNECTED,
+                    "GATT identity differs from the selected pairing",
+                ))
+            }
+            // Keep the persisted key for pre-migration records once the endpoint is verified.
+            val cameraID = record.cameraId
             FujifilmBleSessionResult(
                 gattIdentity = cameraID,
                 targetRecordIdentity = attempt.expectedIdentity.cameraID,
