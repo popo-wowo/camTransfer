@@ -34,6 +34,8 @@ import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
 import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 import com.camtransfer.runtime.telemetry.emitSafely
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -59,6 +61,7 @@ class CameraRuntimeService : LifecycleService() {
     private var pendingCameraCommands = 0
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeRenewal: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -286,7 +289,28 @@ class CameraRuntimeService : LifecycleService() {
                 if (wakeLock?.isHeld != true) {
                     wakeLock = getSystemService(PowerManager::class.java)
                         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:wake")
-                    requireNotNull(wakeLock).apply { setReferenceCounted(false); acquire() }
+                    val lock = requireNotNull(wakeLock)
+                    lock.setReferenceCounted(false)
+                    lock.acquire(WAKE_TIMEOUT_MS)
+                    wakeRenewal?.cancel()
+                    wakeRenewal = lifecycleScope.launch {
+                        // A non-reference-counted acquire replaces the previous timeout.
+                        while (true) {
+                            delay(WAKE_TIMEOUT_MS / 2)
+                            if (wakeLock !== lock) break
+                            val current = CameraRuntimeServicePolicy.decide(runtime.snapshot.value, boundClients > 0)
+                            if (!foreground || !current.holdWakeLock || !AppPermissionPolicy.hasCameraAccess(this@CameraRuntimeService)) {
+                                releaseLocks()
+                                break
+                            }
+                            try {
+                                lock.acquire(WAKE_TIMEOUT_MS)
+                            } catch (_: RuntimeException) {
+                                releaseLocks()
+                                break
+                            }
+                        }
+                    }
                 }
             },
             releaseLocks = ::releaseLocks,
@@ -295,6 +319,8 @@ class CameraRuntimeService : LifecycleService() {
     }
 
     private fun releaseLocks() {
+        wakeRenewal?.cancel()
+        wakeRenewal = null
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wifiLock = null
@@ -316,6 +342,7 @@ class CameraRuntimeService : LifecycleService() {
         const val ACTION_DISCONNECT = "com.camtransfer.runtime.DISCONNECT"
         const val ACTION_STOP_IF_IDLE = "com.camtransfer.runtime.STOP_IF_IDLE"
         private const val TAG = "CameraRuntimeService"
+        private const val WAKE_TIMEOUT_MS = 10 * 60 * 1_000L
         private const val DATABASE_NAME = "camtransfer-runtime.db"
         private const val CHANNEL_ID = "camera_runtime"
         private const val NOTIFICATION_ID = 4301

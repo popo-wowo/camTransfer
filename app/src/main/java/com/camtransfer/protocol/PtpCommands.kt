@@ -51,7 +51,7 @@ class PtpCommands(
         if (info.orientation == null) {
             diagnostic(
                 "Vendor ObjectInfo orientation missing handle=$handle " +
-                    "bytes=${data.size} tail=${data.tailHex()}",
+                    "bytes=${data.size}",
             )
         }
         return info
@@ -141,7 +141,7 @@ class PtpCommands(
                 return PtpThumbnailData(data = normalized, objectInfo = objectInfo)
             }
             val message = "Thumbnail standard unusable handle=$handle rawBytes=${standard.size} " +
-                "imageBytes=${normalized.size} head=${normalized.headHex()} " +
+                "imageBytes=${normalized.size} " +
                 "elapsedMs=${SystemClock.elapsedRealtime() - startedMs}"
             Log.d(TAG, message)
             diagnostic(message)
@@ -183,7 +183,7 @@ class PtpCommands(
                 is CameraEncodedValidation.Unsupported -> {
                     diagnostic(
                         "Preview image payload unsupported handle=$handle bytes=${image.size} " +
-                            "head=${image.headHex()} reason=${validation.reason}",
+                            "reason=${validation.reason}",
                     )
                     throw CameraPreviewPayloadValidationException(handle, image.size, validation)
                 }
@@ -374,14 +374,6 @@ class PtpCommands(
             offset += chunk.size
         }
         return out
-    }
-
-    private fun ByteArray.headHex(byteCount: Int = 16): String {
-        return take(byteCount).joinToString("") { "%02x".format(it) }
-    }
-
-    private fun ByteArray.tailHex(byteCount: Int = 96): String {
-        return takeLast(byteCount).joinToString("") { "%02x".format(it) }
     }
 
     private fun diagnostic(message: String) {

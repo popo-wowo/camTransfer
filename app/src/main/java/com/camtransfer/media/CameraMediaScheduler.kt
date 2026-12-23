@@ -53,7 +53,7 @@ internal class CameraMediaScheduler(
     private val lane = CameraMediaCommandLane()
     private val lifecycleMutex = Mutex()
     private val activeJobs = mutableSetOf<Job>()
-    private var closed = false
+    @Volatile private var closed = false
     private val transportLossReported = AtomicBoolean(false)
     @Volatile
     private var transportTerminal = false

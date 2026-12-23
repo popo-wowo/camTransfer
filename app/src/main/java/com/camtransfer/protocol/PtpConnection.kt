@@ -6,8 +6,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -161,7 +159,7 @@ class PtpConnection {
         )
         Log.d(
             TAG,
-            "Sending ${variant.label} INIT socketLocalIp=$socketLocalIp clientIp=$initClientIp bytes=${initPacket.size}",
+            "Sending ${variant.label} INIT clientIpPresent=${initClientIp != null} bytes=${initPacket.size}",
         )
         onInitPacket(variant.label, socketLocalIp, initClientIp, initPacket)
         cmd.getOutputStream().write(initPacket)
@@ -259,10 +257,6 @@ class PtpConnection {
                 }
             }
         }
-    }
-
-    fun sendCommandStreamData(opCode: Int, params: List<Int> = emptyList()): Flow<ByteArray> = flow {
-        emit(sendCommandGetData(opCode, params))
     }
 
     suspend fun disconnect() {
@@ -392,7 +386,7 @@ class PtpConnection {
             TAG,
             "SpecifiedObjectCountsByDate " +
                 CameraVendorGalleryDiagnosticPolicy.dateGroupSummary(specifiedObjectCountsByDate) + " " +
-                "bytes=${objectCountGroupData.size} head=${objectCountGroupData.headHex()}",
+                "bytes=${objectCountGroupData.size}",
         )
         traceGalleryStartupStep("D225-object-context-before-D620") {
             readDeviceProperty(CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT)
@@ -404,7 +398,7 @@ class PtpConnection {
         Log.d(
             TAG,
             "SpecifiedObjectCount expected=$specifiedObjectCount " +
-                "bytes=${specifiedObjectCountData.size} head=${specifiedObjectCountData.headHex()}",
+                "bytes=${specifiedObjectCountData.size}",
         )
         val specifiedObjectHandlesData = traceGalleryStartupStep("D621-specified-object-handles") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
@@ -419,7 +413,7 @@ class PtpConnection {
                 CameraVendorGalleryDiagnosticPolicy.handleSummary(
                     handles = validatedHandles,
                     expectedCount = specifiedObjectCount,
-                ) + " bytes=${specifiedObjectHandlesData.size} head=${specifiedObjectHandlesData.headHex()}",
+                ) + " bytes=${specifiedObjectHandlesData.size}",
         )
         CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
             handles = validatedHandles,
@@ -447,7 +441,7 @@ class PtpConnection {
                 Log.d(
                     TAG,
                     "SearchModeDescAll attempt=${index + 1}/3 elapsedMs=${SystemClock.elapsedRealtime() - attemptMs} " +
-                        "bytes=${data.size} head=${data.headHex()} " +
+                        "bytes=${data.size} " +
                         "snapshot=${CameraVendorPtpDataParser.searchModeSnapshot(data)}",
                 )
                 return
@@ -473,7 +467,7 @@ class PtpConnection {
                 Log.d(
                     TAG,
                     "Current object handle snapshot elapsedMs=${SystemClock.elapsedRealtime() - startedMs} " +
-                        "bytes=${it.size} head=${it.headHex()}",
+                        "bytes=${it.size}",
                 )
             }
             .onFailure {
@@ -488,7 +482,7 @@ class PtpConnection {
         val data = readDeviceProperty(code)
         Log.d(
             TAG,
-            "$label prop=0x${code.toString(16)} bytes=${data.size} head=${data.headHex()}",
+            "$label prop=0x${code.toString(16)} bytes=${data.size}",
         )
         return data
     }
@@ -541,7 +535,7 @@ class PtpConnection {
         return try {
             block().also { result ->
                 val resultSummary = when (result) {
-                    is ByteArray -> " bytes=${result.size} head=${result.headHex()}"
+                    is ByteArray -> " bytes=${result.size}"
                     else -> ""
                 }
                 Log.d(
@@ -564,7 +558,7 @@ class PtpConnection {
         Log.d(
             TAG,
             "FormatSpecifiedHandles $label setSearchMode response=0x${response.responseCode.toString(16)} " +
-                "mask=$mask payload=${payload.headHex()}",
+                "mask=$mask",
         )
         val groupsData = sendCommandGetData(
             PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE,
@@ -600,11 +594,6 @@ class PtpConnection {
 
     suspend fun readDeviceProperty(code: Int, readTimeoutMs: Int? = null): ByteArray =
         sendCommandGetData(PtpOpCode.GET_DEVICE_PROP_VALUE, listOf(code), readTimeoutMs)
-
-    private suspend fun readDevicePropertyForDiagnosticIfAvailable(label: String, code: Int): ByteArray? =
-        runCatching { readDevicePropertyForDiagnostic(label, code) }
-            .onFailure { Log.d(TAG, "$label prop=0x${code.toString(16)} read failed: ${it.message}") }
-            .getOrNull()
 
     suspend fun setDevicePropertyUInt16(code: Int, value: Int): PtpOperationResponse =
         sendCommandWithData(PtpOpCode.SET_DEVICE_PROP_VALUE, listOf(code), littleEndianUInt16(value))
@@ -655,8 +644,7 @@ class PtpConnection {
                             TAG,
                             "Legacy packet decoded label=$traceLabel index=${packetIndex - 1} " +
                                 "type=${if (packet.type == PtpPacketType.DATA_PACKET) "data" else "end"} " +
-                                "payloadBytes=${packet.payload.size} normalizedBytes=${normalizedPayload.size} " +
-                                "head=${normalizedPayload.headHex(48)}",
+                                "payloadBytes=${packet.payload.size} normalizedBytes=${normalizedPayload.size}",
                         )
                     }
                 }
@@ -672,8 +660,7 @@ class PtpConnection {
                     if (traceLabel != null) {
                         Log.d(
                             TAG,
-                            "Legacy command complete label=$traceLabel packets=$packetIndex dataBytes=${data.size} " +
-                                "head=${data.headHex(64)}",
+                            "Legacy command complete label=$traceLabel packets=$packetIndex dataBytes=${data.size}",
                         )
                     }
                     return data
@@ -739,7 +726,7 @@ class PtpConnection {
         if (traceLabel != null) {
             Log.d(
                 TAG,
-                "Legacy packet header label=$traceLabel index=$packetIndex length=$length raw=${header.headHex(8)}",
+                "Legacy packet header label=$traceLabel index=$packetIndex length=$length",
             )
         }
         require(length >= 6) { "Invalid legacy PTP packet length: $length" }
@@ -761,8 +748,7 @@ class PtpConnection {
             val kind = ByteBuffer.wrap(raw, 4, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
             Log.d(
                 TAG,
-                "Legacy packet raw label=$traceLabel index=$packetIndex length=$length kind=0x${kind.toString(16)} " +
-                    "head=${raw.headHex(64)}",
+                "Legacy packet raw label=$traceLabel index=$packetIndex length=$length kind=0x${kind.toString(16)}",
             )
         }
         val packet = CameraVendorLegacyPacketDecoder.decode(raw)
@@ -788,8 +774,7 @@ class PtpConnection {
                 if (traceLabel != null) {
                     Log.d(
                         TAG,
-                        "Legacy packet tail label=$traceLabel index=$packetIndex bytes=$additionalTailBytes " +
-                            "head=${tail.headHex(32)}",
+                        "Legacy packet tail label=$traceLabel index=$packetIndex bytes=$additionalTailBytes",
                     )
                 }
                 return packet.copy(payload = packet.payload + tail)
@@ -835,11 +820,6 @@ class PtpConnection {
     private fun littleEndianUInt32(value: Int): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()
 
-    private fun ByteArray.headHex(byteCount: Int = 96): String =
-        take(byteCount).joinToString("") { "%02x".format(it) }
-
-    private fun ByteArray.uint32OrNull(): Int? =
-        if (size >= 4) ByteBuffer.wrap(this, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int else null
 }
 
 internal object CameraVendorGalleryDiagnosticPolicy {
