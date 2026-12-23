@@ -7,6 +7,24 @@ import org.junit.Test
 
 class CameraRuntimeServiceLifecycleTest {
     @Test
+    fun failureToAcquireTheSecondLockReleasesTheFirst() {
+        val events = mutableListOf<String>()
+        assertFalse(CameraRuntimeServiceCleanup.acquireSessionLocks(
+            acquireWifi = { events += "wifi" },
+            acquireWake = { events += "wake"; throw SecurityException("permission revoked") },
+            releaseLocks = { events += "release" },
+        ))
+        assertTrue(events == listOf("wifi", "wake", "release"))
+        events.clear()
+        assertFalse(CameraRuntimeServiceCleanup.acquireSessionLocks(
+            acquireWifi = { throw IllegalStateException("wifi unavailable") },
+            acquireWake = { events += "wake" },
+            releaseLocks = { events += "release" },
+        ))
+        assertTrue(events == listOf("release"))
+    }
+
+    @Test
     fun productionCompositionInjectsOneTelemetrySinkIntoEveryTerminalOwner() {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt").readText()
         val creation = source.substringAfter("override fun onCreate()").substringBefore("override fun onBind")

@@ -47,7 +47,25 @@ object CameraRuntimeServicePolicy {
         CameraRuntimeNullIntentAction.PUBLISH_RECOVERY_OFFER_ONLY
 }
 
+enum class CameraRuntimeAccessIssue {
+    CAMERA_PERMISSION,
+    FOREGROUND_DENIED,
+    SERVICE_UNAVAILABLE,
+}
+
 object CameraRuntimeServiceStartPolicy {
+    fun accessIssue(
+        command: CameraRuntimeCommand,
+        appForeground: Boolean,
+        serviceForeground: Boolean,
+        cameraPermission: Boolean,
+    ): CameraRuntimeAccessIssue? = when {
+        !requiresCameraForegroundService(command) -> null
+        !cameraPermission -> CameraRuntimeAccessIssue.CAMERA_PERMISSION
+        !appForeground && !serviceForeground -> CameraRuntimeAccessIssue.FOREGROUND_DENIED
+        else -> null
+    }
+
     fun requiresCameraForegroundService(command: CameraRuntimeCommand): Boolean =
         command == CameraRuntimeCommand.PairAndConnect ||
             command == CameraRuntimeCommand.ConfirmPairingAndConnect ||

@@ -1,6 +1,9 @@
 package com.camtransfer
 
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import com.camtransfer.runtime.service.CameraRuntimeAccessIssue
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -88,8 +91,12 @@ class MainActivity : ComponentActivity() {
                             delay(1_000)
                         }
                     }
-                    LaunchedEffect(hasAcceptedDisclaimer) {
-                        if (hasAcceptedDisclaimer) requestMissingPermissions()
+                    var permissionsRequested by rememberSaveable { mutableStateOf(false) }
+                    LaunchedEffect(hasAcceptedDisclaimer, trialAccess.canUse) {
+                        if (hasAcceptedDisclaimer && trialAccess.canUse && !permissionsRequested) {
+                            permissionsRequested = true
+                            requestMissingPermissions()
+                        }
                     }
 
                     if (!hasAcceptedDisclaimer) {
@@ -119,12 +126,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        runtimeViewModel.setAppForeground(false)
+        if (!isChangingConfigurations) runtimeViewModel.setAppForeground(false)
         super.onStop()
     }
 
     private fun requestMissingPermissions() {
-        val missing = AppPermissionPolicy.requiredRuntimePermissions().filter {
+        val missing = AppPermissionPolicy.requestedPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
@@ -168,6 +175,32 @@ fun CamTransferApp(
     trialDays: Long,
 ) {
     val context = LocalContext.current
+    val accessIssue by runtimeVM.accessIssue.collectAsState()
+    accessIssue?.let { issue ->
+        AlertDialog(
+            onDismissRequest = runtimeVM::dismissAccessIssue,
+            title = { Text("相机操作未启动") },
+            text = {
+                Text(when (issue) {
+                    CameraRuntimeAccessIssue.CAMERA_PERMISSION ->
+                        if (android.os.Build.VERSION.SDK_INT >= 31) "请在应用设置中允许访问附近设备，然后重新操作。"
+                        else "扫描相机需要位置权限。请在应用设置中允许访问位置，然后重新操作。"
+                    CameraRuntimeAccessIssue.FOREGROUND_DENIED -> "系统未允许启动相机前台服务，请返回应用后重试。"
+                    CameraRuntimeAccessIssue.SERVICE_UNAVAILABLE -> "相机服务连接已中断，请重新操作。"
+                })
+            },
+            confirmButton = {
+                if (issue == CameraRuntimeAccessIssue.CAMERA_PERMISSION) {
+                    TextButton(onClick = {
+                        runtimeVM.dismissAccessIssue()
+                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null)))
+                    }) { Text("打开设置") }
+                }
+            },
+            dismissButton = { TextButton(onClick = runtimeVM::dismissAccessIssue) { Text("关闭") } },
+        )
+    }
     val browseVM: BrowseViewModel = viewModel()
     val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
     val runtimeSnapshot by runtimeVM.snapshot.collectAsState()

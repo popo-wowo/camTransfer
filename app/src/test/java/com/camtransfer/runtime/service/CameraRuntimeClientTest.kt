@@ -10,6 +10,39 @@ import org.junit.Test
 
 class CameraRuntimeClientTest {
     @Test
+    fun temporaryDisconnectWaitsForAndroidRebindWithoutIssuingDuplicateBinds() = runTest {
+        val lifecycle = CameraRuntimeClientBindingLifecycle()
+        val first = lifecycle.beginBind()
+        assertTrue(lifecycle.markBindCallIssued())
+        lifecycle.bindAccepted()
+        assertTrue(lifecycle.serviceConnected())
+        first.await()
+        lifecycle.serviceDisconnected()
+        val pending = lifecycle.beginBind()
+        assertSame(pending, lifecycle.beginBind())
+        assertFalse(lifecycle.markBindCallIssued())
+        assertFalse(pending.isCompleted)
+        assertTrue(lifecycle.serviceConnected())
+        pending.await()
+        assertTrue(lifecycle.isBound())
+        assertTrue(lifecycle.close())
+        assertFalse(lifecycle.close())
+    }
+
+    @Test
+    fun disconnectWhileWaitingStillReleasesOriginalBindingOnClose() = runTest {
+        val lifecycle = CameraRuntimeClientBindingLifecycle()
+        lifecycle.beginBind()
+        assertTrue(lifecycle.markBindCallIssued())
+        lifecycle.bindAccepted()
+        lifecycle.serviceConnected()
+        lifecycle.serviceDisconnected()
+        val waiting = lifecycle.beginBind()
+        assertTrue(lifecycle.close())
+        assertTrue(runCatching { waiting.await() }.exceptionOrNull() is CameraRuntimeClientClosedException)
+    }
+
+    @Test
     fun serviceBinderIsPublishedBeforeBindAwaitersResume() {
         val source = File("src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt").readText()
         val callback = source
