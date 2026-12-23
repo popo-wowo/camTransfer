@@ -8,6 +8,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraVendorBlePairingPolicyTest {
+    @Test
+    fun identificationAckPreservesOtherHighByteBits() {
+        assertArrayEquals(
+            byteArrayOf(0x01, 0x02, 0x03, 0xA5.toByte()),
+            CameraVendorBlePairingPolicy.identificationAckPayload(
+                byteArrayOf(0x01, 0x02, 0x03, 0x85.toByte()),
+            ),
+        )
+        assertArrayEquals(
+            byteArrayOf(0x01, 0x02, 0x03, 0xA5.toByte()),
+            CameraVendorBlePairingPolicy.identificationAckPayload(
+                byteArrayOf(0x01, 0x02, 0x03, 0xA5.toByte()),
+            ),
+        )
+    }
 
     @Test
     fun securePairingStartsByWritingConnectedDeviceName() {

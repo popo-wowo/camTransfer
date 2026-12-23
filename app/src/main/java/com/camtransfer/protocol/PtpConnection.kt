@@ -26,6 +26,28 @@ data class PtpOperationResponse(
     val params: List<Int> = emptyList(),
 )
 
+data class PtpTransportOpenResult(
+    val host: String,
+    val port: Int,
+    val socketLocalIp: String?,
+)
+
+data class PtpInitAcknowledgement(
+    val variant: CameraVendorPtpInitVariant,
+    val socketLocalIp: String?,
+    val clientIp: String?,
+    val connectionNumber: Int,
+)
+
+class PtpInitRejectedException(message: String) : IllegalStateException(message)
+
+data class CameraVendorFunctionInspection(
+    val functionMode: UInt?,
+    val firstFunctionVersion: UInt?,
+    val cameraFunctionVersion: UInt?,
+    val selectedFunctionVersion: UInt,
+)
+
 class PtpConnection {
     private var cmdSocket: Socket? = null
     private var transactionId = 0
@@ -54,73 +76,102 @@ class PtpConnection {
         onInitPacket: (label: String, socketLocalIp: String?, clientIp: String?, packet: ByteArray) -> Unit = { _, _, _, _ -> },
     ) {
         disconnect()
-        transactionId = 0
-        specifiedObjectHandles = emptyList()
-        specifiedObjectCount = null
-        specifiedObjectCountsByDate = emptyList()
-        specifiedObjectHandlesByFormatMask = emptyMap()
-
-        withContext(Dispatchers.IO) {
-            var lastError: Throwable? = null
-            for (variant in CameraVendorPtpInitPolicy.legacyInitVariants()) {
-                val cmd = PtpConnectionSocketPolicy.createSocket(socketFactory)
-                try {
-                    cmd.tcpNoDelay = true
-                    cmd.receiveBufferSize = 2 * 1024 * 1024
-                    cmd.sendBufferSize = 2 * 1024 * 1024
-                    cmd.connect(InetSocketAddress(host, CameraVendorConst.COMMAND_PORT), connectTimeoutMs)
-                    cmd.soTimeout = initReadTimeoutMs
-                    cmdSocket = cmd
-
-                    val socketLocalIp = cmd.localAddress?.hostAddress
-                    val initClientIp = CameraVendorPtpInitPolicy.clientIpForVariant(variant, socketLocalIp)
-                    val initPacket = PtpPacketBuilder.buildCameraVendorLegacyInitCommandRequest(
-                        friendlyName = clientName,
-                        clientIp = initClientIp,
-                    )
-                    Log.d(
-                        TAG,
-                        "Sending ${variant.label} INIT socketLocalIp=$socketLocalIp clientIp=$initClientIp bytes=${initPacket.size}",
-                    )
-                    onInitPacket(variant.label, socketLocalIp, initClientIp, initPacket)
-                    cmd.getOutputStream().write(initPacket)
-                    cmd.getOutputStream().flush()
-                    delay(50)
-
-                    val ack = readStandardPacket(cmd.getInputStream())
-                    if (ack.type == PtpPacketType.INIT_COMMAND_ACK && ack.payload.size >= 4) {
-                        val connectionNumber = ByteBuffer.wrap(ack.payload, 0, 4)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .int
-                        Log.d(TAG, "INIT ack connectionNumber=$connectionNumber variant=${variant.label}")
-                        cmd.soTimeout = commandReadTimeoutMs
-                        lastError = null
-                        break
-                    } else {
-                        throw IllegalStateException("PTP INIT failed: packetType=0x${ack.type.toString(16)}")
-                    }
-                } catch (error: Throwable) {
-                    if (error is CancellationException) throw error
-                    lastError = error
-                    Log.w(TAG, "PTP INIT variant failed: ${variant.label}: $error")
-                    runCatching { cmd.close() }
-                    if (cmdSocket === cmd) cmdSocket = null
-                }
-            }
-            if (lastError != null || cmdSocket == null) {
-                throw lastError ?: IllegalStateException("PTP INIT failed")
+        resetProtocolState()
+        var lastError: Throwable? = null
+        for (variant in CameraVendorPtpInitPolicy.legacyInitVariants()) {
+            try {
+                openTransportOnce(host, socketFactory, connectTimeoutMs, initReadTimeoutMs)
+                initializePtpOnce(variant, clientName, commandReadTimeoutMs, onInitPacket)
+                lastError = null
+                break
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                lastError = error
+                Log.w(TAG, "PTP INIT variant failed: ${variant.label}: $error")
+                closeTransportSocket()
             }
         }
+        if (lastError != null || cmdSocket == null) {
+            throw lastError ?: IllegalStateException("PTP INIT failed")
+        }
 
-        sendCommand(PtpOpCode.OPEN_SESSION, listOf(1))
+        openSessionOnce()
         if (confirmGalleryMode) {
             confirmCameraVendorGalleryMode()
         }
+    }
+
+    suspend fun openTransportOnce(
+        host: String = CameraVendorConst.DEFAULT_CAMERA_IP,
+        socketFactory: SocketFactory? = null,
+        connectTimeoutMs: Int = CameraVendorPtpConnectionStartupPolicy.OPEN_ATTEMPT_TIMEOUT_MS.toInt(),
+        initReadTimeoutMs: Int = CameraVendorPtpConnectionStartupPolicy.INIT_ACK_READ_TIMEOUT_MS.toInt(),
+    ): PtpTransportOpenResult = withContext(Dispatchers.IO) {
+        check(cmdSocket == null) { "PTP transport is already open" }
+        val cmd = PtpConnectionSocketPolicy.createSocket(socketFactory)
+        try {
+            cmd.tcpNoDelay = true
+            cmd.receiveBufferSize = 2 * 1024 * 1024
+            cmd.sendBufferSize = 2 * 1024 * 1024
+            cmd.connect(InetSocketAddress(host, CameraVendorConst.COMMAND_PORT), connectTimeoutMs)
+            cmd.soTimeout = initReadTimeoutMs
+            cmdSocket = cmd
+            PtpTransportOpenResult(host, CameraVendorConst.COMMAND_PORT, cmd.localAddress?.hostAddress)
+        } catch (error: Throwable) {
+            runCatching { cmd.close() }
+            if (cmdSocket === cmd) cmdSocket = null
+            throw error
+        }
+    }
+
+    suspend fun reopenTransportForInitRetry() {
+        check(cmdSocket != null) { "PTP transport is not open" }
+        closeTransportSocket()
+    }
+
+    suspend fun initializePtpOnce(
+        variant: CameraVendorPtpInitVariant,
+        clientName: String = "CamTransfer",
+        commandReadTimeoutMs: Int = CameraVendorPtpConnectionStartupPolicy.COMMAND_READ_TIMEOUT_MS.toInt(),
+        onInitPacket: (label: String, socketLocalIp: String?, clientIp: String?, packet: ByteArray) -> Unit = { _, _, _, _ -> },
+    ): PtpInitAcknowledgement = withContext(Dispatchers.IO) {
+        val cmd = cmdSocket ?: throw IllegalStateException("PTP transport is not open")
+        val socketLocalIp = cmd.localAddress?.hostAddress
+        val initClientIp = CameraVendorPtpInitPolicy.clientIpForVariant(variant, socketLocalIp)
+        val initPacket = PtpPacketBuilder.buildCameraVendorLegacyInitCommandRequest(
+            friendlyName = clientName,
+            clientIp = initClientIp,
+        )
+        Log.d(
+            TAG,
+            "Sending ${variant.label} INIT socketLocalIp=$socketLocalIp clientIp=$initClientIp bytes=${initPacket.size}",
+        )
+        onInitPacket(variant.label, socketLocalIp, initClientIp, initPacket)
+        cmd.getOutputStream().write(initPacket)
+        cmd.getOutputStream().flush()
+        delay(50)
+
+        val ack = readStandardPacket(cmd.getInputStream())
+        if (ack.type != PtpPacketType.INIT_COMMAND_ACK || ack.payload.size < 4) {
+            throw PtpInitRejectedException("PTP INIT failed: packetType=0x${ack.type.toString(16)}")
+        }
+        val connectionNumber = ByteBuffer.wrap(ack.payload, 0, 4)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .int
+        Log.d(TAG, "INIT ack connectionNumber=$connectionNumber variant=${variant.label}")
+        cmd.soTimeout = commandReadTimeoutMs
+        PtpInitAcknowledgement(variant, socketLocalIp, initClientIp, connectionNumber)
+    }
+
+    suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOperationResponse {
+        val response = sendCommand(PtpOpCode.OPEN_SESSION, listOf(sessionNumber))
         sessionOpen = true
+        return response
     }
 
     suspend fun confirmCameraVendorGalleryMode() {
-        performOfficialImageViewModeSetup()
+        val inspection = inspectCameraVendorGalleryFunctionOnce()
+        bootstrapCameraVendorGallerySessionOnce(inspection)
         sessionOpen = true
     }
 
@@ -209,10 +260,16 @@ class PtpConnection {
             runCatching { sendCommand(PtpOpCode.CLOSE_SESSION) }
         }
         sessionOpen = false
-        withContext(Dispatchers.IO) {
-            runCatching { socket?.close() }
-        }
-        cmdSocket = null
+        closeTransportSocket(socket)
+        resetProtocolState()
+    }
+
+    private suspend fun closeTransportSocket(socket: Socket? = cmdSocket) {
+        withContext(Dispatchers.IO) { runCatching { socket?.close() } }
+        if (cmdSocket === socket) cmdSocket = null
+    }
+
+    private fun resetProtocolState() {
         transactionId = 0
         specifiedObjectHandles = emptyList()
         specifiedObjectCount = null
@@ -220,12 +277,12 @@ class PtpConnection {
         specifiedObjectHandlesByFormatMask = emptyMap()
     }
 
-    private suspend fun performOfficialImageViewModeSetup() {
+    suspend fun inspectCameraVendorGalleryFunctionOnce(): CameraVendorFunctionInspection {
         readDevicePropertyForDiagnostic(
             label = "Gallery setup D212 before DF01 set",
             code = CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT,
         )
-        readDevicePropertyForDiagnostic(
+        val functionModeData = readDevicePropertyForDiagnostic(
             label = "Gallery setup DF01 current client state",
             code = CameraVendorDevicePropCode.INIT_SEQUENCE,
         )
@@ -249,19 +306,32 @@ class PtpConnection {
         )
         val functionVersion = CameraVendorOfficialGalleryStartupPolicy.functionVersion(secondFunctionVersionData)
         val officialFunctionVersion = CameraVendorOfficialGalleryStartupPolicy.REMOTE_PHOTO_VIEW_EX_FUNCTION_VERSION
+        return CameraVendorFunctionInspection(
+            functionMode = functionModeData.littleEndianUInt16OrNull()?.toUInt(),
+            firstFunctionVersion = firstFunctionVersion.toUInt(),
+            cameraFunctionVersion = functionVersion.toUInt(),
+            selectedFunctionVersion = officialFunctionVersion.toUInt(),
+        )
+    }
+
+    suspend fun bootstrapCameraVendorGallerySessionOnce(
+        inspection: CameraVendorFunctionInspection,
+    ): CameraVendorFunctionInspection {
         Log.d(
             TAG,
             "Gallery setup DF28 writing official function version " +
-                "first=$firstFunctionVersion second=$functionVersion write=$officialFunctionVersion",
+                "first=${inspection.firstFunctionVersion} second=${inspection.cameraFunctionVersion} " +
+                "write=${inspection.selectedFunctionVersion}",
         )
         setDevicePropertyUInt32(
             CameraVendorDevicePropCode.REFERENCE_APP_IMAGE_HOST,
-            officialFunctionVersion,
+            inspection.selectedFunctionVersion.toInt(),
         )
         readDevicePropertyForDiagnostic(
             label = "Gallery setup D244 after DF28 set",
             code = CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_ACCESS_STATE,
         )
+        return inspection
     }
 
     suspend fun loadCameraVendorGalleryObjectHandles() {
@@ -305,7 +375,7 @@ class PtpConnection {
         val specifiedObjectCountData = traceGalleryStartupStep("D620-specified-object-count") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
         }
-        specifiedObjectCount = specifiedObjectCountData.uint32OrNull()
+        specifiedObjectCount = CameraVendorPtpDataParser.parseSpecifiedObjectCount(specifiedObjectCountData)
         Log.d(
             TAG,
             "SpecifiedObjectCount expected=${specifiedObjectCount ?: "unknown"} " +
@@ -314,21 +384,28 @@ class PtpConnection {
         val specifiedObjectHandlesData = traceGalleryStartupStep("D621-specified-object-handles") {
             readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
         }
-        specifiedObjectHandles = CameraVendorPtpDataParser.uint32Array(
-            specifiedObjectHandlesData
+        val validatedHandles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(
+            data = specifiedObjectHandlesData,
+            expectedCount = specifiedObjectCount,
         )
         Log.d(
             TAG,
             "SpecifiedObjectHandles " +
                 CameraVendorGalleryDiagnosticPolicy.handleSummary(
-                    handles = specifiedObjectHandles,
+                    handles = validatedHandles,
                     expectedCount = specifiedObjectCount,
                 ) + " bytes=${specifiedObjectHandlesData.size} head=${specifiedObjectHandlesData.headHex()}",
         )
+        specifiedObjectHandles = validatedHandles
+        CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
+            handles = validatedHandles,
+            expectedHandleCount = specifiedObjectCount,
+            countsByDate = specifiedObjectCountsByDate,
+        )
         specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask +
             (CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask() to specifiedObjectHandles)
-        traceGalleryStartupStep("D604-expanded-still-HEIF-RAW") {
-            readExpandedStillSpecifiedHandlesForOfficialStartup()
+        traceGalleryStartupStep("D604-format-hints-JPG-HEIF-RAW") {
+            readFormatHintSpecifiedHandlesForOfficialStartup()
         }
         Log.d(
             TAG,
@@ -425,9 +502,10 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readExpandedStillSpecifiedHandlesForOfficialStartup() {
-        for (mask in CameraVendorOfficialGalleryStartupPolicy.expandedStillFormatMasks()) {
+    private suspend fun readFormatHintSpecifiedHandlesForOfficialStartup() {
+        for (mask in CameraVendorOfficialGalleryStartupPolicy.formatHintMasks()) {
             val label = when (mask) {
+                CameraVendorSearchMode.FORMAT_JPEG -> "JPG"
                 CameraVendorSearchMode.FORMAT_HEIF -> "HEIF"
                 CameraVendorSearchMode.FORMAT_RAW -> "RAW"
                 else -> "0x${mask.toString(16)}"
@@ -498,9 +576,9 @@ class PtpConnection {
         )
         val groups = CameraVendorPtpDataParser.objectCountsByDate(groupsData)
         val countData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
-        val count = countData.uint32OrNull()
+        val count = CameraVendorPtpDataParser.parseSpecifiedObjectCount(countData)
         val handlesData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
-        val handles = CameraVendorPtpDataParser.uint32Array(handlesData)
+        val handles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(handlesData, count)
         specifiedObjectHandlesByFormatMask = specifiedObjectHandlesByFormatMask + (mask to handles)
         Log.d(
             TAG,
@@ -730,6 +808,11 @@ class PtpConnection {
 
     private fun littleEndianUInt16(value: Int): ByteArray =
         ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(value.toShort()).array()
+
+    private fun ByteArray.littleEndianUInt16OrNull(): Int? =
+        takeIf { size >= 2 }?.let {
+            ByteBuffer.wrap(it, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+        }
 
     private fun littleEndianUInt32(value: Int): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()

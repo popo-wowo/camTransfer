@@ -1,10 +1,6 @@
 package com.camtransfer.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -58,11 +54,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -92,11 +88,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
-import com.camtransfer.service.CameraFileSource
 import com.camtransfer.viewmodel.BrowseViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.hypot
@@ -104,8 +96,7 @@ import kotlin.math.hypot
 @Composable
 internal fun GalleryGridItem(
     file: CameraFile,
-    thumbnail: ByteArray?,
-    decodedThumbnailCache: GalleryDecodedThumbnailCache<Bitmap>,
+    decodedThumbnail: Bitmap?,
     modifier: Modifier = Modifier,
     isSelected: Boolean,
     downloadState: TransferState?,
@@ -119,42 +110,13 @@ internal fun GalleryGridItem(
             .background(Color(0xFFEDEBE5))
             .clickable { onOpen() }
     ) {
-        val thumb = thumbnail
-        if (thumb != null) {
-            val cacheKey = GalleryDecodedThumbnailCache.key(
-                file = file,
-                thumbnailSize = thumb.size,
-                maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
+        if (decodedThumbnail != null) {
+            Image(
+                bitmap = decodedThumbnail.asImageBitmap(),
+                contentDescription = file.info.filename,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
             )
-            val bitmap by produceState<Bitmap?>(
-                initialValue = decodedThumbnailCache.get(cacheKey),
-                cacheKey,
-                thumb,
-                decodedThumbnailCache,
-            ) {
-                if (value == null) {
-                    value = withContext(Dispatchers.Default) {
-                        decodeThumbnailBitmapForDisplay(
-                            file = file,
-                            data = thumb,
-                            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-                        )?.also { decoded ->
-                            decodedThumbnailCache.put(cacheKey, decoded)
-                        }
-                    }
-                }
-            }
-            val currentBitmap = bitmap
-            if (currentBitmap != null) {
-                Image(
-                    bitmap = currentBitmap.asImageBitmap(),
-                    contentDescription = file.info.filename,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-            } else {
-                PlaceholderBox(file)
-            }
         } else {
             PlaceholderBox(file)
         }

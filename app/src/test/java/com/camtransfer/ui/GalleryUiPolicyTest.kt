@@ -179,6 +179,31 @@ class GalleryUiPolicyTest {
     }
 
     @Test
+    fun galleryFormatProjectionUsesSharedFilterWithoutLosingExtendedStillHints() {
+        val files = listOf(
+            file(1, PtpObjectFormat.UNDEFINED, "20260813T081500")
+                .copy(formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE)),
+        )
+
+        assertEquals(
+            listOf(1),
+            GalleryUiPolicy.filteredFiles(
+                files,
+                GalleryFilterState(formats = setOf(GalleryFormatFilter.Heif)),
+                LocalDate.of(2026, 8, 13),
+            ).map { it.info.handle },
+        )
+        assertEquals(
+            listOf(1),
+            GalleryUiPolicy.filteredFiles(
+                files,
+                GalleryFilterState(formats = setOf(GalleryFormatFilter.Raw)),
+                LocalDate.of(2026, 8, 13),
+            ).map { it.info.handle },
+        )
+    }
+
+    @Test
     fun folderFilterIncludesFilesFromSelectedCameraFolders() {
         val today = LocalDate.of(2026, 5, 29)
         val files = listOf(
@@ -232,6 +257,20 @@ class GalleryUiPolicyTest {
         assertEquals(1, stats.formatCounts[GalleryFormatFilter.Jpg])
         assertEquals(0, stats.formatCounts[GalleryFormatFilter.Heif])
         assertEquals(0, stats.formatCounts[GalleryFormatFilter.Raw])
+    }
+
+    @Test
+    fun jpgFilterKeepsUnresolvedUnhintedPlaceholdersVisibleWhileMetadataIsLoading() {
+        val unresolved = file(1, PtpObjectFormat.UNDEFINED, "20260529")
+        val resolvedHeif = file(2, PtpObjectFormat.HEIF, "20260529")
+
+        val filtered = GalleryUiPolicy.filteredFiles(
+            files = listOf(unresolved, resolvedHeif),
+            state = GalleryFilterState(formats = setOf(GalleryFormatFilter.Jpg)),
+            today = LocalDate.of(2026, 5, 29),
+        )
+
+        assertEquals(listOf(1), filtered.map { it.info.handle })
     }
 
     @Test
@@ -641,7 +680,7 @@ class GalleryUiPolicyTest {
         ).first { it.exists() }.readText()
         val cardBlock = source.substring(
             source.indexOf("private fun HighDefinitionPreviewCard("),
-            source.indexOf("private fun hdRawDownloadLabel("),
+            source.indexOf("private fun HdQueueButton("),
         )
         val bottomBarBlock = source.substring(
             source.indexOf("private fun HighDefinitionPreviewBottomBar("),
@@ -654,6 +693,30 @@ class GalleryUiPolicyTest {
         assertTrue(cardBlock.contains("HdQueueButton("))
         assertTrue(bottomBarBlock.contains("onStartDownload"))
         assertTrue(bottomBarBlock.contains("\"下载\""))
+    }
+
+    @Test
+    fun highDefinitionPreviewDoesNotInferOrOfferRawCompanions() {
+        val sessionSource = listOf(
+            File("src/main/java/com/camtransfer/viewmodel/gallery/HighDefinitionPreviewSession.kt"),
+            File("app/src/main/java/com/camtransfer/viewmodel/gallery/HighDefinitionPreviewSession.kt"),
+        ).first { it.exists() }.readText()
+        val screenSource = listOf(
+            File("src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/HighDefinitionPreviewScreen.kt"),
+        ).first { it.exists() }.readText()
+        val browseSource = listOf(
+            File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+        ).first { it.exists() }.readText()
+
+        assertFalse(sessionSource.contains("val rawFile: CameraFile?"))
+        assertFalse(sessionSource.contains("handle - 1"))
+        assertFalse(sessionSource.contains("RAW_SIDECAR_HANDLE_DISTANCE"))
+        assertFalse(sessionSource.contains("bestRawSidecarFor"))
+        assertFalse(screenSource.contains("onQueueDownloadRaw"))
+        assertFalse(screenSource.contains("hdRawDownloadLabel"))
+        assertFalse(browseSource.contains("onQueueDownloadRaw"))
     }
 
     @Test
@@ -681,13 +744,13 @@ class GalleryUiPolicyTest {
         ).first { it.exists() }.readText()
         val browseCall = source.substring(
             source.indexOf("BrowseScreen("),
-            source.indexOf("                onDisconnect = {"),
+            source.indexOf("            onDisconnect = {"),
         )
 
         assertTrue(browseCall.contains("onQueueDownloadSelected = { files ->"))
-        assertTrue(browseCall.contains("transferVM.enqueue("))
+        assertTrue(browseCall.contains("runtimeVM.enqueue("))
         assertTrue(browseCall.contains("onStartQueuedDownloads = {"))
-        assertTrue(browseCall.contains("transferVM.startQueuedTransfer("))
+        assertTrue(browseCall.contains("runtimeVM.startQueuedTransfer("))
     }
 
     @Test
@@ -697,14 +760,13 @@ class GalleryUiPolicyTest {
             File("app/src/main/java/com/camtransfer/MainActivity.kt"),
         ).first { it.exists() }.readText()
         val albumExitBlock = source.substring(
-            source.indexOf("fun exitCameraAlbumToConnect("),
-            source.indexOf("    LaunchedEffect(debugEnterGallery", source.indexOf("fun exitCameraAlbumToConnect(")),
+            source.indexOf("            onDisconnect = {"),
+            source.indexOf("        )", source.indexOf("            onDisconnect = {")),
         )
 
-        assertTrue(source.contains("browseVM.clearHighDefinitionPreviewSessionCache("))
-        assertTrue(albumExitBlock.contains("browseVM.clearHighDefinitionPreviewSessionCache("))
-        assertTrue(albumExitBlock.contains("connectionVM.disconnect()"))
-        assertTrue(source.contains("onDisconnect = { exitCameraAlbumToConnect(reason = \"album-exit\") }"))
+        assertTrue(albumExitBlock.contains("browseVM.reset()"))
+        assertTrue(albumExitBlock.contains("runtimeVM.disconnect()"))
+        assertTrue(albumExitBlock.contains("currentScreen = Screen.CONNECT"))
     }
 
     @Test
@@ -718,7 +780,7 @@ class GalleryUiPolicyTest {
             source.indexOf("    if (showsDisclaimer)", source.indexOf("        Screen.TRANSFER -> TransferScreen(")),
         )
 
-        assertTrue(transferBlock.contains("returnFromTransferToBrowse()"))
+        assertTrue(transferBlock.contains("onBack = { currentScreen = Screen.BROWSE }"))
         assertFalse(transferBlock.contains("disconnect()"))
     }
 
@@ -772,11 +834,20 @@ class GalleryUiPolicyTest {
     }
 
     @Test
-    fun downloadCenterAllowsReturningToGalleryWhileQueueIsActive() {
-        assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1))
+    fun downloadCenterRequiresPauseBeforeReturningWhileTransferIsActive() {
+        assertFalse(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1))
         assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 0))
         assertTrue(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 1))
         assertFalse(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 0))
+    }
+
+    @Test
+    fun downloadCenterUsesRuntimeActivityWhenItemProjectionHasNoActiveRows() {
+        assertFalse(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 0, isTransferring = true))
+        assertTrue(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 0, isTransferring = true))
+        assertFalse(DownloadCenterActionPolicy.canClearRecords(totalCount = 3, activeCount = 0, isTransferring = true))
+        assertTrue(DownloadCenterActionPolicy.canReturnToGallery(activeCount = 1, isTransferring = false))
+        assertFalse(DownloadCenterActionPolicy.canPauseDownloads(activeCount = 1, isTransferring = false))
     }
 
     @Test
@@ -793,13 +864,15 @@ class GalleryUiPolicyTest {
             File("app/src/main/java/com/camtransfer/ui/TransferScreen.kt"),
         ).first { it.exists() }.readText()
 
-        assertTrue(source.contains("val canReturnToGallery = !isTransferring && DownloadCenterActionPolicy.canReturnToGallery(activeCount)"))
-        assertTrue(source.contains("BackHandler"))
-        assertTrue(source.contains("if (canReturnToGallery)"))
-        assertTrue(source.contains("enabled = canReturnToGallery"))
+        assertTrue(source.contains("BackHandler(onBack = requestBack)"))
+        assertTrue(source.contains("onBack = requestBack"))
+        assertTrue(source.contains("onPauseDownloads = requestBack"))
+        assertTrue(source.contains("exitState.confirmPause(onPauseDownloads, onBack)"))
+        assertTrue(source.contains("onDismissRequest = exitState::continueDownloading"))
+        assertTrue(source.contains("enabled = !isPausing"))
         assertTrue(source.contains("DownloadCenterActionPolicy.pauseDownloadsLabel"))
-        assertTrue(source.contains("DownloadCenterActionPolicy.canPauseDownloads(activeCount)"))
-        assertTrue(source.contains("DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount)"))
+        assertTrue(source.contains("DownloadCenterActionPolicy.canPauseDownloads(activeCount, isTransferring)"))
+        assertTrue(source.contains("DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount, isTransferring)"))
     }
 
     @Test
@@ -1034,21 +1107,14 @@ class GalleryUiPolicyTest {
     }
 
     @Test
-    fun cameraGalleryKeepsPinchColumnsAndThumbnailPrefetchUsesCurrentColumnCount() {
+    fun cameraGalleryPersistsPinchColumnPreference() {
         val source = listOf(
             File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
             File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
         ).first { it.exists() }.readText()
-        val thumbnailRequestBlock = source.substring(
-            source.indexOf("val thumbnailRequestHandles"),
-            source.indexOf("val selectableFilteredHandles"),
-        )
-
         assertTrue(source.contains("var columnCount by remember"))
         assertTrue(source.contains("prefs.getInt(\"columnCount\""))
         assertTrue(source.contains("prefs.edit().putInt(\"columnCount\", newCount).apply()"))
-        assertTrue(thumbnailRequestBlock.contains("columnCount = columnCount"))
-        assertFalse(thumbnailRequestBlock.contains("GalleryColumnLayoutPolicy.DEFAULT_COLUMNS"))
     }
 
     @Test
@@ -1111,71 +1177,6 @@ class GalleryUiPolicyTest {
         )
         assertEquals(1, GalleryThumbnailDecodePolicy.sampleSize(width = 640, height = 480))
         assertEquals(1, GalleryThumbnailDecodePolicy.sampleSize(width = 0, height = 0))
-    }
-
-    @Test
-    fun decodedThumbnailCacheReusesSameThumbnailIdentity() {
-        val cache = GalleryDecodedThumbnailCache<String>(maxEntries = 2)
-        val file = file(42, PtpObjectFormat.JPEG, "20260529T081500")
-        val key = GalleryDecodedThumbnailCache.key(
-            file = file,
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-
-        cache.put(key, "bitmap-42")
-
-        assertEquals("bitmap-42", cache.get(key))
-    }
-
-    @Test
-    fun decodedThumbnailCacheMissesWhenObjectIdentityChanges() {
-        val cache = GalleryDecodedThumbnailCache<String>(maxEntries = 2)
-        val file = file(42, PtpObjectFormat.JPEG, "20260529T081500")
-        val changedFile = file.copy(info = file.info.copy(compressedSize = 2048))
-        val originalKey = GalleryDecodedThumbnailCache.key(
-            file = file,
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-        val changedKey = GalleryDecodedThumbnailCache.key(
-            file = changedFile,
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-
-        cache.put(originalKey, "bitmap-42")
-
-        assertEquals(null, cache.get(changedKey))
-    }
-
-    @Test
-    fun decodedThumbnailCacheEvictsLeastRecentlyUsedEntry() {
-        val cache = GalleryDecodedThumbnailCache<String>(maxEntries = 2)
-        val first = GalleryDecodedThumbnailCache.key(
-            file = file(1, PtpObjectFormat.JPEG, "20260529T081500"),
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-        val second = GalleryDecodedThumbnailCache.key(
-            file = file(2, PtpObjectFormat.JPEG, "20260529T081500"),
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-        val third = GalleryDecodedThumbnailCache.key(
-            file = file(3, PtpObjectFormat.JPEG, "20260529T081500"),
-            thumbnailSize = 128,
-            maxDecodedSide = GalleryThumbnailDecodePolicy.GRID_MAX_DECODED_SIDE,
-        )
-
-        cache.put(first, "one")
-        cache.put(second, "two")
-        assertEquals("one", cache.get(first))
-        cache.put(third, "three")
-
-        assertEquals("one", cache.get(first))
-        assertEquals(null, cache.get(second))
-        assertEquals("three", cache.get(third))
     }
 
     @Test
@@ -1301,6 +1302,21 @@ class GalleryUiPolicyTest {
 
         assertTrue(previewDialogCall.contains("canChangeTransferMode = canChangeTransferMode"))
         assertTrue(previewDialogCall.contains("onPreferenceChanged = onPreferenceChanged"))
+    }
+
+    @Test
+    fun previewDismissRoutesThroughViewModelRuntimeExitBeforeClosingUi() {
+        val source = listOf(
+            File("src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+            File("app/src/main/java/com/camtransfer/ui/BrowseScreen.kt"),
+        ).first { it.exists() }.readText()
+        val previewDialogCall = source.substring(
+            source.indexOf("PhotoPreviewDialog("),
+            source.indexOf("        )\n    }\n\n    Scaffold("),
+        )
+
+        assertTrue(previewDialogCall.contains("onDismiss = { viewModel.dismissPreview { previewFile = null } }"))
+        assertFalse(previewDialogCall.contains("onDismiss = { previewFile = null }"))
     }
 
     @Test

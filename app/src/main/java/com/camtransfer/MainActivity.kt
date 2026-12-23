@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +24,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.ContentScale
@@ -40,14 +42,18 @@ import com.camtransfer.ui.CamTransferTheme
 import com.camtransfer.ui.ConnectScreen
 import com.camtransfer.ui.GalleryTransferModeUiPolicy
 import com.camtransfer.ui.TransferScreen
+import com.camtransfer.ui.QuickDownloadSettingsMode
+import com.camtransfer.ui.QuickDownloadSettingsSaveAction
+import com.camtransfer.ui.QuickDownloadSettingsScreen
+import com.camtransfer.ui.MainActivityDestination
+import com.camtransfer.ui.MainActivityNavigationPolicy
+import com.camtransfer.quickdownload.QuickDownloadEntryIntent
+import com.camtransfer.runtime.CameraRuntimeNavigationEffect
 import com.camtransfer.model.TransferDownloadMode
-import com.camtransfer.service.CameraFileSource
 import com.camtransfer.service.DiagnosticLog
-import com.camtransfer.service.WiredCameraService
 import com.camtransfer.viewmodel.BrowseViewModel
+import com.camtransfer.viewmodel.CameraRuntimeViewModel
 import com.camtransfer.viewmodel.ConnectionState
-import com.camtransfer.viewmodel.ConnectionViewModel
-import com.camtransfer.viewmodel.TransferViewModel
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
@@ -57,6 +63,8 @@ import kotlinx.coroutines.withContext
 import androidx.lifecycle.lifecycleScope
 
 class MainActivity : ComponentActivity() {
+
+    private val runtimeViewModel by viewModels<CameraRuntimeViewModel>()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -96,13 +104,23 @@ class MainActivity : ComponentActivity() {
                             onDismiss = {},
                         )
                     } else if (trialAccess.canUse) {
-                        CamTransferApp(trialDays = trialDays())
+                        CamTransferApp(runtimeVM = runtimeViewModel, trialDays = trialDays())
                     } else {
                         TrialExpiredScreen(trialAccess, trialDays = trialDays())
                     }
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runtimeViewModel.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        runtimeViewModel.setAppForeground(false)
+        super.onStop()
     }
 
     private fun requestMissingPermissions() {
@@ -142,209 +160,142 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { CONNECT, BROWSE, TRANSFER }
+enum class Screen { CONNECT, BROWSE, TRANSFER, QUICK_SETTINGS }
 
 @Composable
-fun CamTransferApp(trialDays: Long) {
+fun CamTransferApp(
+    runtimeVM: CameraRuntimeViewModel,
+    trialDays: Long,
+) {
     val context = LocalContext.current
-    val debugEnterGallery = (context as? MainActivity)?.shouldDebugEnterGallery() == true
-    val connectionVM: ConnectionViewModel = viewModel()
     val browseVM: BrowseViewModel = viewModel()
-    val transferVM: TransferViewModel = viewModel()
-    val connectionState by connectionVM.state.collectAsState()
-    val galleryConnectionEvent by connectionVM.galleryConnectionEvent.collectAsState()
-    val scope = rememberCoroutineScope()
-    val wiredCameraService = remember { WiredCameraService(context.applicationContext) }
+    val runtimeGallery by runtimeVM.galleryPresentation.collectAsState()
+    val runtimeSnapshot by runtimeVM.snapshot.collectAsState()
+    val mediaSession = (runtimeSnapshot.session as? com.camtransfer.runtime.CameraSessionState.TransportReady)?.identity
+    val runtimeGalleryIntents by runtimeVM.galleryIntents.collectAsState()
+    val navigationEffect by runtimeVM.navigationEffect.collectAsState()
+    val quickDownloadRuleState by runtimeVM.quickDownloadRuleState.collectAsState()
+    val pairedCameras by runtimeVM.pairedCameras.collectAsState()
+    val selectedCameraID by runtimeVM.selectedCameraId.collectAsState()
+    val transferItems by runtimeVM.items.collectAsState()
+    val downloadedItems by runtimeVM.downloadedItems.collectAsState()
+    val isTransferring by runtimeVM.isTransferring.collectAsState()
+    val preferCompressedDownloads by runtimeVM.preferCompressedDownloads.collectAsState()
 
-    var currentScreen by remember { mutableStateOf(Screen.CONNECT) }
+    var currentScreen by rememberSaveable { mutableStateOf(Screen.CONNECT) }
+    var quickSettingsCameraID by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickSettingsSaveOnly by rememberSaveable { mutableStateOf(false) }
     var showsDisclaimer by remember { mutableStateOf(false) }
     var wiredError by remember { mutableStateOf<String?>(null) }
-    var activeCameraSource by remember { mutableStateOf<CameraFileSource?>(null) }
-    var isWiredImport by remember { mutableStateOf(false) }
-    var isReturningToConnect by remember { mutableStateOf(false) }
-    var lastHandledGalleryConnectionEvent by remember { mutableStateOf(0L) }
-    var debugEnterGalleryHandled by remember { mutableStateOf(false) }
 
-    fun openWirelessBrowse() {
-        isReturningToConnect = false
-        isWiredImport = false
-        activeCameraSource = connectionVM.cameraService
-        transferVM.switchSource(connectionVM.cameraService)
-        browseVM.reset()
-        currentScreen = Screen.BROWSE
+    LaunchedEffect(runtimeGallery, runtimeGalleryIntents) {
+        browseVM.attach(runtimeGallery, runtimeGalleryIntents)
     }
-
-    fun returnFromTransferToBrowse() {
-        val cameraSource = activeCameraSource ?: connectionVM.cameraService
-        DiagnosticLog.append(context, "Navigation", "Return from transfer to browse; resume gallery loading")
-        browseVM.resumeGalleryLoadingAfterTransfer(cameraSource)
-        currentScreen = Screen.BROWSE
-    }
-
-    fun exitCameraAlbumToConnect(reason: String) {
-        val cameraSource = activeCameraSource ?: connectionVM.cameraService
-        DiagnosticLog.append(context, "Navigation", "Exit camera album reason=$reason; disconnect camera source")
-        isReturningToConnect = true
-        browseVM.clearHighDefinitionPreviewSessionCache(cameraSource, reason = reason)
-        browseVM.reset()
-        scope.launch {
-            if (isWiredImport) {
-                wiredCameraService.disconnect()
-            } else {
-                connectionVM.disconnect()
-            }
+    LaunchedEffect(navigationEffect?.effectID) {
+        val effect: CameraRuntimeNavigationEffect = navigationEffect ?: return@LaunchedEffect
+        currentScreen = when (MainActivityNavigationPolicy.destinationFor(effect.destination)) {
+            MainActivityDestination.CONNECT -> Screen.CONNECT
+            MainActivityDestination.GALLERY -> Screen.BROWSE
         }
-        isWiredImport = false
-        activeCameraSource = null
-        currentScreen = Screen.CONNECT
+        runtimeVM.acknowledgeNavigationEffect(effect.effectID)
     }
 
-    LaunchedEffect(debugEnterGallery, connectionState) {
-        if (
-            debugEnterGallery &&
-            !debugEnterGalleryHandled &&
-            BuildConfig.DEBUG &&
-            connectionState == ConnectionState.PAIRED
-        ) {
-            debugEnterGalleryHandled = true
-            DiagnosticLog.append(context, "Debug", "Auto entering gallery from debug intent after startup delay")
-            delay(DEBUG_ENTER_GALLERY_STARTUP_DELAY_MS)
-            connectionVM.enterCameraAlbum()
-        }
-    }
-
-    LaunchedEffect(connectionState) {
-        if (connectionState != ConnectionState.CONNECTED) {
-            isReturningToConnect = false
-        }
-        if (
-            CameraScreenRoutePolicy.shouldReturnToConnect(
-                isWiredImport = isWiredImport,
-                hasActiveCameraSource = activeCameraSource != null,
-                connectionState = connectionState,
-                currentScreen = currentScreen,
-            )
-        ) {
-            DiagnosticLog.append(context, "Navigation", "Return to connect state=$connectionState screen=$currentScreen")
-            activeCameraSource?.let { source ->
-                browseVM.clearHighDefinitionPreviewSessionCache(source, reason = "return-connect")
-            }
-            currentScreen = Screen.CONNECT
-        }
-    }
-
-    LaunchedEffect(galleryConnectionEvent, connectionState, currentScreen) {
-        if (
-            CameraScreenRoutePolicy.shouldOpenBrowseFromGalleryConnectionEvent(
-                lastHandledGalleryConnectionEvent = lastHandledGalleryConnectionEvent,
-                galleryConnectionEvent = galleryConnectionEvent,
-                isReturningToConnect = isReturningToConnect,
-                connectionState = connectionState,
-                currentScreen = currentScreen,
-            )
-        ) {
-            lastHandledGalleryConnectionEvent = galleryConnectionEvent
-            DiagnosticLog.append(context, "Navigation", "Open browse event=$galleryConnectionEvent state=$connectionState")
-            openWirelessBrowse()
-        }
-    }
+    val cameraDisplayName = pairedCameras
+        .firstOrNull { it.cameraId == selectedCameraID }
+        ?.let { it.localDisplayName ?: it.deviceName }
+        ?: "Camera"
 
     when (currentScreen) {
         Screen.CONNECT -> ConnectScreen(
-            viewModel = connectionVM,
-            onOpenWiredImport = {
-                scope.launch {
-                    wiredError = null
-                    runCatching {
-                        wiredCameraService.connectFirstAvailableDevice()
-                    }.onSuccess {
-                        isWiredImport = true
-                        activeCameraSource = wiredCameraService
-                        transferVM.switchSource(wiredCameraService)
-                        browseVM.reset()
-                        currentScreen = Screen.BROWSE
-                    }.onFailure { error ->
-                        wiredError = error.message ?: "有线相机连接失败"
+            viewModel = runtimeVM,
+            onQuickDownload = { cameraID ->
+                when (val intent = runtimeVM.quickDownloadEntry(cameraID)) {
+                    is QuickDownloadEntryIntent.ConfigureAndStart -> {
+                        quickSettingsCameraID = intent.cameraID
+                        quickSettingsSaveOnly = false
+                        currentScreen = Screen.QUICK_SETTINGS
                     }
+                    is QuickDownloadEntryIntent.StartSaved -> runtimeVM.startSavedQuickDownload(intent)
+                    is QuickDownloadEntryIntent.SaveOnly -> Unit
                 }
+            },
+            onOpenQuickDownloadSettings = {
+                quickSettingsCameraID = null
+                quickSettingsSaveOnly = true
+                currentScreen = Screen.QUICK_SETTINGS
+            },
+            onOpenWiredImport = {
+                wiredError = "有线导入正在迁移到统一 Runtime，当前构建不会启动旧的独立 USB Owner。"
             },
             onShareDiagnosticLog = { (context as? MainActivity)?.shareDiagnosticLog() },
             onShowDisclaimer = { showsDisclaimer = true },
         )
-        Screen.BROWSE -> {
-            val cameraSource = activeCameraSource ?: connectionVM.cameraService
-            transferVM.init(cameraSource)
-            val transferItems by transferVM.items.collectAsState()
-            val downloadedItems by transferVM.downloadedItems.collectAsState()
-            val isTransferring by transferVM.isTransferring.collectAsState()
-            val preferCompressedDownloads by connectionVM.preferCompressedDownloads.collectAsState()
-            BrowseScreen(
-                viewModel = browseVM,
-                cameraSource = cameraSource,
-                transferItems = transferItems,
-                downloadedItems = downloadedItems,
-                isTransferring = isTransferring,
-                preferCompressedDownloads = preferCompressedDownloads,
-                canChangeTransferMode = GalleryTransferModeUiPolicy.canChangeTransferMode(isTransferring),
-                onFilesLoaded = { files -> transferVM.syncDownloadedFiles(files) },
-                onPreferenceChanged = connectionVM::setPreferCompressedDownloads,
-                onQueueDownloadSelected = { files ->
-                    transferVM.init(cameraSource)
-                    transferVM.enqueue(
-                        files = files,
-                        downloadMode = if (preferCompressedDownloads) {
-                            TransferDownloadMode.COMPRESSED
-                        } else {
-                            TransferDownloadMode.ORIGINAL
-                        },
-                    )
-                },
-                onCancelQueuedDownloads = { files ->
-                    transferVM.init(cameraSource)
-                    transferVM.removePending(files)
-                },
-                onDownloadSelected = { files ->
-                    transferVM.init(cameraSource)
-                    transferVM.startTransfer(
-                        files = files,
-                        downloadMode = if (preferCompressedDownloads) {
-                            TransferDownloadMode.COMPRESSED
-                        } else {
-                            TransferDownloadMode.ORIGINAL
-                        },
-                        beforeStart = {
-                            browseVM.prepareGalleryLoadingForTransfer(cameraSource)
-                        },
-                    )
-                    currentScreen = CameraScreenRoutePolicy.screenAfterDownloadStarted(currentScreen)
-                },
-                onStartQueuedDownloads = {
-                    transferVM.init(cameraSource)
-                    transferVM.startQueuedTransfer(
-                        downloadMode = if (preferCompressedDownloads) {
-                            TransferDownloadMode.COMPRESSED
-                        } else {
-                            TransferDownloadMode.ORIGINAL
-                        },
-                        beforeStart = {
-                            browseVM.prepareGalleryLoadingForTransfer(cameraSource)
-                        },
-                    )
-                    currentScreen = Screen.TRANSFER
-                },
-                onOpenDownloads = { currentScreen = Screen.TRANSFER },
-                onDisconnect = { exitCameraAlbumToConnect(reason = "album-exit") },
-            )
-        }
-        Screen.TRANSFER -> TransferScreen(
-            viewModel = transferVM,
-            onBack = { returnFromTransferToBrowse() },
-            onClearDownloadCache = { transferVM.clearDownloadedCache() },
-            onPauseDownloads = {
-                transferVM.pauseTransfers {
-                    returnFromTransferToBrowse()
-                }
+        Screen.BROWSE -> BrowseScreen(
+            viewModel = browseVM,
+            cameraDisplayName = cameraDisplayName,
+            transferItems = transferItems.filter { it.sourceSession == mediaSession },
+            downloadedItems = downloadedItems.filter { it.sourceSession == mediaSession },
+            isTransferring = isTransferring,
+            preferCompressedDownloads = preferCompressedDownloads,
+            canChangeTransferMode = GalleryTransferModeUiPolicy.canChangeTransferMode(isTransferring),
+            onFilesLoaded = runtimeVM::syncDownloadedFiles,
+            onPreferenceChanged = runtimeVM::setPreferCompressedDownloads,
+            onQueueDownloadSelected = { files ->
+                runtimeVM.enqueue(
+                    files,
+                    if (preferCompressedDownloads) TransferDownloadMode.COMPRESSED else TransferDownloadMode.ORIGINAL,
+                )
             },
+            onCancelQueuedDownloads = runtimeVM::removePending,
+            onDownloadSelected = { files ->
+                runtimeVM.startTransfer(
+                    files,
+                    if (preferCompressedDownloads) TransferDownloadMode.COMPRESSED else TransferDownloadMode.ORIGINAL,
+                )
+                currentScreen = Screen.TRANSFER
+            },
+            onStartQueuedDownloads = {
+                runtimeVM.startQueuedTransfer(
+                    if (preferCompressedDownloads) TransferDownloadMode.COMPRESSED else TransferDownloadMode.ORIGINAL,
+                )
+                currentScreen = Screen.TRANSFER
+            },
+            onOpenDownloads = { currentScreen = Screen.TRANSFER },
+            onDisconnect = {
+                browseVM.reset()
+                runtimeVM.disconnect()
+                currentScreen = Screen.CONNECT
+            },
+        )
+        Screen.TRANSFER -> TransferScreen(
+            viewModel = runtimeVM,
+            onBack = { currentScreen = Screen.BROWSE },
+            onClearDownloadCache = runtimeVM::clearDownloadedCache,
+            onPauseDownloads = { onPaused, onFailure ->
+                runtimeVM.pauseTransfers(onPaused = onPaused, onFailure = onFailure)
+            },
+        )
+        Screen.QUICK_SETTINGS -> QuickDownloadSettingsScreen(
+            initialRule = quickDownloadRuleState.rule,
+            mode = if (quickSettingsSaveOnly) {
+                QuickDownloadSettingsMode.SaveOnly
+            } else {
+                QuickDownloadSettingsMode.ConfigureAndStart(requireNotNull(quickSettingsCameraID))
+            },
+            onSave = { action ->
+                val saved = when (action) {
+                    is QuickDownloadSettingsSaveAction.ConfigureAndStart -> runtimeVM.saveQuickDownload(
+                        QuickDownloadEntryIntent.ConfigureAndStart(action.cameraID),
+                        action.rule,
+                    )
+                    is QuickDownloadSettingsSaveAction.SaveOnly -> runtimeVM.saveQuickDownload(
+                        QuickDownloadEntryIntent.SaveOnly(action.rule),
+                        action.rule,
+                    )
+                }
+                if (saved) currentScreen = Screen.CONNECT
+            },
+            onCancel = { currentScreen = Screen.CONNECT },
         )
     }
 
@@ -372,19 +323,6 @@ fun CamTransferApp(trialDays: Long) {
 }
 
 internal object CameraScreenRoutePolicy {
-    fun shouldOpenBrowseFromGalleryConnectionEvent(
-        lastHandledGalleryConnectionEvent: Long,
-        galleryConnectionEvent: Long,
-        isReturningToConnect: Boolean,
-        connectionState: ConnectionState,
-        currentScreen: Screen,
-    ): Boolean =
-        galleryConnectionEvent > 0 &&
-            galleryConnectionEvent != lastHandledGalleryConnectionEvent &&
-            !isReturningToConnect &&
-            connectionState == ConnectionState.CONNECTED &&
-            currentScreen == Screen.CONNECT
-
     fun shouldReturnToConnect(
         isWiredImport: Boolean,
         hasActiveCameraSource: Boolean,

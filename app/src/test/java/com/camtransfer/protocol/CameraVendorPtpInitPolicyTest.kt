@@ -28,4 +28,28 @@ class CameraVendorPtpInitPolicyTest {
             CameraVendorPtpInitPolicy.clientIpForVariant(variants[1], "192.168.0.138"),
         )
     }
+
+    @Test
+    fun strategySelectsExactlyOneInitVariantPerEngineAttempt() {
+        assertEquals(
+            true,
+            CameraVendorPtpInitPolicy.variantForStrategy("current-baseline-client-ip").includeClientIpInGuid,
+        )
+        assertEquals(
+            false,
+            CameraVendorPtpInitPolicy.variantForStrategy("current-baseline-zero-ip").includeClientIpInGuid,
+        )
+    }
+
+    @Test
+    fun baselineSequenceKeepsClientIpThenZeroIpFallbackAuditable() {
+        val sequence = CameraVendorPtpInitPolicy.sequenceForStrategy("current-baseline-sequence")
+
+        assertEquals(
+            listOf("current-baseline-client-ip", "current-baseline-zero-ip"),
+            sequence.map { it.first },
+        )
+        assertEquals(true, sequence.first().second.includeClientIpInGuid)
+        assertEquals(false, sequence.last().second.includeClientIpInGuid)
+    }
 }

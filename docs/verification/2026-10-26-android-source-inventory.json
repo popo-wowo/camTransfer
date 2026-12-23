@@ -1,0 +1,790 @@
+{
+  "captured": "2026-10-26 Asia/Shanghai",
+  "note": "Read-only snapshot; hashes refer to original worktrees, not integrated outputs. No patches or credentials are included.",
+  "sources": [
+    {
+      "path": "/Users/g01d-01-1224/.codex/worktrees/f6df/camtransfer",
+      "head": "75c3dc53f1d1fbbcb0e7b713fb8d29e8f30f3835",
+      "branch": "codex/android-dynamic-multimodel-terminal",
+      "tracked_diff_sha256": "023f5b456c4e99a2f2087bc7726069459ffef1592ed699cc81c58f526c56d8cf",
+      "files": [
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/MainActivity.kt",
+          "sha256": "1824ad599cec7c6e3eaffb56109c58108001c891e3be248c117483a1f05618ca",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshake.kt",
+          "sha256": "abcfb48408926e7947ffad5d12c83179a6e86329b09a996c6ab96d4d644c20c0",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBlePairingPolicy.kt",
+          "sha256": "2c5508c9efcf825c08ef023c09c205482ee0eb71ac7deb81aa5a8fd763a49240",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBleScanner.kt",
+          "sha256": "984795d368bdf93d972e29be14afc3165d346110db4373ff03dffd4b72c8b572",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt",
+          "sha256": "a9e8138d9a60f4e3f52be200fb2ab86560a38f5982fb0b86de5841568cb974e2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/DownloadModels.kt",
+          "sha256": "e76f9a0e68ba4a4fda0a9f63de48efac451846e6461dc8ce682a651c3b7b0cc6",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/MediaStoreCollectionPolicy.kt",
+          "sha256": "fd74d0daba1e8ed4e14159596570f73e2f6c0339c8e8d49cc57c803a973bdadf",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt",
+          "sha256": "d555241e4f1da8e820c09582ec1e1f4814b27e9b19f011e3848731434958188f",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewModels.kt",
+          "sha256": "714d3c6c3cd423e0eae11584cca0d165edc15a256cd6bf1a8d10e70b71496c5d",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/gallery/CameraGalleryThumbnailPipeline.kt",
+          "sha256": "ccf6810168208d4c7f6e477ac80dee2f42eaed7989bb0e5fff780152b88749c8",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/media/CameraMediaGateways.kt",
+          "sha256": "87cacf9ff8fa095dafbaed91d29ca85d2a2c970fcfc4adb40392cc04ad085c1c",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/media/CameraMediaScheduler.kt",
+          "sha256": "8bdca82038c24992862d7bdd4a24842384f6f09f0510d2e5a9033e822ba2e466",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/media/CameraPreviewPayloadValidator.kt",
+          "sha256": "7e1c611d24b582b4fe6c7b73b1d27a81f3e45d7a1cafaa6d9a6760ddf71dd1d1",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt",
+          "sha256": "ad3c55bed20db94986c9d6458500b640c1da75be814c4715f5e0d07e40523a06",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/model/CameraFile.kt",
+          "sha256": "5de0159b6fbb7638107a97134a171114f6a01be1106331a34272e9f87143c37a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/CameraVendorOfficialGalleryStartupPolicy.kt",
+          "sha256": "869b8c9bcb72b35ff3e5c1524eb98380f39b583ac622ed1a8af2d36634b1bce7",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/CameraVendorPtpInitPolicy.kt",
+          "sha256": "1781d4dba859096a28eef3d494391ed1851b9cb267fc56552c7113b6739c1682",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/PtpCommands.kt",
+          "sha256": "194b55ad512f4e1cfb4c91cb8da40f97367f7f848578a941c668b6b46c79c088",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/PtpConnection.kt",
+          "sha256": "5a919e185e810e10e50e7520c3a41e2b52bf3e2a1fb63fa9ce05e6f4e890200d",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/CameraRuntimeSnapshot.kt",
+          "sha256": "09182e1095a9c9dae44da46fd0360ab482c58810877de6cb16d278d64e8b3576",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt",
+          "sha256": "9a605fe7084f5a7651694264784942654572489cad28099cc36a6c38b005c0bd",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/connection/CameraCompatibilityRegistry.kt",
+          "sha256": "5432d443324b60fdad6130454361c6f1dd7fa74cb31c3f001f293cb970016a51",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/connection/CameraConnectionPlan.kt",
+          "sha256": "578e1a4242d477d4bb3b74877cdd814c28ffd4806afce7a5f8167a1f63e742de",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/connection/CameraConnectionPlanResolver.kt",
+          "sha256": "a3bf746042627f38a8859bea574d631a723e27469d4a961bf57d6a7303e29ee9",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt",
+          "sha256": "a762e800023af6ef30b9c1eee5a9ab7db60c6bc6ba94458ccad90ecd4d4f5ba2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt",
+          "sha256": "20ec4262f0cf2fc9e65ae9a06ed1b691f63fe055af5fe1529f31966316d2429d",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt",
+          "sha256": "6b6eefd5ef16d2fd14a00f84c77dab0ece7943a47afc273c637a409774d8136d",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeServicePolicy.kt",
+          "sha256": "662b87e6ebfdec1ed77cac2334ba5639c188d16b22ebfbca82f8cd888d4750ee",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/service/CameraConnectionFlow.kt",
+          "sha256": "578a1adc9701b21c6e5d791277c906e23b24c68befd08a647e9b8b9d9d54d565",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/service/CameraService.kt",
+          "sha256": "cee15444e6afa3af8be60e6a69198536cb5d7d03ea69e44163111b5a53421f6f",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/service/CameraVendorPairingRegistrationPolicy.kt",
+          "sha256": "60c371d3feb21ad38e783529bcd052e90a3bc547acb3e79c7a6f4cd740d7177e",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/service/gallery/PtpCameraGallerySource.kt",
+          "sha256": "c4be37ab496efc2eb64f7f80bdd5cf750d6588ebdac2d881875ce12dd5e99c4b",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/BrowseScreen.kt",
+          "sha256": "8b7d7b6d55eed4938c6de7ff649bb5129ce4134f3a18e04c24db2174ab3879f0",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/ConnectScreen.kt",
+          "sha256": "55431d63a93b977853e586445925639024a630a507c5b5dc3478a50a40c9c5b5",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt",
+          "sha256": "e53791593e538204bc3987eb06b6c1bc96e7b27662f7581933ca11d25116c15f",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/TransferScreen.kt",
+          "sha256": "0c3519199a5aaf5636ad178ce92647b8db376d3d4082c6c6500d3489894e596b",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/viewmodel/BrowseViewModel.kt",
+          "sha256": "4fe0025717d50ffcd1ad0a102192f6c0b14ae3490cfb380a745f56a18fa785b7",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt",
+          "sha256": "a0dde077115497e1f2e975529299b74a86cd58e2457355dafd0f0535c8f01a44",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/wifi/CameraVendorWifiJoinPolicy.kt",
+          "sha256": "ae9cacd3477200551e6ef1724a7b7612c24c67bea87ea477efb9d2ffde2bf2b4",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/wifi/WifiConnector.kt",
+          "sha256": "bda7f16b8361b7a49887f924261f1854d6df62499ce7e19bad6da73509a066f6",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/CameraScreenRoutePolicyTest.kt",
+          "sha256": "ec42bd62b52a5c6e948eb66575cf97191e1e66be1b00f452c1c3d55fdac30b1a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ble/CameraVendorBlePairingPolicyTest.kt",
+          "sha256": "1edd24e564ffe7bb83c7d5f3c65edc420ee527ada8ff6abb550b5dd9ff63ab1b",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt",
+          "sha256": "c41776e3efcfd85758c1b6ef3dec18a47720d0335f44309d82fc092c102a6619",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/download/MediaStoreCollectionPolicyTest.kt",
+          "sha256": "f2354805e1a4635cbf95db5c7b3b8cea98fd8c0c3da16affb38f47589ecf4363",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipelineTest.kt",
+          "sha256": "3a37d74e8c5e7a45ec02e59418301ef83b7843f6f59f2475412f91e3d1baf1eb",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/gallery/CameraGalleryThumbnailPipelineTest.kt",
+          "sha256": "cbc2955857fc1d3fa85e50aac08fc04d23e0d8b67dbae415a9f18825e3ecc9f3",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/media/CameraPreviewPayloadValidatorTest.kt",
+          "sha256": "d46263cc65f583e406f37f02644b15d115204b3f692ccc7a3712e0a9306cf7ed",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorOfficialGalleryStartupPolicyTest.kt",
+          "sha256": "8ec48777867f8d0449149ae82db7e7c7c9072c0f44abafd85cca840510723684",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorPartialObjectReadPolicyTest.kt",
+          "sha256": "b5578947af08515232bc595440aa13fe10c85389654d50024ca810c9ca89417b",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorPtpInitPolicyTest.kt",
+          "sha256": "23fda06324bf7e36fdd4b7d0a168ced7ab916da0aa982818b2efba6029f1999e",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorThumbnailReadPolicyTest.kt",
+          "sha256": "87e2e9d3f523ab50d4ea7985bcde76dacb215f55629562980193bdbdb0312f4c",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/CameraRuntimeSnapshotTest.kt",
+          "sha256": "9109f4ba8c09d27fe96ea2f1c33102943d91bd83daa2647543ed1abf336ab626",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/CameraCompatibilityRegistryTest.kt",
+          "sha256": "c77137c9cecdaf279302c943cc5fd559634ffb9a71ac1318021d9166b5237383",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/CameraConnectionOrchestratorTest.kt",
+          "sha256": "71222231966e5c3bc78332e040e8a54d0506415c297302d9f3397912b63ace4e",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/CameraConnectionPlanResolverTest.kt",
+          "sha256": "c83c8d8b2494782aebb1519b00c40ef6dbe44d5524b5653619b124203e992720",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/DynamicProductionStrategyClosureTest.kt",
+          "sha256": "939f9e6c6103e19b0af3af0f060a6c55a092b686852dd5f84870c540f71ccedd",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/FujifilmProtocolEngineContractTest.kt",
+          "sha256": "02568eea430729f60a24beccda23a4e9834042a3ab880a78359c94d569c3fe81",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt",
+          "sha256": "4957184dcd31b6065b2e992bee63a922fdaf7ffa93d936b871998441b3439734",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/service/CameraVendorPairingRegistrationPolicyTest.kt",
+          "sha256": "bab3610fce04cf91d2cc1accf160c4f7791c460febd87233cf74adad0e64e02a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ui/ConnectionLiveGuidancePolicyTest.kt",
+          "sha256": "ead83b06d5c6d20b2cca9d45ae7276eb85e9ed5f612d8f143d6b034db8b5fd61",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ui/GalleryUiPolicyTest.kt",
+          "sha256": "a76d626a819ec1d88531ebd1c8b4c3eab815c90682ceae9ade086dcae5f6a0eb",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/viewmodel/CameraRuntimeViewModelTest.kt",
+          "sha256": "f56621d5e88fd1c95beb3e6dd11841f7cb2c6918b5d4cb8b858a1ce98e2e723d",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/wifi/CameraCurrentWifiMatchPolicyTest.kt",
+          "sha256": "401a22c2a25bb56486da589dd9fa0d275dfd4e87fef7c62540982e2bf87dbe44",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/wifi/CameraVendorWifiJoinPolicyTest.kt",
+          "sha256": "dee691f97f50abb02ac60ff251eb42e148de487967d0a2eba75183de30c6d28a",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/wifi/WifiNetworkCallbackStateTest.kt",
+          "sha256": "ca506df72245c026751e5e1e8a616561eb2200f992989ada0c55ec7701663716",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/download/DownloadPresentationPolicy.kt",
+          "sha256": "3344378ea06f27bc83596fcebb3230d70c90bc26395d1e6357e489a8c3da9bcb",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/quickdownload/QuickDownloadRule.kt",
+          "sha256": "899dff83963d6c1fd6e36a45654f662d8b8b173ffb192e0b31e2667b56fb8706",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/download/DownloadPresentationPolicyTest.kt",
+          "sha256": "c031e8179961ec78361466b582419f1db9e10a0d0690d3cac917aa4115c1e514",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/quickdownload/QuickDownloadRuleTest.kt",
+          "sha256": "4c7138c1ff0823f2f51686104137be8d19848865f196b40ca15b92a30b4ba21a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/wifi/WifiConnectorLifecycleTest.kt",
+          "sha256": "625fa74e56d881af7914bce88ae0d052b12d0e5dd35ee992d1cbfdb08646b414",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/verification/2026-09-29-android-connection-protocol-gates.md",
+          "sha256": "9c15139fa74caf2afd31bb35c2837c93d1c21f5dc24c1ccab36c63f4ce659bbf",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/verification/2026-10-10-android-connection-implementation.md",
+          "sha256": "05af42c82f96747c7fa0b6a20d3a0c584ce7412895d5fe19aca5b5b16d0b1a6e",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        }
+      ]
+    },
+    {
+      "path": "/Users/g01d-01-1224/.codex/worktrees/8502/camtransfer",
+      "head": "49977dea7af37431594c9b1fe741a030fe02a00f",
+      "branch": "",
+      "tracked_diff_sha256": "cc7e7f12d792d7f0dcd94960078d5ad572ac99cece8def1055166a55fd2a735c",
+      "files": [
+        {
+          "status": " M",
+          "path": "app/build.gradle.kts",
+          "sha256": "7cc67220334dc7e122e214bfd60f5cbcd0a5d6a1b93a015ad441870e3d5cc728",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/MainActivity.kt",
+          "sha256": "8572ca5e131bf8e1a002b4a31fb690a2f60e776b1868b6e275f5a7365b09ac1b",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshake.kt",
+          "sha256": "a5c49e4eb7c42a629c899095d368077c8cfafd8320f4cc0e1402fe93c4b03492",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshakeMode.kt",
+          "sha256": "b132ddd4c8187e754a1a0ad7153e72e92e042b0ddf7d0dcc2942707618860471",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ble/CameraVendorBleTransferActivationPolicy.kt",
+          "sha256": "db0c471a3c30045b850fb0ff4b2616af97851adffc4317b1f7232ecb332ace65",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt",
+          "sha256": "dc2c0d2e999eb3a69c1f3db0d96cc77aee62db7a762bb193542a038d8144819f",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/DownloadModels.kt",
+          "sha256": "3b067fe0c30489b920fcd805dacdeb320a88156b6d7415dae4bfa7180ad01f70",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt",
+          "sha256": "ca3e3f1f89d48ad4c2687c2ed03708e7f1ae89b2f450385c2d6b0ae6c3a978ab",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/gallery/CameraGalleryHDPreviewModels.kt",
+          "sha256": "8f64226fa0b4fd9533af2d5c8a9d73b01db3979233ea47bcfb77dbfbe7d6b383",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/model/CameraFile.kt",
+          "sha256": "53eafb93d8e92c625ed895e3119ab7eeede330fe8c3e05452a2b77bb6478439c",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/persistence/RoomRuntimeJournal.kt",
+          "sha256": "4fcd0f5b6cf6bff0928f4a259a69e330306fb8cb536e6cb9ef3900333de85fa2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/persistence/dao/DownloadJournalDao.kt",
+          "sha256": "476b68dd95207ff4a0803f5994e6132343849c7e8d63d62ccf0358eb0b8339af",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/CameraVendorPtpDataParser.kt",
+          "sha256": "3eabc31e9bc726fb06533b4518e68b842e374dc3d51f8765c4bf695936eb77e6",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/protocol/PtpCommands.kt",
+          "sha256": "136ebc816885734f456f6251fe4762d361c4d4219bdf6d9f6ac34d99ed56b701",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/CameraRuntimeSnapshot.kt",
+          "sha256": "78230f04b16b65801a57234f17c790e3f40f851c8560eac1497a61eb75b89e26",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/CameraSessionRuntime.kt",
+          "sha256": "217845d3dfc6e223c1a355c96c5c98229aea8fda422139a3a649a57c6ec42c4e",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt",
+          "sha256": "89078edb145d00021cc74d7d2cda1e6ad4412fa55f757deb5c67e8e8a51770a9",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeClient.kt",
+          "sha256": "01061db72fad4cfd36cf8dc2a1978f09746157acf474ec2745c1f455f25286c0",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/service/CameraConnectionFlow.kt",
+          "sha256": "17fe7d506b724c5d353187eb7d8177853e379117d43b2e0ceea29e2221e928f6",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/ConnectScreen.kt",
+          "sha256": "d1eb67ee476b15261539e8e998ecf93e24f5a7d8f8e505145f91b76f99a94457",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/MainActivityNavigationPolicy.kt",
+          "sha256": "401b9f6ee73effb8f0d2b7722a4f6b8478b2c155633341bbd89e8504efb72e41",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/TransferScreen.kt",
+          "sha256": "68a6afdab93b2fcc412042a6e0a065380c2fbfaaa636ba79d75ead2e91dc63d0",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/viewmodel/CameraRuntimeViewModel.kt",
+          "sha256": "db17b960fa35a6bf5296a812d77d481e9a28c3e189b60ba785a5d40936649946",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ble/CameraVendorBleHandshakeModePolicyTest.kt",
+          "sha256": "2065f64326b903a220fc798b38ed985857e7cca6206a9486a4ce3f8fcfad0627",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ble/CameraVendorBleTransferActivationPolicyTest.kt",
+          "sha256": "51ba5146a97f8a03c8c40e3ead51a13eb3280e31461436090b4c7f148317ef46",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt",
+          "sha256": "0e92e8481593bc62498f8f22cf48865a41a0af40afc13e5f17fe5d1ff3bbff0b",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/download/MediaStoreDownloadSinkTest.kt",
+          "sha256": "95c3cf1aea8e8d2aa770d6fbd238f647976222584b64c16d975997d485dc3598",
+          "decision": "SELECTIVELY_PORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/gallery/CameraGalleryHDPreviewPipelineTest.kt",
+          "sha256": "99ade4892bcb384fef14ffa48100fad5f0bb115bf4aa30357ab449535d6a3481",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/model/CameraFileTest.kt",
+          "sha256": "8beee81698bd12b9005c79f1a4d078239aba4723f50e26cf62dcf32ddd337d72",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorPartialObjectReadPolicyTest.kt",
+          "sha256": "b1ce78ebdbf2b733008fbbbd56ef03f56c98ecee3be68af4bdf073cf6d656314",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorPtpDataParserImageTest.kt",
+          "sha256": "5cc04f30e73489eaecd5f7a44919810f2ac8b58ef17503c8fc7a98c1d41a838c",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt",
+          "sha256": "11726d2c19cd947ce609fd5f042c3b684f47d6a80efc71964e58371421cf2d3c",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeClientTest.kt",
+          "sha256": "da0101197a49d937ea26676b9a1de14eddd607d5b5051daaa5544abc10fc8913",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/service/CameraRuntimeDatabaseFactoryTest.kt",
+          "sha256": "5334394149c397b7420bc3e97325284ea838523e0526adde7a27bbf24a75090f",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ui/ConnectionLiveGuidancePolicyTest.kt",
+          "sha256": "7296a84d5f870abdd4f6077063550dd78f1ce9c56ff97518ec8298f087f02f81",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/ui/MainActivityNavigationPolicyTest.kt",
+          "sha256": "2f69d6258dd07d09e57d112bf37d348cec5471d02393b7b556e06939eea3f064",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/viewmodel/CameraRuntimeViewModelTest.kt",
+          "sha256": "93239de17cc9c74460b3838241ebba107b8331c1881001d77ee79843c2908c91",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/protocol/CameraVendorPreviewImageSourcePolicy.kt",
+          "sha256": "985f09ecd42d592da55bad5c2894fadfa8b602b5317dcde66a46d3cb1b7f1cf9",
+          "decision": "REJECT_AS_IS_REVIEW_REQUIRED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/runtime/CameraDownloadPresentation.kt",
+          "sha256": "5fffd9d520a54ef0a9cf416cf2d8acc0874681c3b31a7d8ae5046e1c2f2f1cd8",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/download/DownloadSubmissionIdentityContractTest.kt",
+          "sha256": "ddaceb39f9851bf93c2e95c03419e4e60ea91ba3b1eeed50ba355b5fb7e0495a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/protocol/CameraVendorPreviewSourcePolicyTest.kt",
+          "sha256": "5c49d1c0a428d3ace69d90a4b572751883fb30ee32341a66cf676b20bca05fb7",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/runtime/CameraDownloadPresentationTest.kt",
+          "sha256": "7e709b1319652d25e393e3822cdb34c6c2f3390615f71708753d64c2b13476de",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/runtime/CameraRuntimeMediaKeyTest.kt",
+          "sha256": "ed7797b78e22b24264ed4c13bb097856dcf322ccf4032039f0d3c9a03076f549",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/superpowers/plans/2026-08-15-android-download-module-systematic-closure.md",
+          "sha256": "2f0c1f21e7ec37d7e5a9955a72009e2c6c9f14d1d8aa7cef21a0cfa6d4675d73",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/superpowers/plans/2026-08-15-android-hd-preview-prefetch.md",
+          "sha256": "09b5c2d2f7a19611bde397e31010ed92c8dce6fce350faac3ec0afe15df4a49a",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/superpowers/plans/2026-08-15-android-manual-thumbnail-hd-live-repair.md",
+          "sha256": "e9414eeabee410c0cf0be82baf19d16b6d4ee077c3e69f2b528872d8b7c28351",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "docs/superpowers/specs/2026-08-15-android-hd-preview-prefetch-design.md",
+          "sha256": "b2cfd6f2a8369070d4466149ae7ff6cd54b8cd40060497a0b75eb9e2467fa3ac",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        }
+      ]
+    },
+    {
+      "path": "/Users/g01d-01-1224/Documents/camtransfer-android-thumbnail-visible-order-latest",
+      "head": "7952451c2b98e35bb7ab2f7a04d08df50a21de9a",
+      "branch": "codex/android-terminal-architecture-design",
+      "tracked_diff_sha256": "4ed648aa1b2fbe34693281e7c03ac99efd33ff924b15437b445c148b1199153e",
+      "files": [
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/CameraRuntimeCommand.kt",
+          "sha256": "423597e8b58443f328f9cbbf82b06c0d396e21460382c8786e8c5fc830dad383",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/runtime/DefaultCameraSessionRuntime.kt",
+          "sha256": "ee85b4f0b50e51e3040667cc9363492172abaa64087963a83a2231bbb8a9e5d2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/main/java/com/camtransfer/ui/GalleryUiPolicy.kt",
+          "sha256": "826d5b13c051ea12d18c9c58fee1a319cc4b37320f5151eb4628f0fc73f85ad2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": " M",
+          "path": "app/src/test/java/com/camtransfer/runtime/DefaultCameraSessionRuntimeTest.kt",
+          "sha256": "5a29d213268ef52baa64f3751caa1284686ee507e8e9eb4925030a52c88eeadc",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/catalog/CameraMediaFilterEngine.kt",
+          "sha256": "6956d76e60281793eabf8dd3223d309447262a7638c8f93483fb46990f6a69a2",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/main/java/com/camtransfer/quickdownload/",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        },
+        {
+          "status": "??",
+          "path": "app/src/test/java/com/camtransfer/quickdownload/",
+          "decision": "PRESERVED_NOT_IMPORTED"
+        }
+      ]
+    }
+  ],
+  "iosProtected": {
+    "path": "/Users/g01d-01-1224/Documents/camtransfer",
+    "head": "6cbafa9b073ef68ff4877c66d4bf573fcf9f1d15",
+    "entries": 136,
+    "tracked_diff_sha256": "1c8eb2f95ddbc98e53e70db94eac5da46f1963f447aa6c76e9f02b5682d375e7"
+  }
+}

@@ -3,91 +3,22 @@ package com.camtransfer.service
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
-import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 class CameraConnectionFlowTest {
     @Test
-    fun officialGalleryConnectionStepsFollowConfirmedProtocolOrder() {
-        assertEquals(
-            listOf(
-                CameraConnectionStep.ReconnectPairedBle,
-                CameraConnectionStep.TransferAuthorization,
-                CameraConnectionStep.ActivateCameraWifi,
-                CameraConnectionStep.WaitCameraWifiReady,
-                CameraConnectionStep.JoinCameraWifi,
-                CameraConnectionStep.ConnectPtp,
-                CameraConnectionStep.ConfirmGalleryMode,
-                CameraConnectionStep.LoadGallery,
-            ),
-            CameraVendorOfficialGalleryConnectionPolicy.RequiredSteps,
-        )
-    }
+    fun pairingCleanupFailureNeverReplacesThePrimaryFailure() = runBlocking {
+        val primary = IllegalStateException("primary pairing failure")
+        var cleanupAttempted = false
 
-    @Test
-    fun officialGalleryConnectionCannotSkipRequiredConfirmedSteps() {
-        val completed = listOf(CameraConnectionStep.ReconnectPairedBle)
-
-        assertTrue(
-            CameraVendorOfficialGalleryConnectionPolicy.canRunStep(
-                CameraConnectionStep.TransferAuthorization,
-                completed,
-            )
-        )
-        assertFalse(
-            CameraVendorOfficialGalleryConnectionPolicy.canRunStep(
-                CameraConnectionStep.JoinCameraWifi,
-                completed,
-            )
-        )
-    }
-
-    @Test
-    fun transferAuthorizationUsesSingleFreshOfficialWifiConfiguration() {
-        val officialConfiguration = CameraVendorWifiNetworkConfiguration(
-            ssid = "FUJIFILM-X-T5-003B",
-            passphrase = "12345678",
-            isHidden = false,
-            bssid = "aa:bb:cc:dd:ee:ff",
-        )
-
-        assertEquals(
-            listOf(officialConfiguration),
-            CameraVendorOfficialGalleryConnectionPolicy.officialWifiConfigurations(officialConfiguration),
-        )
-    }
-
-    @Test
-    fun transferAuthorizationDoesNotFallBackToRememberedWifiConfiguration() {
-        val result = runCatching {
-            CameraVendorOfficialGalleryConnectionPolicy.officialWifiConfigurations(null)
+        val preserved = CameraPairingCleanupPolicy.preservePrimaryFailure(primary) {
+            cleanupAttempted = true
+            error("cleanup failure")
         }
 
-        assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("官方 Wi-Fi"))
-    }
-
-    @Test
-    fun officialGalleryConnectionWaitsForPtpServiceBeforeOpeningAlbumChannel() {
-        assertEquals(
-            CameraVendorPtpConnectionStartupPolicy.STARTUP_DELAY_MS,
-            CameraVendorOfficialGalleryConnectionPolicy.delayBeforeStepMs(CameraConnectionStep.ConnectPtp),
-        )
-        assertEquals(0L, CameraVendorOfficialGalleryConnectionPolicy.delayBeforeStepMs(CameraConnectionStep.JoinCameraWifi))
-    }
-
-    @Test
-    fun officialGalleryConnectionAdapterRecordsOnlySuccessfulSteps() = runBlocking {
-        val adapter = CameraVendorOfficialGalleryConnectionAdapter()
-        adapter.confirmStep(CameraConnectionStep.ReconnectPairedBle) { "ble" }
-
-        runCatching {
-            adapter.confirmStep(CameraConnectionStep.ActivateCameraWifi) { "wifi" }
-        }
-
-        assertEquals(listOf(CameraConnectionStep.ReconnectPairedBle), adapter.confirmedSteps())
+        assertTrue(cleanupAttempted)
+        assertTrue(primary === preserved)
     }
 
     @Test
@@ -169,6 +100,36 @@ class CameraConnectionFlowTest {
         assertEquals("abcdefgh1234567890", issue.wifiPassphrase)
         assertTrue(issue.detail.contains("FUJIFILM-X-T5-003B"))
         assertTrue(issue.detail.contains("abcdefgh1234567890"))
+        assertEquals(CameraConnectionAction.RetryConnection, issue.primaryAction)
+        assertTrue(issue.detail.contains("重新检测"))
+    }
+
+    @Test
+    fun pairingStartupClassifierKeepsScanAckSystemBondAndUnknownDistinct() = runBlocking {
+        val scanTimeout = runCatching {
+            kotlinx.coroutines.withTimeout(1) { kotlinx.coroutines.delay(100) }
+        }.exceptionOrNull()!!
+        val scan = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.BleScan,
+            scanTimeout,
+        )
+        val ack = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.PairingConfirmation,
+            IllegalStateException("相机端还没有完成识别号 ACK，不能确认配对"),
+        )
+        val systemBond = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.PairingConfirmation,
+            IllegalStateException("手机系统蓝牙配对还没有完成，请先确认系统配对弹窗和相机屏幕提示"),
+        )
+        val unknown = CameraPairingIssueClassifier.fromThrowable(
+            CameraConnectionStep.BleHandshake,
+            IllegalStateException("unexpected pairing failure"),
+        )
+
+        assertEquals(CameraConnectionFailure.BleScanTimeout, scan.failure)
+        assertEquals(CameraConnectionFailure.PairingAckPending, ack.failure)
+        assertEquals(CameraConnectionFailure.SystemBondPending, systemBond.failure)
+        assertEquals(CameraConnectionFailure.Unknown, unknown.failure)
     }
 
     @Test
@@ -234,11 +195,11 @@ class CameraConnectionFlowTest {
     @Test
     fun notConnectedToCameraWhileLoadingGalleryClassifiesAsGalleryLoadFailure() {
         val issue = CameraConnectionIssueClassifier.fromThrowable(
-            step = CameraConnectionStep.LoadGallery,
+            step = CameraConnectionStep.ConfirmGalleryMode,
             throwable = IllegalStateException("Not connected to camera"),
         )
 
         assertEquals(CameraConnectionFailure.GalleryLoadFailed, issue.failure)
-        assertEquals(CameraConnectionStep.LoadGallery, issue.step)
+        assertEquals(CameraConnectionStep.ConfirmGalleryMode, issue.step)
     }
 }

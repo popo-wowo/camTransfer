@@ -7,37 +7,54 @@ import java.io.File
 
 class GalleryModularArchitectureTest {
     @Test
-    fun galleryControllersAreSplitByFeature() {
-        val controllerFiles = listOf(
+    fun galleryRuntimeOwnsPhysicalPipelinesWhilePresentationControllersRemainSplit() {
+        val presentationFiles = listOf(
             "viewmodel/gallery/GalleryBrowseModeController.kt",
             "viewmodel/gallery/GalleryRequestScheduler.kt",
-            "viewmodel/gallery/GalleryFilesController.kt",
-            "viewmodel/gallery/GalleryThumbnailController.kt",
-            "viewmodel/gallery/GalleryPreviewController.kt",
             "viewmodel/gallery/GallerySelectionController.kt",
             "viewmodel/gallery/HighDefinitionPreviewSession.kt",
+            "gallery/CameraGallerySession.kt",
+            "catalog/CameraCatalogRuntime.kt",
         )
 
-        controllerFiles.forEach { path ->
-            assertTrue("Missing gallery controller file: $path", sourceFile(path).exists())
+        presentationFiles.forEach { path ->
+            assertTrue("Missing terminal gallery file: $path", sourceFile(path).exists())
         }
+        assertFalse(sourceFile("viewmodel/gallery/GalleryFilesController.kt").exists())
+        assertFalse(sourceFile("viewmodel/gallery/GalleryThumbnailController.kt").exists())
+        assertFalse(sourceFile("viewmodel/gallery/GalleryPreviewController.kt").exists())
     }
 
     @Test
-    fun browseViewModelDelegatesGalleryFeatureWorkToControllers() {
-        val source = sourceFile("viewmodel/BrowseViewModel.kt").readText()
+    fun uiAndClientUseOnlyRuntimeGalleryPresentationAndIntents() {
+        val runtime = sourceFile("runtime/CameraSessionRuntime.kt").readText()
+        val callers = listOf(
+            "runtime/service/CameraRuntimeClient.kt",
+            "viewmodel/CameraRuntimeViewModel.kt",
+            "MainActivity.kt",
+            "viewmodel/BrowseViewModel.kt",
+        ).associateWith { sourceFile(it).readText() }
 
-        assertTrue(source.contains("GalleryFilesController"))
-        assertTrue(source.contains("GalleryBrowseModeController"))
-        assertTrue(source.contains("GalleryThumbnailController"))
-        assertTrue(source.contains("GalleryPreviewController"))
-        assertTrue(source.contains("GallerySelectionController"))
-        assertTrue(source.contains("HighDefinitionPreviewSessionPolicy"))
-        assertTrue(source.contains("filesController.pauseForExclusiveOperation"))
-        assertTrue(source.contains("filesController.resumeAfterExclusiveOperation"))
-        assertFalse(source.contains("class ThumbnailLoadQueue"))
-        assertFalse(source.contains("private val thumbnailQueue"))
-        assertFalse(source.contains("private val previewImageCache"))
+        assertFalse(runtime.contains("val gallerySession"))
+        assertTrue(runtime.contains("val galleryPresentation"))
+        assertTrue(runtime.contains("val galleryIntents"))
+        callers.forEach { (path, source) ->
+            assertFalse("$path references callable CameraGallerySession", source.contains("CameraGallerySession"))
+            assertFalse("$path references gallerySession", source.contains("gallerySession"))
+        }
+        assertTrue(callers.getValue("runtime/service/CameraRuntimeClient.kt").contains("galleryPresentation"))
+        assertTrue(callers.getValue("runtime/service/CameraRuntimeClient.kt").contains("galleryIntents"))
+        assertTrue(callers.getValue("viewmodel/BrowseViewModel.kt").contains("CameraGalleryPresentation"))
+        assertTrue(callers.getValue("viewmodel/BrowseViewModel.kt").contains("CameraGalleryIntentGateway"))
+
+        val browse = callers.getValue("viewmodel/BrowseViewModel.kt")
+        assertTrue(browse.contains("GalleryBrowseModeController"))
+        assertTrue(browse.contains("GallerySelectionController"))
+        assertTrue(browse.contains("HighDefinitionPreviewSessionPolicy"))
+        assertFalse(browse.contains("CameraFileSource"))
+        assertFalse(browse.contains("PtpConnection"))
+        assertFalse(browse.contains("CameraService"))
+        assertFalse(browse.contains("class ThumbnailLoadQueue"))
     }
 
     @Test

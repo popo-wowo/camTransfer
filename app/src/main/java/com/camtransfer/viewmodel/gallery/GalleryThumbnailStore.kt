@@ -22,6 +22,15 @@ class GalleryThumbnailStore(
     }
 
     @Synchronized
+    fun replaceSnapshot(snapshot: Map<Int, ByteArray>) {
+        entries.clear()
+        entries.putAll(snapshot)
+        trimToLimit()
+        entryStates.forEach { (handle, state) -> state.value = entries[handle] }
+        _thumbnails.value = entries.toMap()
+    }
+
+    @Synchronized
     fun hasThumbnail(handle: Int): Boolean =
         entries.containsKey(handle)
 

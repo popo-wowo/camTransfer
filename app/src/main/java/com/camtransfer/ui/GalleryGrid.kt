@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -30,7 +29,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferState
-import kotlinx.coroutines.flow.StateFlow
 import java.time.LocalDate
 
 @Composable
@@ -42,8 +40,7 @@ internal fun GalleryGrid(
     gridState: LazyGridState,
     selectedHandles: Set<Int>,
     downloadStates: Map<Int, TransferState?>,
-    thumbnailState: (Int) -> StateFlow<ByteArray?>,
-    decodedThumbnailCache: GalleryDecodedThumbnailCache<Bitmap>,
+    decodedThumbnails: Map<Int, Bitmap>,
     onColumnCountChange: (Int) -> Unit,
     onSelectionChange: (Set<Int>) -> Unit,
     onToggleDayHours: (LocalDate) -> Unit,
@@ -88,8 +85,7 @@ internal fun GalleryGrid(
                         file = file,
                         selectedHandles = selectedHandles,
                         downloadStates = downloadStates,
-                        thumbnailState = thumbnailState,
-                        decodedThumbnailCache = decodedThumbnailCache,
+                        decodedThumbnails = decodedThumbnails,
                         onOpenFile = onOpenFile,
                         onToggleSelection = onToggleSelection,
                     )
@@ -127,8 +123,7 @@ internal fun GalleryGrid(
                                 file = file,
                                 selectedHandles = selectedHandles,
                                 downloadStates = downloadStates,
-                                thumbnailState = thumbnailState,
-                                decodedThumbnailCache = decodedThumbnailCache,
+                                decodedThumbnails = decodedThumbnails,
                                 onOpenFile = onOpenFile,
                                 onToggleSelection = onToggleSelection,
                             )
@@ -140,8 +135,7 @@ internal fun GalleryGrid(
                             file = file,
                             selectedHandles = selectedHandles,
                             downloadStates = downloadStates,
-                            thumbnailState = thumbnailState,
-                            decodedThumbnailCache = decodedThumbnailCache,
+                            decodedThumbnails = decodedThumbnails,
                             onOpenFile = onOpenFile,
                             onToggleSelection = onToggleSelection,
                         )
@@ -295,17 +289,14 @@ private fun GalleryGridFileItem(
     modifier: Modifier = Modifier,
     selectedHandles: Set<Int>,
     downloadStates: Map<Int, TransferState?>,
-    thumbnailState: (Int) -> StateFlow<ByteArray?>,
-    decodedThumbnailCache: GalleryDecodedThumbnailCache<Bitmap>,
+    decodedThumbnails: Map<Int, Bitmap>,
     onOpenFile: (CameraFile) -> Unit,
     onToggleSelection: (CameraFile) -> Unit,
 ) {
     val state = downloadStates[file.info.handle]
-    val loadedThumbnail by thumbnailState(file.info.handle).collectAsState()
     GalleryGridItem(
         file = file,
-        thumbnail = GalleryThumbnailDisplayPolicy.thumbnailFor(file, loadedThumbnail),
-        decodedThumbnailCache = decodedThumbnailCache,
+        decodedThumbnail = decodedThumbnails[file.info.handle],
         modifier = modifier,
         isSelected = file.info.handle in selectedHandles,
         downloadState = state,

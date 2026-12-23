@@ -17,14 +17,15 @@ class CameraModuleBoundaryTest {
     }
 
     @Test
-    fun downloadServiceDependsOnCameraFileSourceInsteadOfConnectionDetails() {
-        val source = sourceFile("service/TransferService.kt").readText()
+    fun downloadRuntimeDependsOnScopedGatewayInsteadOfConnectionDetails() {
+        val source = sourceFile("download/CameraDownloadRuntime.kt").readText()
 
-        assertTrue(source.contains("private val cameraSource: CameraFileSource"))
+        assertTrue(source.contains("gateway: DownloadMediaGateway"))
         assertFalse(source.contains("com.camtransfer.ble"))
         assertFalse(source.contains("com.camtransfer.wifi"))
         assertFalse(source.contains("PtpConnection"))
         assertFalse(source.contains("CameraVendorBleHandshake"))
+        assertFalse(source.contains("CameraFileSource"))
     }
 
     private fun sourceFile(path: String): File =

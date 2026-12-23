@@ -29,11 +29,14 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,15 +60,15 @@ import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
 import com.camtransfer.service.TransferHistoryPolicy
-import com.camtransfer.viewmodel.TransferViewModel
+import com.camtransfer.viewmodel.CameraRuntimeViewModel
 import java.nio.ByteBuffer
 
 @Composable
 fun TransferScreen(
-    viewModel: TransferViewModel,
+    viewModel: CameraRuntimeViewModel,
     onBack: () -> Unit,
     onClearDownloadCache: () -> Unit,
-    onPauseDownloads: () -> Unit,
+    onPauseDownloads: (onPaused: () -> Unit, onFailure: () -> Unit) -> Unit,
 ) {
     val items by viewModel.items.collectAsState()
     val historyItems by viewModel.historyItems.collectAsState()
@@ -82,12 +85,27 @@ fun TransferScreen(
             it.state == TransferState.DOWNLOADING ||
             it.state == TransferState.SAVING
     }
-    val canReturnToGallery = !isTransferring && DownloadCenterActionPolicy.canReturnToGallery(activeCount)
+    val exitState = remember { DownloadCenterExitState() }
+    val requestBack = { exitState.requestBack(isTransferring, onBack) }
 
-    BackHandler {
-        if (canReturnToGallery) {
-            onBack()
-        }
+    BackHandler(onBack = requestBack)
+
+    if (exitState.showPauseConfirmation) {
+        AlertDialog(
+            onDismissRequest = exitState::continueDownloading,
+            title = { Text(DownloadCenterActionPolicy.pauseConfirmTitle) },
+            text = { Text(DownloadCenterActionPolicy.pauseConfirmMessage) },
+            confirmButton = {
+                TextButton(onClick = { exitState.confirmPause(onPauseDownloads, onBack) }) {
+                    Text(DownloadCenterActionPolicy.pauseConfirmLabel)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = exitState::continueDownloading) {
+                    Text(DownloadCenterActionPolicy.continueDownloadsLabel)
+                }
+            },
+        )
     }
 
     Scaffold(containerColor = CamTransferColors.Background) { padding ->
@@ -102,10 +120,11 @@ fun TransferScreen(
                 doneCount = doneCount,
                 activeCount = activeCount,
                 isTransferring = isTransferring,
-                canReturnToGallery = canReturnToGallery,
-                onBack = onBack,
+                isPausing = exitState.isPausing,
+                pauseFailed = exitState.pauseFailed,
+                onBack = requestBack,
                 onClearDownloadCache = onClearDownloadCache,
-                onPauseDownloads = onPauseDownloads,
+                onPauseDownloads = requestBack,
             )
             if (visibleItems.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -119,7 +138,7 @@ fun TransferScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(visibleItems, key = { it.file.info.handle }) { item ->
+                    items(visibleItems, key = { it.presentationKey }) { item ->
                         DownloadGridItem(item)
                     }
                 }
@@ -134,7 +153,8 @@ private fun DownloadHeader(
     doneCount: Int,
     activeCount: Int,
     isTransferring: Boolean,
-    canReturnToGallery: Boolean,
+    isPausing: Boolean,
+    pauseFailed: Boolean,
     onBack: () -> Unit,
     onClearDownloadCache: () -> Unit,
     onPauseDownloads: () -> Unit,
@@ -152,7 +172,7 @@ private fun DownloadHeader(
             DownloadHeaderIconButton(
                 icon = DownloadHeaderIcon.Back,
                 contentDescription = "返回",
-                enabled = canReturnToGallery,
+                enabled = !isPausing,
                 onClick = onBack,
             )
             Spacer(Modifier.weight(1f))
@@ -164,19 +184,13 @@ private fun DownloadHeader(
             )
             Spacer(Modifier.weight(1f))
             DownloadHeaderTextButton(
-                label = DownloadCenterActionPolicy.pauseDownloadsLabel,
-                enabled = DownloadCenterActionPolicy.canPauseDownloads(activeCount),
-                onClick = onPauseDownloads,
-            )
-            Spacer(Modifier.size(8.dp))
-            DownloadHeaderTextButton(
                 label = DownloadCenterActionPolicy.clearDownloadRecordsLabel,
-                enabled = DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount),
+                enabled = !isPausing && DownloadCenterActionPolicy.canClearRecords(totalCount, activeCount, isTransferring),
                 onClick = onClearDownloadCache,
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (isTransferring) {
+            if (isTransferring || isPausing) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
@@ -185,10 +199,22 @@ private fun DownloadHeader(
                 Spacer(Modifier.size(8.dp))
             }
             Text(
-                "$totalCount 张 · 已保存 $doneCount · 进行中 $activeCount",
+                if (isPausing) "正在暂停下载，请稍候…" else "$totalCount 张 · 已保存 $doneCount · 进行中 $activeCount",
                 color = CamTransferColors.SecondaryInk,
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
+        if (DownloadCenterActionPolicy.canPauseDownloads(activeCount, isTransferring) || isPausing) {
+            Button(
+                onClick = onPauseDownloads,
+                enabled = !isPausing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (isPausing) "正在暂停…" else DownloadCenterActionPolicy.pauseDownloadsLabel)
+            }
+        }
+        if (pauseFailed) {
+            Text("暂停未成功，请重试。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
     }
 }

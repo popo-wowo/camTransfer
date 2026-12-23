@@ -1,10 +1,7 @@
 package com.camtransfer.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.graphics.Matrix
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -90,17 +87,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.camtransfer.model.CameraFile
 import com.camtransfer.model.TransferItem
 import com.camtransfer.model.TransferState
-import com.camtransfer.service.CameraFileSource
 import com.camtransfer.viewmodel.BrowseViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.util.LinkedHashMap
 import kotlin.math.hypot
 
 @Composable
@@ -111,113 +102,9 @@ internal fun EmptyGalleryMessage(text: String) {
 }
 
 
-internal fun decodeThumbnailBitmapForDisplay(
-    file: CameraFile,
-    data: ByteArray,
-    maxDecodedSide: Int,
-): Bitmap? {
-    val bitmap = decodeThumbnailBitmap(data, maxDecodedSide) ?: return null
-    val rotationDegrees = GalleryThumbnailDisplayPolicy.rotationDegrees(
-        file = file,
-        decodedWidth = bitmap.width,
-        decodedHeight = bitmap.height,
-        thumbnail = data,
-    )
-    return GalleryThumbnailLetterboxCropper.crop(rotateGalleryBitmapForDisplay(bitmap, rotationDegrees))
-}
-
-internal fun decodeThumbnailBitmap(
-    data: ByteArray,
-    maxDecodedSide: Int = GalleryThumbnailDecodePolicy.PREVIEW_MAX_DECODED_SIDE,
-) = decodeThumbnailBitmapLegacy(data, maxDecodedSide)
-    ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        runCatching {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(data))) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val sampleSize = GalleryThumbnailDecodePolicy.sampleSize(
-                    width = info.size.width,
-                    height = info.size.height,
-                    maxDecodedSide = maxDecodedSide,
-                )
-                if (sampleSize > 1) {
-                    decoder.setTargetSampleSize(sampleSize)
-                }
-            }
-        }.getOrNull()
-    } else {
-        null
-    }
-
-internal fun decodeThumbnailBitmapLegacy(data: ByteArray, maxDecodedSide: Int): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
-    val sampleSize = GalleryThumbnailDecodePolicy.sampleSize(
-        width = bounds.outWidth,
-        height = bounds.outHeight,
-        maxDecodedSide = maxDecodedSide,
-    )
-    return BitmapFactory.decodeByteArray(
-        data,
-        0,
-        data.size,
-        BitmapFactory.Options().apply { inSampleSize = sampleSize },
-    )
-}
-
 internal fun rotateGalleryBitmapForDisplay(bitmap: Bitmap, degrees: Int): Bitmap {
     val normalizedDegrees = ((degrees % 360) + 360) % 360
     if (normalizedDegrees == 0) return bitmap
     val matrix = Matrix().apply { postRotate(normalizedDegrees.toFloat()) }
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-}
-
-internal data class GalleryDecodedThumbnailKey(
-    val handle: Int,
-    val format: Int,
-    val compressedSize: Int,
-    val filename: String,
-    val thumbnailSize: Int,
-    val maxDecodedSide: Int,
-)
-
-internal class GalleryDecodedThumbnailCache<T>(
-    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
-) {
-    private val entries = LinkedHashMap<GalleryDecodedThumbnailKey, T>(maxEntries, 0.75f, true)
-
-    @Synchronized
-    fun get(key: GalleryDecodedThumbnailKey): T? = entries[key]
-
-    @Synchronized
-    fun put(key: GalleryDecodedThumbnailKey, value: T) {
-        entries.remove(key)
-        entries[key] = value
-        while (entries.size > maxEntries) {
-            val oldestKey = entries.keys.firstOrNull() ?: return
-            entries.remove(oldestKey)
-        }
-    }
-
-    @Synchronized
-    fun clear() {
-        entries.clear()
-    }
-
-    companion object {
-        const val DEFAULT_MAX_ENTRIES = 120
-
-        fun key(
-            file: CameraFile,
-            thumbnailSize: Int,
-            maxDecodedSide: Int,
-        ): GalleryDecodedThumbnailKey =
-            GalleryDecodedThumbnailKey(
-                handle = file.info.handle,
-                format = file.info.format,
-                compressedSize = file.info.compressedSize,
-                filename = file.info.filename,
-                thumbnailSize = thumbnailSize,
-                maxDecodedSide = maxDecodedSide,
-            )
-    }
 }

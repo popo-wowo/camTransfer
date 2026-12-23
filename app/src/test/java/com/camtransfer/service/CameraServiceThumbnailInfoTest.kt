@@ -20,14 +20,15 @@ class CameraServiceThumbnailInfoTest {
     }
 
     @Test
-    fun cameraServiceDelegatesGalleryReadsToPtpGallerySource() {
+    fun cameraServiceDoesNotExposeGalleryReadsOutsideRuntimeSession() {
         val serviceSource = listOf(
             File("src/main/java/com/camtransfer/service/CameraService.kt"),
             File("app/src/main/java/com/camtransfer/service/CameraService.kt"),
         ).first { it.exists() }.readText()
 
         assertTrue(serviceSource.contains("private val gallerySource"))
-        assertTrue(serviceSource.contains("override suspend fun getThumbnailWithInfo(handle: Int)"))
-        assertTrue(serviceSource.contains("gallerySource.getThumbnailWithInfo(handle)"))
+        org.junit.Assert.assertFalse(serviceSource.contains(": CameraFileSource"))
+        org.junit.Assert.assertFalse(serviceSource.contains("override suspend fun getThumbnailWithInfo"))
+        org.junit.Assert.assertFalse(serviceSource.contains("fun getFileStream"))
     }
 }

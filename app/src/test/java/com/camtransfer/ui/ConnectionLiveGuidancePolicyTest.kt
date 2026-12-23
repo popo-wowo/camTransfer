@@ -14,6 +14,21 @@ import org.junit.Test
 
 class ConnectionLiveGuidancePolicyTest {
     @Test
+    fun catalogLoadingGuidanceAndActionDoNotClaimConnectionCompleted() {
+        val content = ConnectionLiveGuidancePolicy.content(
+            state = ConnectionState.CATALOG_LOADING,
+            statusText = "正在读取相机相册",
+            error = null,
+            issue = null,
+        )
+
+        assertEquals("正在处理", content.title)
+        assertEquals("正在读取相机相册", content.message)
+        assertEquals("实时提醒", content.stepLabel)
+        assertEquals("取消读取相册", ConnectionCancelActionPolicy.label(ConnectionState.CATALOG_LOADING))
+    }
+
+    @Test
     fun issueBecomesPrimaryLiveGuidance() {
         val issue = CameraConnectionIssue.cameraPairingModeRequired()
 
@@ -111,11 +126,22 @@ class ConnectionLiveGuidancePolicyTest {
     }
 
     @Test
-    fun failureActionUsesRestartPairingForNormalPairingGate() {
+    fun pairingPreflightUsesExplicitConfirmationAction() {
         val issue = CameraConnectionIssue.cameraPairingModeRequired()
 
-        assertEquals(CameraConnectionAction.RestartPairing, ConnectionFailureActionPolicy.primaryAction(issue))
-        assertEquals("重新配对", ConnectionFailureActionPolicy.primaryLabel(issue))
+        assertEquals(CameraConnectionAction.ConfirmCameraPairingMode, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("我已准备好，开始搜索", ConnectionFailureActionPolicy.primaryLabel(issue))
+    }
+
+    @Test
+    fun typedConfirmationActionsArePreservedByFailurePolicy() {
+        val pairingReady = CameraConnectionIssue.pairingAckPending()
+        val wifiReady = CameraConnectionIssue.wifiJoinTimeout()
+
+        assertEquals(CameraConnectionAction.ConfirmCameraReady, ConnectionFailureActionPolicy.primaryAction(pairingReady))
+        assertEquals("我已在相机上确认，继续", ConnectionFailureActionPolicy.primaryLabel(pairingReady))
+        assertEquals(CameraConnectionAction.RetryConnection, ConnectionFailureActionPolicy.primaryAction(wifiReady))
+        assertEquals("重新检测并连接", ConnectionFailureActionPolicy.primaryLabel(wifiReady))
     }
 
     @Test
@@ -124,6 +150,22 @@ class ConnectionLiveGuidancePolicyTest {
 
         assertEquals(CameraConnectionAction.ResetConnection, ConnectionFailureActionPolicy.primaryAction(issue))
         assertEquals("重置连接", ConnectionFailureActionPolicy.primaryLabel(issue))
+    }
+
+    @Test
+    fun failureActionPreservesDiagnosticOnlyUnsupportedAction() {
+        val issue = CameraConnectionIssue(
+            phase = com.camtransfer.service.CameraConnectionPhase.PAIR_CAMERA,
+            step = CameraConnectionStep.RegistrationConsistencyCheck,
+            failure = com.camtransfer.service.CameraConnectionFailure.Unknown,
+            title = "unsupported",
+            detail = "unsupported camera",
+            primaryAction = CameraConnectionAction.ExportDiagnosticLog,
+            secondaryAction = null,
+        )
+
+        assertEquals(CameraConnectionAction.ExportDiagnosticLog, ConnectionFailureActionPolicy.primaryAction(issue))
+        assertEquals("诊断日志", ConnectionFailureActionPolicy.primaryLabel(issue))
     }
 
     @Test
@@ -149,7 +191,7 @@ class ConnectionLiveGuidancePolicyTest {
     fun idlePairingScreenPutsActionsAndPreparationFirst() {
         assertFalse(ConnectionUiLayoutPolicy.actionsBeforeGuidance(ConnectionState.IDLE))
         assertTrue(ConnectionUiLayoutPolicy.shouldShowPairingPreparation(ConnectionState.IDLE))
-        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(null))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(null, hasRememberedPairing = false))
         assertFalse(ConnectionUiLayoutPolicy.shouldShowLiveGuidance(ConnectionState.IDLE, null, null))
         assertFalse(ConnectionUiLayoutPolicy.shouldShowTransferSizeSelector(ConnectionState.IDLE))
     }
@@ -157,13 +199,15 @@ class ConnectionLiveGuidancePolicyTest {
     @Test
     fun cameraConfirmationRemindersShowWhilePairingCamera() {
         assertFalse(ConnectionUiLayoutPolicy.shouldShowPairingPreparation(ConnectionState.ERROR))
-        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleScan))
-        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleHandshake))
-        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.PairingConfirmation))
-        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.ReconnectPairedBle))
-        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.TransferAuthorization))
-        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.ActivateCameraWifi))
-        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.JoinCameraWifi))
+        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleScan, hasRememberedPairing = false))
+        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleHandshake, hasRememberedPairing = false))
+        assertTrue(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.PairingConfirmation, hasRememberedPairing = false))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.ReconnectPairedBle, hasRememberedPairing = false))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.TransferAuthorization, hasRememberedPairing = false))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.ActivateCameraWifi, hasRememberedPairing = false))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.JoinCameraWifi, hasRememberedPairing = false))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleScan, hasRememberedPairing = true))
+        assertFalse(ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(CameraConnectionStep.BleHandshake, hasRememberedPairing = true))
     }
 
     @Test

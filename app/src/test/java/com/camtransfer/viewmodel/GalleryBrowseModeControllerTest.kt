@@ -49,19 +49,37 @@ class GalleryBrowseModeControllerTest {
     }
 
     @Test
-    fun previewItemsPairRawSidecarWithDisplayFile() {
+    fun previewItemsKeepDisplayCandidatesIndependentInCatalogOrder() {
         val activeDate = LocalDate.of(2026, 7, 3)
         val files = listOf(
-            cameraFile(handle = 10, filename = "DSCF0010.RAF", captureDate = "20260703T101010", format = PtpObjectFormat.CAMERA_VENDOR_RAF),
-            cameraFile(handle = 11, filename = "DSCF0010.JPG", captureDate = "20260703T101010"),
-            cameraFile(handle = 12, filename = "DSCF0011.HEIF", captureDate = "20260703T111010", format = PtpObjectFormat.HEIF),
-            cameraFile(handle = 13, filename = "DSCF0011.RAF", captureDate = "20260703T111010", format = PtpObjectFormat.CAMERA_VENDOR_RAF),
+            cameraFile(
+                handle = 12,
+                filename = "0x0000000C",
+                captureDate = "20260703T101010",
+                format = PtpObjectFormat.UNDEFINED,
+                formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 11,
+                filename = "0x0000000B",
+                captureDate = "20260703T101010",
+                format = PtpObjectFormat.UNDEFINED,
+                formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(handle = 10, filename = "DSCF0010.JPG", captureDate = "20260703T101010"),
         )
 
         val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate)
 
-        assertEquals(listOf(11, 12), items.map { it.previewFile.info.handle })
-        assertEquals(listOf(10, 13), items.map { it.rawFile?.info?.handle })
+        assertEquals(listOf(12, 11, 10), items.map { it.previewFile.info.handle })
+        assertEquals(
+            listOf(
+                setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+                setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+                emptySet(),
+            ),
+            items.map { it.previewFile.formatHints },
+        )
     }
 
     @Test
@@ -79,7 +97,7 @@ class GalleryBrowseModeControllerTest {
     }
 
     @Test
-    fun previewItemsMergeAmbiguousHeifRawPlaceholdersWithoutWaitingForThumbnailMetadata() {
+    fun previewItemsKeepAllAmbiguousPlaceholdersWithoutWaitingForThumbnailMetadata() {
         val activeDate = LocalDate.of(2026, 6, 28)
         val files = (1..580).map { handle ->
             cameraFile(
@@ -93,13 +111,12 @@ class GalleryBrowseModeControllerTest {
 
         val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate)
 
-        assertEquals(290, items.size)
-        assertEquals((580 downTo 2 step 2).toList(), items.map { it.previewFile.info.handle })
-        assertEquals((579 downTo 1 step 2).toList(), items.map { it.rawFile?.info?.handle })
+        assertEquals(580, items.size)
+        assertEquals((1..580).toList(), items.map { it.previewFile.info.handle })
     }
 
     @Test
-    fun ambiguousRawSidecarIsQueuedAsRawOnlyCandidate() {
+    fun adjacentAmbiguousPlaceholdersRemainIndependentPreviewCandidates() {
         val activeDate = LocalDate.of(2026, 6, 28)
         val files = listOf(
             cameraFile(
@@ -118,10 +135,49 @@ class GalleryBrowseModeControllerTest {
             ),
         )
 
-        val item = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate).single()
+        val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate)
 
-        assertEquals(setOf(CameraFileFormatHint.HEIF), item.previewFile.formatHints)
-        assertEquals(setOf(CameraFileFormatHint.RAW), item.rawFile?.formatHints)
+        assertEquals(listOf(1806, 1805), items.map { it.previewFile.info.handle })
+        assertTrue(items.all { it.previewFile.formatHints == setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE) })
+    }
+
+    @Test
+    fun resolvedRawAndVideoKindsOverrideExtendedStillHints() {
+        val activeDate = LocalDate.of(2026, 6, 28)
+        val files = listOf(
+            cameraFile(
+                handle = 1,
+                filename = "DSCF0001.RAF",
+                captureDate = "20260628",
+                format = PtpObjectFormat.CAMERA_VENDOR_RAF,
+                formatHints = setOf(CameraFileFormatHint.RAW, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 2,
+                filename = "DSCF0002.RAW",
+                captureDate = "20260628",
+                format = PtpObjectFormat.CAMERA_VENDOR_RAF_ALT,
+                formatHints = setOf(CameraFileFormatHint.HEIF, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 3,
+                filename = "DSCF0003.MOV",
+                captureDate = "20260628",
+                format = PtpObjectFormat.MOV,
+                formatHints = setOf(CameraFileFormatHint.VIDEO, CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+            cameraFile(
+                handle = 4,
+                filename = "0x00000004",
+                captureDate = "20260628",
+                format = PtpObjectFormat.UNDEFINED,
+                formatHints = setOf(CameraFileFormatHint.EXTENDED_STILL_CANDIDATE),
+            ),
+        )
+
+        val items = HighDefinitionPreviewSessionPolicy.previewItemsForDate(files, activeDate)
+
+        assertEquals(listOf(4), items.map { it.previewFile.info.handle })
     }
 
     @Test

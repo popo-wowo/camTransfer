@@ -1,12 +1,30 @@
 package com.camtransfer.protocol
 
 import com.camtransfer.model.ObjectInfo
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraVendorThumbnailReadPolicyTest {
+    @Test
+    fun previewCommandUsesOneTypedPayloadValidationWithoutLegacySecondPass() {
+        val source = File("src/main/java/com/camtransfer/protocol/PtpCommands.kt").readText()
+        val body = source.substring(
+            source.indexOf("suspend fun getPreviewImage"),
+            source.indexOf("private suspend fun readPreviewImageByPartialObjects"),
+        )
+
+        assertEquals(1, Regex("CameraPreviewPayloadValidator\\.validate\\(image\\)").findAll(body).count())
+        assertTrue(body.contains("is CameraEncodedValidation.Complete"))
+        assertTrue(body.contains("is CameraEncodedValidation.Incomplete"))
+        assertTrue(body.contains("is CameraEncodedValidation.Unsupported"))
+        assertTrue(body.contains("CameraPreviewPayloadValidationException"))
+        assertFalse(body.contains("CameraPreviewPayloadValidator.kindOf(image)"))
+        assertFalse(body.contains("shouldRejectIncompletePartialPreview(image)"))
+    }
+
     @Test
     fun standardThumbnailReadDoesNotPrimeCurrentImageContext() {
         assertFalse(CameraVendorThumbnailReadPolicy.shouldPrimeObjectContextBeforeStandardThumbnail())
@@ -129,44 +147,6 @@ class CameraVendorThumbnailReadPolicyTest {
                 objectInfo(format = PtpObjectFormat.CAMERA_VENDOR_RAF_ALT, compressedSize = 84_658_176),
             ),
         )
-    }
-
-    @Test
-    fun rejectsIncompleteJpegPartialPreviewData() {
-        assertTrue(
-            CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(
-                byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02),
-            )
-        )
-        assertFalse(
-            CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(
-                byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte()),
-            )
-        )
-        assertFalse(
-            CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(
-                byteArrayOf(0x00, 0x01, 0x02),
-            )
-        )
-        assertTrue(
-            CameraVendorThumbnailReadPolicy.shouldRejectIncompletePartialPreview(
-                byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + ByteArray(128 * 1024) { 0x01 },
-            )
-        )
-    }
-
-    @Test
-    fun fullScreenPreviewRejectsObviouslyIncompleteJpegBeforeCaching() {
-        val incompleteJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02)
-        val completeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte())
-        val largeCameraPreviewWithoutEoi = byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + ByteArray(256 * 1024) { 0x01 }
-
-        assertEquals(
-            "Preview image missing JPEG EOI",
-            CameraVendorPreviewImageReadPolicy.validationFailure(incompleteJpeg),
-        )
-        assertEquals(null, CameraVendorPreviewImageReadPolicy.validationFailure(completeJpeg))
-        assertEquals(null, CameraVendorPreviewImageReadPolicy.validationFailure(largeCameraPreviewWithoutEoi))
     }
 
     private fun objectInfo(

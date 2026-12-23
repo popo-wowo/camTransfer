@@ -20,6 +20,28 @@ object CameraVendorGalleryDiscoveryPolicy {
     fun initialPlaceholderHandles(specifiedHandles: List<Int>): List<Int> =
         specifiedHandles.distinct()
 
+    fun requireCompleteAuthoritativeEvidence(
+        handles: List<Int>,
+        expectedHandleCount: Int?,
+        countsByDate: List<CameraVendorObjectCountByDate>,
+    ) {
+        require(expectedHandleCount != null) { "D620 count is missing" }
+        require(expectedHandleCount >= 0) { "D620 count is negative" }
+        require(handles.size == expectedHandleCount) {
+            "D621 handle count=${handles.size} differs from D620 count=$expectedHandleCount"
+        }
+        require(handles.distinct().size == handles.size) { "D621 contains duplicate handles" }
+        require(countsByDate.isNotEmpty() || expectedHandleCount == 0) {
+            "date-group evidence is missing for non-empty Catalog"
+        }
+        require(countsByDate.all { it.numberOfImages >= 0 }) {
+            "date-group evidence contains a negative count"
+        }
+        require(countsByDate.sumOf { it.numberOfImages } == expectedHandleCount) {
+            "date-group total=${countsByDate.sumOf { it.numberOfImages }} differs from D620 count=$expectedHandleCount"
+        }
+    }
+
     fun captureDatesByHandle(
         specifiedHandles: List<Int>,
         countsByDate: List<CameraVendorObjectCountByDate>,

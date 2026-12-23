@@ -10,6 +10,18 @@ import org.junit.Test
 
 class TransferHistoryPolicyTest {
     @Test
+    fun sameHandleFromDifferentSessionsRemainsTwoDistinctHistoryRows() {
+        val session = com.camtransfer.runtime.CameraSessionIdentity(
+            java.util.UUID.randomUUID(), "camera-a", com.camtransfer.runtime.CameraTransportKind.WIFI_PTP, 1,
+        )
+        val first = TransferItem(file(10, "A.JPG"), state = TransferState.DONE, sourceSession = session)
+        val second = first.copy(sourceSession = session.copy(sessionID = java.util.UUID.randomUUID()))
+        val visible = TransferHistoryPolicy.downloadCenterItems(listOf(first), listOf(second))
+        assertEquals(listOf(second, first), visible)
+        assertEquals(2, visible.map { it.presentationKey }.distinct().size)
+    }
+
+    @Test
     fun downloadCenterShowsPersistedHistoryAndCurrentQueueWithoutDuplicates() {
         val historical = TransferItem(file = file(handle = 10, filename = "DSCF0010.JPG"), state = TransferState.DONE)
         val active = TransferItem(file = file(handle = 11, filename = "DSCF0011.JPG"), state = TransferState.DOWNLOADING)

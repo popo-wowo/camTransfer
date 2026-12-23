@@ -1,5 +1,6 @@
 package com.camtransfer.ble
 
+import com.camtransfer.runtime.connection.CameraCompatibilityFamily
 import java.util.UUID
 
 object CameraVendorBleProfile {
@@ -43,3 +44,55 @@ object CameraVendorBleProfile {
 enum class CameraVendorBleProfileType {
     LEGACY_BASIC, MODERN_TOKEN, MODERN_SECURE, UNKNOWN
 }
+
+data class CameraVendorBleGattFacts(
+    val services: Set<UUID>,
+    val characteristics: Set<UUID>,
+    val profile: CameraVendorBleProfileType,
+    val advertisedServices: Set<UUID> = emptySet(),
+    val modelName: String? = null,
+    val firmwareVersion: String? = null,
+    val compatibilityFamily: CameraCompatibilityFamily? = null,
+) {
+    companion object {
+        fun from(
+            characteristicsByService: Map<UUID, Set<UUID>>,
+            advertisedServices: Set<UUID> = emptySet(),
+            metadata: CameraVendorBleGattMetadata = CameraVendorBleGattMetadata(),
+        ): CameraVendorBleGattFacts {
+            val services = characteristicsByService.keys.toSet()
+            val characteristics = characteristicsByService.values.flatten().toSet()
+            val profile = when {
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services &&
+                    CameraVendorBleProfile.SECURE_STATUS_CHAR in characteristics ->
+                    CameraVendorBleProfileType.MODERN_SECURE
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE in services ->
+                    CameraVendorBleProfileType.MODERN_TOKEN
+                CameraVendorBleProfile.LEGACY_PAIR_SERVICE in services ->
+                    CameraVendorBleProfileType.LEGACY_BASIC
+                else -> CameraVendorBleProfileType.UNKNOWN
+            }
+            val compatibilityFamily = when (profile) {
+                CameraVendorBleProfileType.MODERN_TOKEN,
+                CameraVendorBleProfileType.MODERN_SECURE,
+                -> CameraCompatibilityFamily.RED
+                CameraVendorBleProfileType.LEGACY_BASIC -> CameraCompatibilityFamily.LEGACY
+                CameraVendorBleProfileType.UNKNOWN -> null
+            }
+            return CameraVendorBleGattFacts(
+                services = services,
+                characteristics = characteristics,
+                profile = profile,
+                advertisedServices = advertisedServices.toSet(),
+                modelName = metadata.modelName,
+                firmwareVersion = metadata.firmwareVersion,
+                compatibilityFamily = compatibilityFamily,
+            )
+        }
+    }
+}
+
+data class CameraVendorBleGattMetadata(
+    val modelName: String? = null,
+    val firmwareVersion: String? = null,
+)

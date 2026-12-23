@@ -165,49 +165,6 @@ class ThumbnailRequestTrackerTest {
     }
 
     @Test
-    fun thumbnailDiskTrimRunsOutsideThumbnailWritePath() {
-        val source = listOf(
-            File("src/main/java/com/camtransfer/viewmodel/gallery/GalleryThumbnailController.kt"),
-            File("app/src/main/java/com/camtransfer/viewmodel/gallery/GalleryThumbnailController.kt"),
-        ).first { it.exists() }.readText()
-        val writeBlock = source.substring(
-            source.indexOf("private fun writeThumbnailToDisk"),
-            source.indexOf("private fun scheduleThumbnailDiskWrite"),
-        )
-        val diskWriteBlock = source.substring(
-            source.indexOf("private fun scheduleThumbnailDiskWrite"),
-            source.indexOf("private fun scheduleThumbnailDiskTrim"),
-        )
-        val trimBlock = source.substring(
-            source.indexOf("private fun scheduleThumbnailDiskTrim"),
-            source.indexOf("private fun activeOrPendingThumbnailCount"),
-        )
-
-        assertTrue(writeBlock.contains("scheduleThumbnailDiskWrite("))
-        assertFalse(writeBlock.contains("AppCacheUsagePolicy.trimToLimit"))
-        assertFalse(writeBlock.contains("writeBytes("))
-        assertTrue(diskWriteBlock.contains("scope.launch(Dispatchers.IO)"))
-        assertTrue(diskWriteBlock.contains("writeBytes(thumbnail)"))
-        assertTrue(trimBlock.contains("scope.launch(Dispatchers.IO)"))
-        assertTrue(trimBlock.contains("AppCacheUsagePolicy.trimToLimit"))
-    }
-
-    @Test
-    fun thumbnailLoadDoesNotPublishMetadataThatCanResortTheGallery() {
-        val source = listOf(
-            File("src/main/java/com/camtransfer/viewmodel/gallery/GalleryThumbnailController.kt"),
-            File("app/src/main/java/com/camtransfer/viewmodel/gallery/GalleryThumbnailController.kt"),
-        ).first { it.exists() }.readText()
-        val loadBlock = source.substring(
-            source.indexOf("private suspend fun loadThumbnailNow"),
-            source.indexOf("private fun readThumbnailFromDisk"),
-        )
-
-        assertFalse(loadBlock.contains("metadataStore::put"))
-        assertFalse(loadBlock.contains("metadataStore.put"))
-    }
-
-    @Test
     fun thumbnailRequestsAreBlockedWhileTransferIsPreparingOrActive() {
         assertFalse(
             GalleryFastInitialLoadPolicy.shouldLoadThumbnail(

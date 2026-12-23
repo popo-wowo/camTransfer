@@ -1,10 +1,54 @@
 package com.camtransfer.ble
 
+import java.util.UUID
+import com.camtransfer.runtime.connection.CameraCompatibilityFamily
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraVendorBleHandshakeCoordinatorTest {
+
+    @Test
+    fun discoveredGattFactsPreserveExactServiceAndCharacteristicIdentity() {
+        val service = UUID.fromString("123d8f06-62a1-4935-9322-833c531ee225")
+        val characteristic = UUID.fromString("85b9163e-62d1-49ff-a6f5-054b4630d4a1")
+
+        val facts = CameraVendorBleGattFacts.from(
+            mapOf(service to setOf(characteristic)),
+        )
+
+        assertEquals(setOf(service), facts.services)
+        assertEquals(setOf(characteristic), facts.characteristics)
+        assertEquals(CameraVendorBleProfileType.MODERN_TOKEN, facts.profile)
+    }
+
+    @Test
+    fun discoveredGattFactsCarryDeviceInformationAndDeriveFamilyOnlyFromGattProfile() {
+        val facts = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE to setOf(
+                    CameraVendorBleProfile.SECURE_STATUS_CHAR,
+                ),
+            ),
+            metadata = CameraVendorBleGattMetadata(
+                modelName = "X-CAMERA",
+                firmwareVersion = "1.23",
+            ),
+        )
+
+        assertEquals("X-CAMERA", facts.modelName)
+        assertEquals("1.23", facts.firmwareVersion)
+        assertEquals(CameraCompatibilityFamily.RED, facts.compatibilityFamily)
+
+        val unknown = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(
+                UUID.randomUUID() to setOf(UUID.randomUUID()),
+            ),
+            metadata = CameraVendorBleGattMetadata(modelName = "X-CAMERA", firmwareVersion = "1.23"),
+        )
+        assertEquals(null, unknown.compatibilityFamily)
+    }
 
     @Test
     fun handshakeWaitsForMetadataReadToFinish() {

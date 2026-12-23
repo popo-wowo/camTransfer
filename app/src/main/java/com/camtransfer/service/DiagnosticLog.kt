@@ -8,7 +8,11 @@ import androidx.core.content.FileProvider
 import com.camtransfer.BuildConfig
 import com.camtransfer.model.CameraFile
 import com.camtransfer.protocol.PtpObjectFormat
+import com.camtransfer.runtime.telemetry.CameraRuntimeLogEvent
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.runtime.telemetry.CameraDiagnosticID
 import java.io.File
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,6 +50,18 @@ object DiagnosticLog {
             context = context,
             tag = "Crash",
             message = DiagnosticCrashLogPolicy.entry(thread.name, throwable),
+        )
+    }
+
+    fun appendRuntime(
+        context: Context,
+        event: CameraRuntimeLogEvent,
+        throwable: Throwable? = null,
+    ) {
+        append(
+            context = context,
+            tag = "CameraRuntime",
+            message = DiagnosticRuntimeLogPolicy.render(event, throwable),
         )
     }
 
@@ -116,6 +132,49 @@ object DiagnosticLog {
         if (!file.exists() || file.length() <= MaxBytes) return
         val text = file.readText()
         file.writeText(text.takeLast(MaxBytes / 2))
+    }
+}
+
+class DiagnosticCameraRuntimeTelemetrySink(context: Context) : CameraRuntimeTelemetrySink {
+    private val applicationContext = context.applicationContext
+
+    override fun emit(event: CameraRuntimeLogEvent) {
+        runCatching { DiagnosticLog.appendRuntime(applicationContext, event) }
+    }
+}
+
+internal class CameraDiagnosticIdentityStore(context: Context) {
+    private val preferences = context.applicationContext.getSharedPreferences(
+        "camtransfer.diagnostic.identity",
+        Context.MODE_PRIVATE,
+    )
+
+    fun opaqueID(cameraID: String): CameraDiagnosticID =
+        CameraDiagnosticID.from(cameraID, installationSalt())
+
+    @Synchronized
+    private fun installationSalt(): ByteArray {
+        val existing = preferences.getString(SaltKey, null)?.decodeHex()
+        if (existing != null && existing.size == SaltBytes) return existing
+        return ByteArray(SaltBytes).also(SecureRandom()::nextBytes).also { salt ->
+            preferences.edit().putString(SaltKey, salt.encodeHex()).apply()
+        }
+    }
+
+    private fun ByteArray.encodeHex(): String = joinToString("") { byte ->
+        "%02x".format(byte.toInt() and 0xff)
+    }
+
+    private fun String.decodeHex(): ByteArray? {
+        if (length != SaltBytes * 2 || !matches(Regex("[0-9a-fA-F]+"))) return null
+        return ByteArray(SaltBytes) { index ->
+            substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private companion object {
+        const val SaltKey = "installation_salt_v1"
+        const val SaltBytes = 32
     }
 }
 
@@ -239,16 +298,45 @@ object DiagnosticDeviceInfoPolicy {
 
 object DiagnosticCrashLogPolicy {
     fun entry(threadName: String, throwable: Throwable): String =
-        DiagnosticLogRedactor.redacted(
-            "Uncaught crash thread=$threadName\n${throwable.stackTraceToString()}"
-        )
+        "Uncaught crash thread=${DiagnosticSafeValuePolicy.identifier(threadName)} " +
+            "errorType=${DiagnosticSafeValuePolicy.throwableType(throwable)}"
+}
+
+object DiagnosticRuntimeLogPolicy {
+    fun render(event: CameraRuntimeLogEvent, throwable: Throwable? = null): String = buildString {
+        append(event.render())
+        throwable?.let {
+            append(" errorType=")
+            append(DiagnosticSafeValuePolicy.throwableType(it))
+        }
+    }
+}
+
+private object DiagnosticSafeValuePolicy {
+    private val safeIdentifier = Regex("[A-Za-z0-9_.:-]{1,96}")
+    private val safeErrorType = Regex("[A-Za-z][A-Za-z0-9]{0,95}")
+
+    fun identifier(value: String): String = value.takeIf(safeIdentifier::matches) ?: "unknown"
+
+    fun throwableType(throwable: Throwable): String =
+        throwable.javaClass.simpleName.takeIf(safeErrorType::matches) ?: "Throwable"
 }
 
 object DiagnosticLogRedactor {
     private val patterns = listOf(
+        Regex("""(?i)\b(camera(?:Id|ID|_id))\s*([=:：])(\s*)([^\s,\n\r]+)"""),
+        Regex(
+            """(?i)\b(wifi(?:Password|Passphrase|Psk)|psk|preSharedKey|networkKey|ble(?:Payload|Secret|Key)|pairingSecret|bondingKey|gattValue|ltk|irk|csrk)\s*([=:：])(\s*)([^\s,\n\r]+)"""
+        ),
+        Regex("""(?i)(?:/Users/[^\s,\n\r]+|/data/(?:user|data)/[^\s,\n\r]+|/storage/emulated/[^\s,\n\r]+|[A-Z]:\\Users\\[^\s,\n\r]+)"""),
+        Regex("""(?m)^\s*(?:at\s+|Caused by:|Suppressed:).*$"""),
+        Regex(
+            """(?i)\b([a-z][a-z0-9_-]*token|set-cookie|cookie|csrf(?:[-_]?token)?|authorization|customer[_-]?note)\s*([=:：])(\s*)([^\n\r]+)"""
+        ),
+        Regex("""(?i)(/s/)([A-Za-z0-9._~-]{8,})"""),
         Regex("""(?i)(密码\s*[:：]\s*)([^\n\r]+)"""),
-        Regex("""(?i)(passphrase\s*[=:：]\s*)([^\n\r]+)"""),
-        Regex("""(?i)(password\s*[=:：]\s*)([^\n\r]+)"""),
+        Regex("""(?i)(\bpassphrase\s*[=:：]\s*)([^\n\r]+)"""),
+        Regex("""(?i)(\bpassword\s*[=:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)\b(filename|name|ssid|device|camera|serial|address|bluetoothAddress|path)\s*([=:：])(\s*)([^\s,\n\r]+)"""),
         Regex("""(?i)(正在连接\s*WiFi\s*[:：]\s*)([^\n\r]+)"""),
         Regex("""(?i)(正在等待手机加入相机\s*Wi-?Fi\s*[:：]\s*)([^\s,\n\r]+)"""),
@@ -263,11 +351,18 @@ object DiagnosticLogRedactor {
         patterns.fold(text) { current, pattern ->
             pattern.replace(current) { match ->
                 when {
+                    match.value.trimStart().let {
+                        it.startsWith("at ") || it.startsWith("Caused by:") || it.startsWith("Suppressed:")
+                    } -> "    [redacted-stack]"
+                    match.value.startsWith("/Users/") ||
+                        match.value.startsWith("/data/") ||
+                        match.value.startsWith("/storage/") ||
+                        Regex("""^[A-Z]:\\Users\\""").containsMatchIn(match.value) -> "[redacted-path]"
+                    match.groupValues.size >= 5 && match.groupValues[2].isNotEmpty() ->
+                        match.groupValues[1] + match.groupValues[2] + match.groupValues[3] + "[redacted]"
                     match.groupValues.size >= 3 &&
                         match.groupValues[1].contains(Regex("""(?i)pass|password|密码""")) ->
                         match.groupValues[1] + "********"
-                    match.groupValues.size >= 5 && match.groupValues[2].isNotEmpty() ->
-                        match.groupValues[1] + match.groupValues[2] + match.groupValues[3] + "[redacted]"
                     match.groupValues.size >= 3 && match.groupValues[1].isNotEmpty() ->
                         match.groupValues[1] + "[redacted]"
                     else -> "[redacted]"

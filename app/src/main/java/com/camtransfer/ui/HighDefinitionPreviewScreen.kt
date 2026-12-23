@@ -32,7 +32,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,7 +59,7 @@ fun HighDefinitionPreviewScreen(
     isLoading: Boolean,
     error: String?,
     activeDate: LocalDate,
-    previewImages: Map<Int, ByteArray>,
+    previewImages: Map<Int, Bitmap>,
     loadedPreviewHandles: Set<Int>,
     loadingPreviewHandles: Set<Int>,
     failedPreviewHandles: Set<Int>,
@@ -73,8 +72,6 @@ fun HighDefinitionPreviewScreen(
     onVisibleHandlesChanged: (List<Int>) -> Unit,
     onQueueDownload: (CameraFile) -> Unit,
     onCancelQueuedDownload: (CameraFile) -> Unit,
-    onQueueDownloadRaw: (CameraFile) -> Unit,
-    onCancelQueuedRawDownload: (CameraFile) -> Unit,
     onStartDownload: () -> Unit,
 ) {
     var fullScreenFile by remember { mutableStateOf<CameraFile?>(null) }
@@ -87,10 +84,8 @@ fun HighDefinitionPreviewScreen(
         loadedPreviewHandles.count { it in activeHandles }
     }
     val downloadCount = remember(items, downloadStates) {
-        items.sumOf { item ->
-            listOfNotNull(item.previewFile, item.rawFile).count { file ->
-                GalleryDownloadUiPolicy.isQueuedOrActive(downloadStates[file.info.handle])
-            }
+        items.count { item ->
+            GalleryDownloadUiPolicy.isQueuedOrActive(downloadStates[item.previewFile.info.handle])
         }
     }
     val visibleHandles by remember {
@@ -166,7 +161,6 @@ fun HighDefinitionPreviewScreen(
                     isFailed = handle in failedPreviewHandles,
                     wasLoaded = handle in loadedPreviewHandles,
                     downloadState = downloadStates[handle],
-                    rawDownloadState = item.rawFile?.let { rawFile -> downloadStates[rawFile.info.handle] },
                     onOpenFullscreen = {
                         if (previewImages[handle] != null) {
                             fullScreenFile = file
@@ -174,12 +168,6 @@ fun HighDefinitionPreviewScreen(
                     },
                     onQueueDownload = { onQueueDownload(file) },
                     onCancelQueuedDownload = { onCancelQueuedDownload(file) },
-                    onDownloadRaw = item.rawFile?.let { rawFile ->
-                        { onQueueDownloadRaw(rawFile) }
-                    },
-                    onCancelQueuedRawDownload = item.rawFile?.let { rawFile ->
-                        { onCancelQueuedRawDownload(rawFile) }
-                    },
                 )
             }
         }
@@ -219,17 +207,14 @@ fun HighDefinitionPreviewScreen(
 @Composable
 private fun HighDefinitionPreviewCard(
     item: HighDefinitionPreviewItem,
-    previewImage: ByteArray?,
+    previewImage: Bitmap?,
     isLoading: Boolean,
     isFailed: Boolean,
     wasLoaded: Boolean,
     downloadState: TransferState?,
-    rawDownloadState: TransferState?,
     onOpenFullscreen: () -> Unit,
     onQueueDownload: () -> Unit,
     onCancelQueuedDownload: () -> Unit,
-    onDownloadRaw: (() -> Unit)?,
-    onCancelQueuedRawDownload: (() -> Unit)?,
 ) {
     val file = item.previewFile
     val imageAspectRatio = remember(file.info) {
@@ -278,28 +263,12 @@ private fun HighDefinitionPreviewCard(
             hasPreviewImage = hasPreviewImage,
             state = downloadState,
         )
-        val canDownloadRaw = GalleryDownloadUiPolicy.canDownloadFromHighDefinitionPreview(
-            hasPreviewImage = hasPreviewImage,
-            state = rawDownloadState,
-        )
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            onDownloadRaw?.let { downloadRaw ->
-                HdQueueButton(
-                    label = hdRawDownloadLabel(hasPreviewImage, rawDownloadState),
-                    enabled = canDownloadRaw,
-                    queued = rawDownloadState == TransferState.PENDING,
-                    onClick = if (rawDownloadState == TransferState.PENDING) {
-                        onCancelQueuedRawDownload ?: downloadRaw
-                    } else {
-                        downloadRaw
-                    },
-                )
-            }
             HdQueueButton(
                 label = hdPreviewDownloadLabel(hasPreviewImage, downloadState),
                 enabled = canDownloadPreview,
@@ -342,21 +311,6 @@ private fun hdPreviewDownloadLabel(
             null -> "加入"
             TransferState.ERROR -> "重试加入"
             TransferState.PENDING -> "已加入"
-            else -> GalleryPreviewActionBarPolicy.downloadLabel(state)
-        }
-    }
-
-private fun hdRawDownloadLabel(
-    hasPreviewImage: Boolean,
-    state: TransferState?,
-): String =
-    if (!hasPreviewImage) {
-        "加载后 RAW"
-    } else {
-        when (state) {
-            null -> "加入 RAW"
-            TransferState.ERROR -> "重试 RAW"
-            TransferState.PENDING -> "RAW 已加入"
             else -> GalleryPreviewActionBarPolicy.downloadLabel(state)
         }
     }
@@ -469,42 +423,14 @@ private fun HdDownloadCountDot(checked: Boolean) {
 @Composable
 private fun HighDefinitionPreviewImage(
     file: CameraFile,
-    previewImage: ByteArray,
+    previewImage: Bitmap,
 ) {
-    val displayBitmap by produceState<Bitmap?>(
-        initialValue = null,
-        file.info,
-        previewImage,
-    ) {
-        value = withContext(Dispatchers.Default) {
-            val decoded = decodeThumbnailBitmap(
-                data = previewImage,
-                maxDecodedSide = GalleryPreviewImagePolicy.FULL_IMAGE_MAX_DECODED_SIDE,
-            ) ?: return@withContext null
-            val rotationDegrees = GalleryPreviewRotationPolicy.autoRotationDegrees(
-                file = file,
-                decodedWidth = decoded.width,
-                decodedHeight = decoded.height,
-                imageData = previewImage,
-            )
-            rotateGalleryBitmapForDisplay(decoded, rotationDegrees)
-        }
-    }
-    val currentBitmap = displayBitmap
-    if (currentBitmap != null) {
-        Image(
-            bitmap = currentBitmap.asImageBitmap(),
-            contentDescription = file.info.filename,
-            modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Fit,
-        )
-    } else {
-        Text(
-            file.info.formatLabel,
-            color = Color.White.copy(alpha = 0.55f),
-            fontWeight = FontWeight.Bold,
-        )
-    }
+    Image(
+        bitmap = previewImage.asImageBitmap(),
+        contentDescription = file.info.filename,
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Fit,
+    )
 }
 
 private fun highDefinitionPreviewAspectRatio(

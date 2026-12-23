@@ -1,9 +1,5 @@
 package com.camtransfer.service
 
-import com.camtransfer.protocol.CameraVendorPtpConnectionStartupPolicy
-import com.camtransfer.wifi.CameraVendorWifiNetworkConfiguration
-import com.camtransfer.wifi.CameraVendorWifiNetworkConfigurationPolicy
-import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 
@@ -34,17 +30,16 @@ enum class CameraConnectionStep(val phase: CameraConnectionPhase) {
     JoinCameraWifi(CameraConnectionPhase.ENTER_GALLERY),
     ConnectPtp(CameraConnectionPhase.ENTER_GALLERY),
     ConfirmGalleryMode(CameraConnectionPhase.ENTER_GALLERY),
-    LoadGallery(CameraConnectionPhase.ENTER_GALLERY),
 }
 
 enum class CameraConnectionAction {
     RetryStep,
+    RetryConnection,
     RestartPairing,
     ResetConnection,
     EnterGallery,
     ConfirmCameraPairingMode,
     ConfirmCameraReady,
-    ConfirmWifiJoined,
     OpenSystemBluetoothSettings,
     ExportDiagnosticLog,
 }
@@ -57,6 +52,7 @@ enum class CameraConnectionFailure {
     BleScanTimeout,
     GattDisconnected,
     PairingAckPending,
+    SystemBondPending,
     WifiJoinTimeout,
     PtpNotReady,
     GalleryLoadFailed,
@@ -127,6 +123,17 @@ data class CameraConnectionIssue(
                 secondaryAction = CameraConnectionAction.RetryStep,
             )
 
+        fun systemBondPending(): CameraConnectionIssue =
+            CameraConnectionIssue(
+                phase = CameraConnectionPhase.PAIR_CAMERA,
+                step = CameraConnectionStep.PairingConfirmation,
+                failure = CameraConnectionFailure.SystemBondPending,
+                title = "等待手机蓝牙配对完成",
+                detail = "手机系统蓝牙配对还没有完成，请先确认系统配对弹窗和相机屏幕提示，完成后重新检测并连接。",
+                primaryAction = CameraConnectionAction.ConfirmCameraReady,
+                secondaryAction = CameraConnectionAction.ExportDiagnosticLog,
+            )
+
         fun wifiJoinTimeout(
             ssid: String? = null,
             passphrase: String? = null,
@@ -144,9 +151,9 @@ data class CameraConnectionIssue(
                 failure = CameraConnectionFailure.WifiJoinTimeout,
                 title = "没有自动加入相机 WiFi",
                 detail = "手机系统没有在预期时间内切到相机 Wi-Fi。\n" +
-                    "如果系统弹出“是否连接这个 Wi-Fi”，请点连接；这个 Wi-Fi 不能上网是正常的。也可以先到系统 Wi-Fi 里手动连接相机网络，再回到这里继续。" +
+                    "如果系统弹出“是否连接这个 Wi-Fi”，请点连接；这个 Wi-Fi 不能上网是正常的。也可以先到系统 Wi-Fi 里手动连接相机网络，再回到这里重新检测并连接。" +
                     credentialDetail,
-                primaryAction = CameraConnectionAction.ConfirmWifiJoined,
+                primaryAction = CameraConnectionAction.RetryConnection,
                 secondaryAction = CameraConnectionAction.RetryStep,
                 wifiSsid = ssid?.takeIf { it.isNotBlank() },
                 wifiPassphrase = passphrase?.takeIf { it.isNotBlank() },
@@ -168,7 +175,7 @@ data class CameraConnectionIssue(
         fun galleryLoadFailed(): CameraConnectionIssue =
             CameraConnectionIssue(
                 phase = CameraConnectionPhase.ENTER_GALLERY,
-                step = CameraConnectionStep.LoadGallery,
+                step = CameraConnectionStep.ConfirmGalleryMode,
                 failure = CameraConnectionFailure.GalleryLoadFailed,
                 title = "相册列表读取失败",
                 detail = "已经进入相册通道，但照片列表没有成功返回。\n" +
@@ -196,6 +203,39 @@ data class CameraConnectionTransition(
     val issue: CameraConnectionIssue,
 )
 
+class CameraPairingIssueException(
+    val issue: CameraConnectionIssue,
+) : IllegalStateException(issue.detail)
+
+object CameraPairingCleanupPolicy {
+    fun preservePrimaryFailure(
+        primary: Throwable,
+        cleanup: () -> Unit,
+    ): Throwable {
+        runCatching { cleanup() }
+        return primary
+    }
+}
+
+object CameraPairingIssueClassifier {
+    fun fromThrowable(step: CameraConnectionStep, throwable: Throwable): CameraConnectionIssue = when {
+        throwable is TimeoutCancellationException && step == CameraConnectionStep.BleScan ->
+            CameraConnectionIssue(
+                phase = CameraConnectionPhase.PAIR_CAMERA,
+                step = CameraConnectionStep.BleScan,
+                failure = CameraConnectionFailure.BleScanTimeout,
+                title = "搜索相机超时",
+                detail = "搜索相机超时，请确认相机停留在配对注册界面后重试。",
+                primaryAction = CameraConnectionAction.ConfirmCameraPairingMode,
+                secondaryAction = CameraConnectionAction.ExportDiagnosticLog,
+            )
+        step == CameraConnectionStep.PairingConfirmation &&
+            throwable.message.orEmpty().contains("手机系统蓝牙配对还没有完成") ->
+            CameraConnectionIssue.systemBondPending()
+        else -> CameraConnectionIssueClassifier.fromThrowable(step, throwable)
+    }
+}
+
 object CameraConnectionFlowPolicy {
     fun onFailure(
         mode: CameraConnectionMode,
@@ -220,6 +260,7 @@ object CameraConnectionFlowPolicy {
             CameraConnectionFailure.StaleSystemBond -> CameraConnectionIssue.staleSystemBond()
             CameraConnectionFailure.PairingRegistrationOutOfSync -> CameraConnectionIssue.pairingRegistrationOutOfSync()
             CameraConnectionFailure.PairingAckPending -> CameraConnectionIssue.pairingAckPending()
+            CameraConnectionFailure.SystemBondPending -> CameraConnectionIssue.systemBondPending()
             CameraConnectionFailure.WifiJoinTimeout -> CameraConnectionIssue.wifiJoinTimeout()
             CameraConnectionFailure.PtpNotReady -> CameraConnectionIssue.ptpNotReady()
             CameraConnectionFailure.GalleryLoadFailed -> CameraConnectionIssue.galleryLoadFailed()
@@ -250,7 +291,8 @@ object CameraConnectionFlowPolicy {
         CameraConnectionFailure.StaleSystemBond,
         CameraConnectionFailure.PairingRegistrationOutOfSync,
         CameraConnectionFailure.CameraNotInPairingMode,
-        CameraConnectionFailure.PairingAckPending,
+            CameraConnectionFailure.PairingAckPending,
+        CameraConnectionFailure.SystemBondPending,
         CameraConnectionFailure.WifiJoinTimeout,
     )
 }
@@ -276,6 +318,8 @@ object CameraConnectionIssueClassifier {
             fullMessage.contains("相机端还没有完成识别号 ACK") ||
                 fullMessage.contains("请先完成蓝牙配对") ->
                 CameraConnectionFailure.PairingAckPending
+            fullMessage.contains("手机系统蓝牙配对还没有完成") ->
+                CameraConnectionFailure.SystemBondPending
             fullMessage.contains("自动连接相机 WiFi 失败") ||
                 fullMessage.contains("手机没有自动加入相机 Wi-Fi") ||
                 (step == CameraConnectionStep.JoinCameraWifi && fullMessage.contains("Timed out waiting")) ->
@@ -284,8 +328,7 @@ object CameraConnectionIssueClassifier {
                 fullMessage.contains("PTP 连接失败") ||
                 fullMessage.contains("failed to connect to /192.168.0.1") ->
                 CameraConnectionFailure.PtpNotReady
-            step == CameraConnectionStep.LoadGallery ||
-                message.contains("Not connected to camera") ->
+            message.contains("Not connected to camera") ->
                 CameraConnectionFailure.GalleryLoadFailed
             fullMessage.contains("GATT disconnected") || fullMessage.contains("蓝牙断开") ->
                 CameraConnectionFailure.GattDisconnected
@@ -295,6 +338,7 @@ object CameraConnectionIssueClassifier {
             CameraConnectionFailure.StaleSystemBond -> CameraConnectionIssue.staleSystemBond()
             CameraConnectionFailure.PairingRegistrationOutOfSync -> CameraConnectionIssue.pairingRegistrationOutOfSync()
             CameraConnectionFailure.PairingAckPending -> CameraConnectionIssue.pairingAckPending()
+            CameraConnectionFailure.SystemBondPending -> CameraConnectionIssue.systemBondPending()
             CameraConnectionFailure.WifiJoinTimeout -> {
                 val credentials = ManualWifiCredentialParser.parse(fullMessage)
                 CameraConnectionIssue.wifiJoinTimeout(
@@ -341,77 +385,4 @@ object CameraWifiJoinStatusPolicy {
     ): String =
         "正在等待手机加入相机 Wi-Fi：$ssid ($attempt/$total)\n" +
             "慢的时候通常是手机系统在切换网络；如果弹出连接确认，请点连接。"
-}
-
-object CameraVendorOfficialGalleryConnectionPolicy {
-    val RequiredSteps = listOf(
-        CameraConnectionStep.ReconnectPairedBle,
-        CameraConnectionStep.TransferAuthorization,
-        CameraConnectionStep.ActivateCameraWifi,
-        CameraConnectionStep.WaitCameraWifiReady,
-        CameraConnectionStep.JoinCameraWifi,
-        CameraConnectionStep.ConnectPtp,
-        CameraConnectionStep.ConfirmGalleryMode,
-        CameraConnectionStep.LoadGallery,
-    )
-
-    fun nextStep(completedSteps: List<CameraConnectionStep>): CameraConnectionStep? {
-        require(isConfirmedPrefix(completedSteps)) {
-            "Official gallery connection steps are out of order: $completedSteps"
-        }
-        return RequiredSteps.getOrNull(completedSteps.size)
-    }
-
-    fun canRunStep(
-        step: CameraConnectionStep,
-        completedSteps: List<CameraConnectionStep>,
-    ): Boolean = nextStep(completedSteps) == step
-
-    fun isComplete(completedSteps: List<CameraConnectionStep>): Boolean =
-        completedSteps == RequiredSteps
-
-    fun delayBeforeStepMs(step: CameraConnectionStep): Long =
-        when (step) {
-            CameraConnectionStep.ConnectPtp -> CameraVendorPtpConnectionStartupPolicy.STARTUP_DELAY_MS
-            else -> 0L
-        }
-
-    fun officialWifiConfigurations(
-        officialWifiConfiguration: CameraVendorWifiNetworkConfiguration?,
-    ): List<CameraVendorWifiNetworkConfiguration> =
-        CameraVendorWifiNetworkConfigurationPolicy.configurations(
-            deviceName = null,
-            serialNumber = null,
-            preferredWifiNetwork = officialWifiConfiguration,
-        ).ifEmpty {
-            throw IllegalStateException("相机没有返回本次官方 Wi-Fi 名称和密码，已停止进入相册")
-        }
-
-    private fun isConfirmedPrefix(completedSteps: List<CameraConnectionStep>): Boolean =
-        completedSteps == RequiredSteps.take(completedSteps.size)
-}
-
-class CameraVendorOfficialGalleryConnectionAdapter(
-    private val onStepStarted: (CameraConnectionStep) -> Unit = {},
-    private val onStepConfirmed: (CameraConnectionStep, elapsedMs: Long) -> Unit = { _, _ -> },
-    private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
-) {
-    private val completedSteps = mutableListOf<CameraConnectionStep>()
-
-    suspend fun <T> confirmStep(
-        step: CameraConnectionStep,
-        action: suspend () -> T,
-    ): T {
-        check(CameraVendorOfficialGalleryConnectionPolicy.canRunStep(step, completedSteps)) {
-            "Cannot run $step before ${CameraVendorOfficialGalleryConnectionPolicy.nextStep(completedSteps)}"
-        }
-        val startedAtMs = elapsedRealtimeMs()
-        onStepStarted(step)
-        val result = action()
-        completedSteps += step
-        onStepConfirmed(step, elapsedRealtimeMs() - startedAtMs)
-        return result
-    }
-
-    fun confirmedSteps(): List<CameraConnectionStep> = completedSteps.toList()
 }

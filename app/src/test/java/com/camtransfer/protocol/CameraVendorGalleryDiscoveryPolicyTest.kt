@@ -93,4 +93,33 @@ class CameraVendorGalleryDiscoveryPolicyTest {
 
         assertEquals(mapOf(2 to "20260620", 1 to "20260620"), result)
     }
+
+    @Test
+    fun authoritativeCatalogEvidenceRejectsDateGroupCountMismatch() {
+        val failure = runCatching {
+            CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
+                handles = listOf(13, 14, 11),
+                expectedHandleCount = 3,
+                countsByDate = listOf(
+                    CameraVendorObjectCountByDate("20260620", 2),
+                ),
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalArgumentException)
+        assertTrue(failure?.message.orEmpty().contains("date-group total"))
+    }
+
+    @Test
+    fun authoritativeCatalogEvidenceAcceptsEveryHandleWithoutAnyPresentationCap() {
+        val handles = (2_435 downTo 1).toList()
+
+        CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(
+            handles = handles,
+            expectedHandleCount = handles.size,
+            countsByDate = listOf(CameraVendorObjectCountByDate("20260813", handles.size)),
+        )
+
+        assertEquals(2_435, CameraVendorGalleryDiscoveryPolicy.initialPlaceholderHandles(handles).size)
+    }
 }

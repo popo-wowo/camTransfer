@@ -6,6 +6,15 @@ import org.junit.Test
 
 class CameraCurrentWifiMatchPolicyTest {
     @Test
+    fun ssidCaseDifferenceCannotReuseAnotherNetwork() {
+        assertFalse(CameraCurrentWifiMatchPolicy.matches(
+            currentSsid = "camera", currentBssid = null,
+            configuration = CameraVendorWifiNetworkConfiguration(
+                ssid = "CAMERA", passphrase = "12345678", isHidden = false,
+            ),
+        ))
+    }
+    @Test
     fun quotedCurrentSsidMatchesCameraSsid() {
         assertTrue(
             CameraCurrentWifiMatchPolicy.matches(

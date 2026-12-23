@@ -8,34 +8,38 @@ import android.os.SystemClock
 import android.util.Log
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
+import com.camtransfer.ble.CameraVendorBleSessionReusePolicy
 import com.camtransfer.ble.CameraVendorBleTransferActivationPolicy
 import com.camtransfer.ble.CameraVendorConnectedDeviceNameStore
-import com.camtransfer.model.CameraFile
-import com.camtransfer.model.TransferDownloadMode
+import com.camtransfer.media.wifi.VendorWifiProductionConnectionPrimitives
+import com.camtransfer.media.wifi.VendorWifiRuntimeHandshakeLease
 import com.camtransfer.protocol.CameraVendorPtpIdentityPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
-import com.camtransfer.service.connection.CameraGalleryConnectionCoordinator
+import com.camtransfer.runtime.CameraSessionIdentity
+import com.camtransfer.runtime.CameraWifiTransportBinding
 import com.camtransfer.service.gallery.PtpCameraGallerySource
 import com.camtransfer.service.pairing.CameraPairingService
-import com.camtransfer.wifi.CameraVendorWifiJoinPolicy
+import com.camtransfer.service.CameraConnectionIssue
+import com.camtransfer.service.CameraPairingIssueException
 import com.camtransfer.wifi.WifiConnector
 import kotlinx.coroutines.delay
-import java.io.OutputStream
 
 private const val TAG = "CameraService"
 
-class CameraService(override val context: Context) : CameraFileSource {
+class CameraService(private val context: Context) {
 
     private val scanner = CameraVendorBleScanner(context)
     private var handshake: CameraVendorBleHandshake? = null
     private var handshakeUpdatedAtMs: Long = 0L
     private val wifiConnector = WifiConnector(context)
     private val pairingStore = CameraVendorPairedCameraStore(context)
+    private val diagnosticIdentityStore = CameraDiagnosticIdentityStore(context)
     private val transferPrefs = context.getSharedPreferences("camtransfer.transfer", Context.MODE_PRIVATE)
-    val connection = PtpConnection()
-    val commands by lazy { PtpCommands(connection, context) }
+    private val connection = PtpConnection()
+    private val commands by lazy { PtpCommands(connection, context) }
     private val gallerySource by lazy { PtpCameraGallerySource(context, connection, commands) }
+    private var onTransportBinding: (CameraWifiTransportBinding) -> Unit = {}
     private val pairingService by lazy {
         CameraPairingService(
             context = context,
@@ -46,24 +50,6 @@ class CameraService(override val context: Context) : CameraFileSource {
             rememberedRecordFor = ::rememberedRecordFor,
         )
     }
-    private val galleryConnectionCoordinator by lazy {
-        CameraGalleryConnectionCoordinator(
-            context = context,
-            scanner = scanner,
-            wifiConnector = wifiConnector,
-            pairingStore = pairingStore,
-            connection = connection,
-            rememberedPairing = ::rememberedPairing,
-            currentHandshake = { handshake },
-            currentHandshakeAgeMs = { SystemClock.elapsedRealtime() - handshakeUpdatedAtMs },
-            publishHandshake = ::publishHandshake,
-            clearHandshake = ::clearHandshake,
-            rememberedRecordFor = ::rememberedRecordFor,
-            preferCompressedDownloads = ::preferCompressedDownloads,
-            ptpClientName = ::cameraVendorPtpClientName,
-        )
-    }
-
     @SuppressLint("MissingPermission")
     fun rememberedPairing(): CameraVendorPairedCameraRecord? {
         return pairingStore.load()
@@ -84,18 +70,31 @@ class CameraService(override val context: Context) : CameraFileSource {
         pairingStore.renameLocalDisplayName(cameraId, localDisplayName)
     }
 
-    fun registrationConsistencyIssue(): CameraConnectionIssue? {
-        val canReadSystemBonds = CameraBluetoothPermissionPolicy.canReadSystemBonds(context)
-        if (!canReadSystemBonds) {
-            DiagnosticLog.append(context, TAG, "Skipped registration consistency check: missing BLUETOOTH_CONNECT")
+    fun registrationConsistencyIssue(): CameraConnectionIssue? =
+        registrationConsistencyIssue(requireNotNull(pairingStore.selectedCameraId()) {
+            "selected paired camera record disappeared during connection preflight"
+        })
+
+    fun registrationConsistencyIssue(cameraID: String): CameraConnectionIssue? {
+        val systemBondRead = systemBluetoothBondRead()
+        val systemBonds = when (systemBondRead) {
+            is CameraBluetoothRead.Available -> systemBondRead.value
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped registration consistency check: bluetoothRead=${systemBondRead.reason}",
+                )
+                emptyList()
+            }
         }
-        val savedRegistration = pairingStore.load()
-        val systemBonds = systemBluetoothBonds()
+        val canReadSystemBonds = systemBondRead is CameraBluetoothRead.Available
+        val savedRegistration = pairingStore.load(cameraID)
         DiagnosticLog.append(
             context,
             TAG,
             "Registration consistency check saved=${savedRegistration != null} " +
-                "cameraId=${savedRegistration?.cameraId.orEmpty()} " +
+                "cameraDiagnosticID=${savedRegistration?.cameraId?.let(::cameraDiagnosticID) ?: "none"} " +
                 "savedBluetoothAddressPresent=${!savedRegistration?.bluetoothAddress.isNullOrBlank()} " +
                 "registeredTerminalNamePresent=${!savedRegistration?.registeredTerminalName.isNullOrBlank()} " +
                 "registeredTerminalNameLength=${savedRegistration?.registeredTerminalName.orEmpty().length} " +
@@ -125,56 +124,26 @@ class CameraService(override val context: Context) : CameraFileSource {
         return issue
     }
 
-    @SuppressLint("MissingPermission")
     private fun systemBluetoothBonds(): List<CameraVendorSystemBluetoothBond> {
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return emptyList()
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        return manager.adapter.bondedDevices
-            ?.map { device ->
-                CameraVendorSystemBluetoothBond(
-                    name = device.name.orEmpty(),
-                    address = device.address.orEmpty(),
-                    bondState = device.bondState,
-                )
-            }
-            .orEmpty()
-    }
-
-    suspend fun connectToCamera(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        pairWithCamera(onStatus, onStep)
-        confirmPairing(onStatus, onStep)
-        connectPairedCameraToGallery(onStatus, onStep)
-    }
-
-    suspend fun connectExistingCameraWifiToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ): Boolean {
-        onStep(CameraConnectionStep.ExistingPtpProbe)
-        onStatus("正在检测已连接的相机 WiFi/PTP...")
-        return runCatching {
-            onStep(CameraConnectionStep.ConnectPtp)
-            connection.connect(clientName = cameraVendorPtpClientName())
-            CameraSessionKeepAlive.start(context)
-            onStep(CameraConnectionStep.LoadGallery)
-            onStatus("正在读取相机照片数量")
-            connection.loadCameraVendorGalleryObjectHandles()
-            onStatus("已连接")
-            Log.d(TAG, "Existing camera PTP connection established")
-            DiagnosticLog.append(context, TAG, "Existing camera PTP connection established")
-            true
-        }.getOrElse { error ->
-            if (CameraConnectionCancellationPolicy.shouldPropagate(error)) throw error
-            CameraSessionKeepAlive.stop(context)
-            connection.disconnect()
-            Log.d(TAG, "Existing camera PTP probe failed: ${error.message}")
-            DiagnosticLog.append(context, TAG, "Existing camera PTP probe failed", error)
-            false
+        return when (val read = systemBluetoothBondRead()) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> emptyList()
         }
     }
+
+    private fun systemBluetoothBondRead(): CameraBluetoothRead<List<CameraVendorSystemBluetoothBond>> =
+        when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> CameraBluetoothRead.Available(
+                read.value.map { bonded ->
+                    CameraVendorSystemBluetoothBond(
+                        name = bonded.snapshot.name.orEmpty(),
+                        address = bonded.snapshot.address.orEmpty(),
+                        bondState = bonded.snapshot.bondState ?: BluetoothDevice.BOND_NONE,
+                    )
+                }
+            )
+            is CameraBluetoothRead.Unavailable -> read
+        }
 
     suspend fun pairWithCamera(
         onStatus: (String) -> Unit = {},
@@ -190,52 +159,55 @@ class CameraService(override val context: Context) : CameraFileSource {
         pairingService.confirmPairing(onStatus, onStep)
     }
 
-    suspend fun refreshPairedCameraOnlineStatus(onStatus: (String) -> Unit = {}): Boolean {
-        return galleryConnectionCoordinator.refreshRememberedCameraBleOnlineStatus(onStatus)
+    internal suspend fun pairNewCameraForRuntime(): String {
+        pairWithCamera()
+        throw CameraPairingIssueException(CameraConnectionIssue.pairingAckPending())
     }
 
-    suspend fun connectPairedCameraToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        runCatching {
-            galleryConnectionCoordinator.connectToGallery(onStatus, onStep)
-            CameraSessionKeepAlive.start(context)
-        }.onFailure {
-            CameraSessionKeepAlive.stop(context)
-        }.getOrThrow()
+    internal suspend fun confirmPairingForRuntime(): String {
+        confirmPairing()
+        return requireNotNull(rememberedPairing()?.cameraId) {
+            "paired camera identity was not persisted"
+        }
     }
 
-    suspend fun resetGalleryConnectionBeforeRetry() {
-        DiagnosticLog.append(context, TAG, "Reset gallery connection before retry")
-        CameraSessionKeepAlive.stop(context)
-        connection.disconnect()
-        wifiConnector.disconnect()
+    internal fun cancelPairingForRuntime() {
         handshake?.disconnect()
         clearHandshake()
     }
 
-    suspend fun retryCameraWifiToGallery(
-        onStatus: (String) -> Unit = {},
-        onStep: (CameraConnectionStep) -> Unit = {},
-    ) {
-        runCatching {
-            if (CameraVendorWifiJoinPolicy.SHOULD_PROBE_EXISTING_PTP_BEFORE_WIFI_REQUEST) {
-                onStatus("正在确认手机是否已经手动连上相机 Wi-Fi")
-                DiagnosticLog.append(context, TAG, "Probing existing PTP before retrying WiFi request")
-                if (connectExistingCameraWifiToGallery(onStatus, onStep)) return
+    internal fun setTransportLossListener(listener: (CameraWifiTransportBinding) -> Unit) {
+        wifiConnector.setTransportEventListener { event ->
+            when (event) {
+                is com.camtransfer.wifi.WifiTransportEvent.Lost -> listener(event.binding)
             }
-            val wifiConfigurations = handshake?.wifiConfigurations().orEmpty()
-            if (wifiConfigurations.isEmpty()) {
-                throw IllegalStateException("本次相机蓝牙授权没有返回 Wi-Fi 配置，请重新点进入相机相册走完整连接流程。")
-            }
-            DiagnosticLog.append(context, TAG, "Retrying camera WiFi/PTP without BLE activation")
-            galleryConnectionCoordinator.connectWifiAndPtp(wifiConfigurations, onStatus, onStep)
-            CameraSessionKeepAlive.start(context)
-        }.onFailure {
-            CameraSessionKeepAlive.stop(context)
-        }.getOrThrow()
+        }
     }
+
+    internal fun setTransportBindingListener(listener: (CameraWifiTransportBinding) -> Unit) {
+        onTransportBinding = listener
+    }
+
+    internal fun bindTransportSession(identity: CameraSessionIdentity) {
+        wifiConnector.bindTransportSession(identity)?.let(onTransportBinding)
+    }
+
+    internal fun productionConnectionPrimitives(): VendorWifiProductionConnectionPrimitives =
+        VendorWifiProductionConnectionPrimitives(
+            scanner = scanner,
+            handshakeLease = ::runtimeHandshake,
+            wifiConnector = wifiConnector,
+            connection = connection,
+            gallerySource = gallerySource,
+            pairingRecord = pairingStore::load,
+            ptpClientName = ::cameraVendorPtpClientName,
+            directBluetoothDevice = { address ->
+                (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager)
+                    .adapter.getRemoteDevice(address)
+            },
+            preferCompressedDownloads = ::preferCompressedDownloads,
+            bindTransportSession = ::bindTransportSession,
+        )
 
     private fun cameraVendorPtpClientName(): String {
         val rememberedName = rememberedPairing()?.registeredTerminalName?.takeIf { it.isNotBlank() }
@@ -270,6 +242,59 @@ class CameraService(override val context: Context) : CameraFileSource {
         handshakeUpdatedAtMs = 0L
     }
 
+    internal fun runtimeHandshakeAgeMs(): Long =
+        if (handshakeUpdatedAtMs == 0L) Long.MAX_VALUE
+        else (SystemClock.elapsedRealtime() - handshakeUpdatedAtMs).coerceAtLeast(0L)
+
+    private fun runtimeHandshake(cameraID: String): VendorWifiRuntimeHandshakeLease {
+        val existing = handshake
+        val canReuse = existing != null && canReuseRuntimeHandshake(cameraID, existing)
+        if (canReuse) {
+            DiagnosticLog.append(
+                context,
+                TAG,
+                "Runtime reusing validated pairing BLE handshake cameraDiagnosticID=${cameraDiagnosticID(cameraID)}",
+            )
+            handshake = null
+            handshakeUpdatedAtMs = 0L
+            return VendorWifiRuntimeHandshakeLease(existing, reusable = true)
+        }
+        if (existing != null) {
+            DiagnosticLog.append(
+                context,
+                TAG,
+                "Runtime rejected cached BLE handshake; reconnect required " +
+                    "cameraDiagnosticID=${cameraDiagnosticID(cameraID)}",
+            )
+            existing.disconnect()
+            clearHandshake()
+        }
+        return VendorWifiRuntimeHandshakeLease(CameraVendorBleHandshake(context), reusable = false)
+    }
+
+    private fun canReuseRuntimeHandshake(cameraID: String, candidate: CameraVendorBleHandshake): Boolean {
+        val remembered = pairingStore.load(cameraID) ?: return false
+        val identityMatches = CameraVendorCameraIdentityPolicy.matches(
+            remembered = remembered,
+            candidateCameraId = CameraVendorCameraIdentityPolicy.cameraId(
+                serialNumber = candidate.cameraSerial(),
+                deviceName = candidate.cameraName(),
+                bluetoothAddress = candidate.bluetoothAddress(),
+                wifiSsid = candidate.referenceAppWifiConfigurations().firstOrNull()?.ssid,
+            ),
+            candidateSerialNumber = candidate.cameraSerial(),
+            candidateDeviceName = candidate.cameraName(),
+            candidateBluetoothAddress = candidate.bluetoothAddress(),
+        )
+        return CameraVendorBleSessionReusePolicy.canReuseForTransferActivation(
+            hasLiveGatt = candidate.hasLiveGattConnection(),
+            hasRequiredTransferCharacteristics = candidate.hasRequiredTransferActivationCharacteristics(),
+            rememberedCameraMatches = identityMatches,
+            hasCompletedCameraAck = candidate.hasCompletedCameraPairingAck(),
+            ageMs = runtimeHandshakeAgeMs(),
+        )
+    }
+
     private fun rememberedRecordFor(hs: CameraVendorBleHandshake): CameraVendorPairedCameraRecord {
         val wifiConfigurations = hs.referenceAppWifiConfigurations()
         val record = CameraVendorPairedCameraRecord(
@@ -289,7 +314,7 @@ class CameraService(override val context: Context) : CameraFileSource {
         DiagnosticLog.append(
             context,
             TAG,
-            "Remembered pairing record prepared cameraId=${record.cameraId} " +
+            "Remembered pairing record prepared cameraDiagnosticID=${cameraDiagnosticID(record.cameraId)} " +
                 "bluetoothAddressPresent=${!record.bluetoothAddress.isNullOrBlank()} " +
                 "registeredTerminalNamePresent=${!record.registeredTerminalName.isNullOrBlank()} " +
                 "registeredTerminalNameLength=${record.registeredTerminalName.orEmpty().length}",
@@ -297,83 +322,34 @@ class CameraService(override val context: Context) : CameraFileSource {
         return record
     }
 
-    @SuppressLint("MissingPermission")
     private fun rememberedBluetoothAddressCandidates(
         remembered: CameraVendorPairedCameraRecord,
     ): List<String> {
-        val systemBonds = if (CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) {
-            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            manager.adapter.bondedDevices
-                ?.map { device ->
-                    CameraVendorBleEndpointPolicy.SystemBond(
-                        name = device.name.orEmpty(),
-                        address = device.address.orEmpty(),
-                        type = device.type,
-                    )
-                }
-                .orEmpty()
-        } else {
-            DiagnosticLog.append(context, TAG, "Skipped system BLE endpoint candidates: missing BLUETOOTH_CONNECT")
-            emptyList()
+        val systemBonds = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value.map { bonded ->
+                CameraVendorBleEndpointPolicy.SystemBond(
+                    name = bonded.snapshot.name.orEmpty(),
+                    address = bonded.snapshot.address.orEmpty(),
+                    type = bonded.snapshot.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN,
+                )
+            }
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped system BLE endpoint candidates: bluetoothRead=${read.reason}",
+                )
+                emptyList()
+            }
         }
         val candidates = CameraVendorBleEndpointPolicy.identityVerifiedCandidates(
             remembered = remembered,
             systemBonds = systemBonds,
         )
-        Log.d(
-            TAG,
-            "Remembered BLE endpoint candidates for ${remembered.cameraId}: ${
-                candidates.joinToString { "${it.address}/${it.source}" }
-            }",
-        )
+        Log.d(TAG, "Remembered BLE endpoint candidates count=${candidates.size}")
         DiagnosticLog.append(context, TAG, "Remembered BLE address candidates count=${candidates.size}")
         return candidates.map { it.address }
     }
-
-    override suspend fun listFiles(): List<CameraFile> {
-        return gallerySource.listFiles()
-    }
-
-    override suspend fun fastInitialFiles(): List<CameraFile> {
-        return gallerySource.fastInitialFiles()
-    }
-
-    override suspend fun getThumbnail(handle: Int): ByteArray {
-        return gallerySource.getThumbnail(handle)
-    }
-
-    override suspend fun getThumbnailWithInfo(handle: Int): CameraThumbnail {
-        return gallerySource.getThumbnailWithInfo(handle)
-    }
-
-    override suspend fun resolveFile(handle: Int): CameraFile? {
-        return gallerySource.resolveFile(handle)
-    }
-
-    override suspend fun resolveAdditionalFiles(knownHandles: List<Int>): List<CameraFile> {
-        return gallerySource.resolveAdditionalFiles(knownHandles)
-    }
-
-    override suspend fun getPreviewImage(handle: Int): ByteArray {
-        return gallerySource.getPreviewImage(handle)
-    }
-
-    override suspend fun getFile(
-        handle: Int,
-        downloadMode: TransferDownloadMode,
-    ): ByteArray {
-        return gallerySource.getFile(handle, downloadMode)
-    }
-
-    override suspend fun writeFile(
-        handle: Int,
-        downloadMode: TransferDownloadMode,
-        output: OutputStream,
-    ): Long {
-        return gallerySource.writeFile(handle, downloadMode, output)
-    }
-
-    fun getFileStream(handle: Int) = commands.getObjectStream(handle)
 
     fun preferCompressedDownloads(): Boolean =
         if (transferPrefs.contains(TRANSFER_COMPRESSION_KEY)) {
@@ -385,6 +361,9 @@ class CameraService(override val context: Context) : CameraFileSource {
             CameraVendorBleTransferActivationPolicy.defaultPreferCompressedDownloads()
         }
 
+    private fun cameraDiagnosticID(cameraID: String): String =
+        diagnosticIdentityStore.opaqueID(cameraID).value
+
     fun setPreferCompressedDownloads(preferCompressedDownloads: Boolean) {
         transferPrefs.edit().putBoolean(TRANSFER_COMPRESSION_KEY, preferCompressedDownloads).apply()
         DiagnosticLog.append(
@@ -394,9 +373,8 @@ class CameraService(override val context: Context) : CameraFileSource {
         )
     }
 
-    override suspend fun disconnect() {
+    private suspend fun disconnect() {
         DiagnosticLog.append(context, TAG, "Disconnecting services")
-        CameraSessionKeepAlive.stop(context)
         connection.disconnect()
         wifiConnector.disconnect()
         handshake?.disconnect()
@@ -440,12 +418,23 @@ class CameraService(override val context: Context) : CameraFileSource {
             return normalizedAddresses.toList()
         }
 
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        manager.adapter.bondedDevices
-            ?.filter { device ->
-                CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(device.address) in normalizedAddresses
+        val bondedDevices = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> {
+                DiagnosticLog.append(
+                    context,
+                    TAG,
+                    "Skipped system BLE bond removal: bluetoothRead=${read.reason}",
+                )
+                return normalizedAddresses.toList()
             }
-            ?.forEach { device ->
+        }
+        bondedDevices.filter { bonded ->
+            val address = bonded.snapshot.address ?: return@filter false
+            CameraVendorPairingForgetPolicy.normalizeBluetoothAddress(address) in normalizedAddresses
+        }
+            .forEach { bonded ->
+                val device = bonded.device
                 runCatching { removeSystemBluetoothBond(device) }
                     .onSuccess { removed ->
                         DiagnosticLog.append(context, TAG, "System BLE bond remove requested success=$removed")
@@ -469,9 +458,13 @@ class CameraService(override val context: Context) : CameraFileSource {
     }
 
     private fun remainingSystemBondAddresses(normalizedAddresses: Set<String>): List<String> {
+        val systemBonds = when (val read = systemBluetoothBondRead()) {
+            is CameraBluetoothRead.Available -> read.value
+            is CameraBluetoothRead.Unavailable -> return normalizedAddresses.toList()
+        }
         return CameraVendorPairingForgetPolicy.remainingSystemBondAddresses(
             requestedAddresses = normalizedAddresses,
-            systemBonds = systemBluetoothBonds(),
+            systemBonds = systemBonds,
         )
     }
 

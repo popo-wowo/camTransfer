@@ -70,19 +70,22 @@ import com.camtransfer.service.CameraConnectionStep
 import com.camtransfer.service.CameraPairingGuidance
 import com.camtransfer.service.CameraVendorPairedCameraRecord
 import com.camtransfer.viewmodel.ConnectionState
-import com.camtransfer.viewmodel.ConnectionViewModel
+import com.camtransfer.viewmodel.CameraRuntimeViewModel
 import kotlinx.coroutines.delay
 
 @Composable
 fun ConnectScreen(
-    viewModel: ConnectionViewModel,
+    viewModel: CameraRuntimeViewModel,
+    onQuickDownload: (String) -> Unit,
+    onOpenQuickDownloadSettings: () -> Unit,
     onOpenWiredImport: () -> Unit,
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    val statusText by viewModel.statusText.collectAsState()
-    val error by viewModel.error.collectAsState()
+    val presentation by viewModel.connectionPresentation.collectAsState()
+    val state = presentation.state
+    val statusText = presentation.statusText
+    val error = presentation.error
     val connectionIssue by viewModel.connectionIssue.collectAsState()
     val activeStep by viewModel.activeStep.collectAsState()
     val pairedCameras by viewModel.pairedCameras.collectAsState()
@@ -125,6 +128,12 @@ fun ConnectScreen(
                     onRename = viewModel::renamePairedCamera,
                     onRemove = viewModel::forgetPairing,
                 )
+                QuickDownloadEntryPanel(
+                    cameraID = selectedCamera.cameraId,
+                    quickDownloadEnabled = state == ConnectionState.PAIRED || state == ConnectionState.CONNECTED,
+                    onQuickDownload = onQuickDownload,
+                    onOpenSettings = onOpenQuickDownloadSettings,
+                )
             }
             if (actionsBeforeGuidance) {
                 ConnectionActions(
@@ -143,7 +152,11 @@ fun ConnectScreen(
                     },
                 )
             }
-            if (ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(activeStep)) {
+            if (ConnectionUiLayoutPolicy.shouldShowBluetoothPairingSteps(
+                    activeStep,
+                    hasRememberedPairing = selectedCamera != null,
+                )
+            ) {
                 BluetoothPairingStepCards()
             }
             if (showLiveGuidance && selectedCamera == null) {
@@ -181,6 +194,33 @@ fun ConnectScreen(
                     onShowDisclaimer = onShowDisclaimer,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun QuickDownloadEntryPanel(
+    cameraID: String,
+    quickDownloadEnabled: Boolean,
+    onQuickDownload: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Button(
+            onClick = { onQuickDownload(cameraID) },
+            enabled = quickDownloadEnabled,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("快速下载", fontWeight = FontWeight.Black)
+        }
+        OutlinedButton(
+            onClick = onOpenSettings,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("快速下载参数", fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -256,13 +296,17 @@ internal object ConnectionStartActionPolicy {
 internal object ConnectionFailureActionPolicy {
     fun primaryAction(issue: CameraConnectionIssue?): CameraConnectionAction =
         when {
-            issue?.primaryAction == CameraConnectionAction.ResetConnection -> CameraConnectionAction.ResetConnection
+            issue?.primaryAction != null -> issue.primaryAction
             issue?.phase == CameraConnectionPhase.PAIR_CAMERA -> CameraConnectionAction.RestartPairing
             else -> CameraConnectionAction.RetryStep
         }
 
     fun primaryLabel(issue: CameraConnectionIssue?): String =
         when (primaryAction(issue)) {
+            CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
+            CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
+            CameraConnectionAction.RetryConnection -> "重新检测并连接"
+            CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
             CameraConnectionAction.RestartPairing -> "重新配对"
             CameraConnectionAction.ResetConnection -> "重置连接"
             else -> "重试"
@@ -285,6 +329,11 @@ internal object ConnectionPairedPrimaryActionPolicy {
         }
 }
 
+internal object ConnectionCancelActionPolicy {
+    fun label(state: ConnectionState): String =
+        if (state == ConnectionState.CATALOG_LOADING) "取消读取相册" else "取消连接"
+}
+
 internal object ConnectionUiLayoutPolicy {
     fun actionsBeforeGuidance(state: ConnectionState): Boolean =
         false
@@ -292,10 +341,14 @@ internal object ConnectionUiLayoutPolicy {
     fun shouldShowPairingPreparation(state: ConnectionState): Boolean =
         state == ConnectionState.IDLE
 
-    fun shouldShowBluetoothPairingSteps(step: CameraConnectionStep?): Boolean =
+    fun shouldShowBluetoothPairingSteps(
+        step: CameraConnectionStep?,
+        hasRememberedPairing: Boolean,
+    ): Boolean = !hasRememberedPairing && (
         step == CameraConnectionStep.BleScan ||
             step == CameraConnectionStep.BleHandshake ||
             step == CameraConnectionStep.PairingConfirmation
+        )
 
     fun shouldShowLiveGuidance(
         state: ConnectionState,
@@ -411,6 +464,8 @@ internal object ConnectionCameraIdentityPolicy {
                 state == ConnectionState.CONNECTING_BLE ||
                 state == ConnectionState.CONNECTING_WIFI ||
                 state == ConnectionState.CONNECTING_PTP ||
+                state == ConnectionState.TRANSPORT_READY ||
+                state == ConnectionState.CATALOG_LOADING ||
                 activeStep == CameraConnectionStep.BleScan ||
                 activeStep == CameraConnectionStep.BleHandshake ||
                 activeStep == CameraConnectionStep.ReconnectPairedBle ||
@@ -419,8 +474,7 @@ internal object ConnectionCameraIdentityPolicy {
                 activeStep == CameraConnectionStep.WaitCameraWifiReady ||
                 activeStep == CameraConnectionStep.JoinCameraWifi ||
                 activeStep == CameraConnectionStep.ConnectPtp ||
-                activeStep == CameraConnectionStep.ConfirmGalleryMode ||
-                activeStep == CameraConnectionStep.LoadGallery -> CameraIdentityRingState.Connecting
+                activeStep == CameraConnectionStep.ConfirmGalleryMode -> CameraIdentityRingState.Connecting
             statusText.startsWith("相机在线") ||
                 state == ConnectionState.CONNECTED -> CameraIdentityRingState.BleOnline
             else -> CameraIdentityRingState.Neutral
@@ -959,12 +1013,12 @@ private fun PairedCameraSelector(
 private fun connectionActionLabel(action: CameraConnectionAction): String =
     when (action) {
         CameraConnectionAction.RetryStep -> "重试当前步骤"
+        CameraConnectionAction.RetryConnection -> "重新检测并连接"
         CameraConnectionAction.RestartPairing -> "重新配对"
         CameraConnectionAction.ResetConnection -> "重置连接"
         CameraConnectionAction.EnterGallery -> "进入相册"
         CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
         CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
-        CameraConnectionAction.ConfirmWifiJoined -> "手机已连上相机 Wi-Fi"
         CameraConnectionAction.OpenSystemBluetoothSettings -> "打开系统蓝牙"
         CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
     }
@@ -1092,7 +1146,7 @@ internal object ConnectionLiveGuidancePolicy {
             CameraConnectionStep.StaleBondCheck -> "请先确认"
             CameraConnectionStep.JoinCameraWifi,
             CameraConnectionStep.ConnectPtp,
-            CameraConnectionStep.LoadGallery -> "需要你处理"
+            CameraConnectionStep.ConfirmGalleryMode -> "需要你处理"
             else -> "实时提醒"
         }
 
@@ -1105,7 +1159,9 @@ internal object ConnectionLiveGuidancePolicy {
             ConnectionState.PAIRED -> CameraConnectionStep.SavePairing
             ConnectionState.CONNECTING_WIFI -> CameraConnectionStep.JoinCameraWifi
             ConnectionState.CONNECTING_PTP -> CameraConnectionStep.ConnectPtp
-            ConnectionState.CONNECTED -> CameraConnectionStep.LoadGallery
+            ConnectionState.TRANSPORT_READY,
+            ConnectionState.CATALOG_LOADING,
+            ConnectionState.CONNECTED -> CameraConnectionStep.ConfirmGalleryMode
             ConnectionState.ERROR -> CameraConnectionStep.EnvironmentCheck
         }
 
@@ -1229,7 +1285,7 @@ private fun StatusIndicator(
 }
 
 private val ConnectionLiveGuidanceContent.isSuccess: Boolean
-    get() = step == CameraConnectionStep.LoadGallery && title == "已连接"
+    get() = step == CameraConnectionStep.ConfirmGalleryMode && title == "已连接"
 
 private fun liveGuidanceAccentColor(content: ConnectionLiveGuidanceContent): Color =
     when {
@@ -1489,13 +1545,14 @@ private fun TransferModeOption(
 @Composable
 private fun ConnectionActions(
     state: ConnectionState,
-    viewModel: ConnectionViewModel,
+    viewModel: CameraRuntimeViewModel,
     issue: CameraConnectionIssue?,
     showPairedPrimaryAction: Boolean = true,
     onOpenWiredImport: () -> Unit,
     onShareDiagnosticLog: () -> Unit,
     onShowDisclaimer: () -> Unit,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1516,9 +1573,17 @@ private fun ConnectionActions(
                     contentColor = CamTransferColors.Card,
                     onClick = {
                         when (ConnectionFailureActionPolicy.primaryAction(issue)) {
+                            CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()
+                            CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
+                            CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
+                            CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                             CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
                             CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
-                            else -> viewModel.retryCurrentIssue()
+                            CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
+                            CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
+                            CameraConnectionAction.OpenSystemBluetoothSettings -> {
+                                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                            }
                         }
                     },
                 )
@@ -1558,7 +1623,15 @@ private fun ConnectionActions(
                                 when (action) {
                                     CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
                                     CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
-                                    else -> viewModel.enterCameraAlbum()
+                                    CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
+                                    CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
+                                    CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()
+                                    CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
+                                    CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
+                                    CameraConnectionAction.OpenSystemBluetoothSettings -> {
+                                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                    }
+                                    CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
                                 }
                             },
                         )
@@ -1567,7 +1640,7 @@ private fun ConnectionActions(
             }
             else -> {
                 PrimaryAction(
-                    label = "取消连接",
+                    label = ConnectionCancelActionPolicy.label(state),
                     containerColor = CamTransferColors.Accent,
                     contentColor = CamTransferColors.Card,
                     onClick = { viewModel.disconnect() },

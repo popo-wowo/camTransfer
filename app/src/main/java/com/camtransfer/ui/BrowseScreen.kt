@@ -1,10 +1,5 @@
 package com.camtransfer.ui
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.os.Build
 import android.util.Log
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -104,7 +99,6 @@ import com.camtransfer.localproofing.LocalProofingQrCode
 import com.camtransfer.localproofing.LocalProofingRequestRouter
 import com.camtransfer.localproofing.LocalProofingServer
 import com.camtransfer.localproofing.LocalProofingSessionToken
-import com.camtransfer.service.CameraFileSource
 import com.camtransfer.service.AppCacheLimitOption
 import com.camtransfer.service.AppCacheSettingsStore
 import com.camtransfer.service.AppCacheUsagePolicy
@@ -115,13 +109,11 @@ import com.camtransfer.service.DownloadFolderSettingsStore
 import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.viewmodel.BrowseViewModel
 import com.camtransfer.viewmodel.gallery.GalleryBrowseMode
-import com.camtransfer.viewmodel.gallery.GalleryCatalogMergePolicy
 import com.camtransfer.viewmodel.gallery.HighDefinitionPreviewSessionPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.hypot
@@ -130,7 +122,7 @@ import kotlin.math.hypot
 @Composable
 fun BrowseScreen(
     viewModel: BrowseViewModel,
-    cameraSource: CameraFileSource,
+    cameraDisplayName: String,
     transferItems: List<TransferItem>,
     downloadedItems: List<TransferItem>,
     isTransferring: Boolean,
@@ -154,25 +146,18 @@ fun BrowseScreen(
     val downloadFolderSettingsStore = remember(context) { DownloadFolderSettingsStore(context) }
     val appCacheSettingsStore = remember(context) { AppCacheSettingsStore(context) }
     val catalogFiles by viewModel.files.collectAsState()
-    val objectInfoByHandle by viewModel.objectInfoByHandle.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isLoadingHiddenFormats by viewModel.isLoadingHiddenFormats.collectAsState()
     val browseModeState by viewModel.browseModeState.collectAsState()
     val selectedHandles by viewModel.selectedHandles.collectAsState()
-    val previewImages by viewModel.previewImages.collectAsState()
     val loadedPreviewHandles by viewModel.loadedPreviewHandles.collectAsState()
     val loadingPreviewHandles by viewModel.loadingPreviewHandles.collectAsState()
     val failedPreviewHandles by viewModel.failedPreviewHandles.collectAsState()
     val highDefinitionPreviewItems by viewModel.highDefinitionPreviewItems.collectAsState()
+    val runtimeDecodedThumbnails by viewModel.runtimeDecodedThumbnails.collectAsState()
+    val runtimeDecodedPreviews by viewModel.runtimeDecodedPreviews.collectAsState()
     val error by viewModel.error.collectAsState()
-    val files by remember(catalogFiles, objectInfoByHandle) {
-        derivedStateOf {
-            GalleryCatalogMergePolicy.displayFiles(
-                catalogFiles = catalogFiles,
-                objectInfoByHandle = objectInfoByHandle,
-            )
-        }
-    }
+    val files = catalogFiles
     val hasGalleryFiles = catalogFiles.isNotEmpty()
     val cacheUsageLabel by produceState<String?>(initialValue = null, context, cacheRefreshToken, hasGalleryFiles, isLoading) {
         if (!GalleryCacheUsageUiPolicy.shouldScanCacheUsage(hasFiles = hasGalleryFiles, isLoading = isLoading)) {
@@ -224,7 +209,6 @@ fun BrowseScreen(
         }
     }
     val gridState = rememberLazyGridState()
-    val decodedThumbnailCache = remember { GalleryDecodedThumbnailCache<Bitmap>() }
     val today = remember { LocalDate.now() }
     val downloadStates = remember(downloadedItems, transferItems) {
         (downloadedItems + transferItems).associate { it.file.info.handle to it.state }
@@ -262,15 +246,8 @@ fun BrowseScreen(
                 .mapNotNull { it.key as? Int }
         }
     }
-    val thumbnailRequestHandles by remember {
-        derivedStateOf {
-            GalleryThumbnailRequestWindowPolicy.handlesToRequest(
-                orderedHandles = sortedFiles.map { it.info.handle },
-                visibleHandles = visibleGridHandles,
-                columnCount = columnCount,
-            )
-        }
-    }
+    val orderedThumbnailHandles = remember(sortedFiles) { sortedFiles.map { it.info.handle } }
+    val thumbnailRequestHandles = rememberGalleryThumbnailViewport(orderedThumbnailHandles, visibleGridHandles, columnCount)
     val selectableFilteredHandles = remember(sortedFiles, downloadStates) {
         sortedFiles
             .filter { GalleryDownloadUiPolicy.canSelect(downloadStates[it.info.handle]) }
@@ -344,8 +321,8 @@ fun BrowseScreen(
         onDispose { stopLocalProofing() }
     }
 
-    LaunchedEffect(cameraSource) {
-        viewModel.loadFilesIfNeeded(cameraSource)
+    LaunchedEffect(Unit) {
+        viewModel.loadFilesIfNeeded()
     }
 
     LaunchedEffect(files) {
@@ -357,33 +334,33 @@ fun BrowseScreen(
             gridState.scrollToItem(0)
         }
     }
-    LaunchedEffect(filterState.date, files, cameraSource) {
+    LaunchedEffect(filterState.date, files) {
         if (GalleryDateMetadataPolicy.shouldLoadMetadataForDateFilter(files, filterState.date)) {
-            viewModel.loadFiles(cameraSource)
+            viewModel.loadFiles()
         }
     }
-    LaunchedEffect(cameraSource, isTransferring) {
+    LaunchedEffect(isTransferring) {
         if (!isTransferring) {
-            viewModel.resumeGalleryLoadingAfterTransfer(cameraSource)
+            viewModel.resumeGalleryLoadingAfterTransfer()
         }
     }
-    LaunchedEffect(cameraSource, browseModeState.mode, files.isNotEmpty()) {
+    LaunchedEffect(browseModeState.mode, files.isNotEmpty()) {
         if (browseModeState.mode == GalleryBrowseMode.HD_PREVIEW && files.isNotEmpty()) {
             val preferredDate = HighDefinitionPreviewSessionPolicy.preferredActiveDate(
                 files = files,
                 currentDate = browseModeState.highDefinitionDate,
             )
             if (preferredDate != browseModeState.highDefinitionDate) {
-                viewModel.setHighDefinitionPreviewDate(cameraSource, preferredDate)
+                viewModel.setHighDefinitionPreviewDate(preferredDate)
             } else {
-                viewModel.syncHighDefinitionSession(cameraSource)
+                viewModel.syncHighDefinitionSession()
             }
         }
     }
-    LaunchedEffect(cameraSource, thumbnailRequestHandles, isTransferring) {
-        if (!isTransferring && browseModeState.mode == GalleryBrowseMode.THUMBNAIL) {
+    LaunchedEffect(thumbnailRequestHandles, isTransferring, browseModeState.mode, previewFile == null) {
+        if (!isTransferring && previewFile == null && browseModeState.mode == GalleryBrowseMode.THUMBNAIL) {
             delay(GalleryThumbnailRequestWindowPolicy.REQUEST_DEBOUNCE_MS)
-            viewModel.loadVisibleThumbnails(cameraSource, thumbnailRequestHandles)
+            viewModel.loadVisibleThumbnails(thumbnailRequestHandles)
         }
     }
 
@@ -397,7 +374,7 @@ fun BrowseScreen(
             onDismiss = { showsDatePicker = false },
             onSelect = { day ->
                 if (browseModeState.mode == GalleryBrowseMode.HD_PREVIEW) {
-                    viewModel.setHighDefinitionPreviewDate(cameraSource, day)
+                    viewModel.setHighDefinitionPreviewDate(day)
                 } else {
                     filterState = filterState.copy(date = GalleryDateFilter.SpecificDay(day))
                 }
@@ -419,7 +396,7 @@ fun BrowseScreen(
     if (showsDownloadFolderSettings) {
         DownloadFolderSettingsDialog(
             settings = downloadFolderSettings,
-            cameraDisplayName = cameraSource.displayName,
+            cameraDisplayName = cameraDisplayName,
             sampleCaptureDate = files.firstOrNull { !it.info.isFolder }?.info?.captureDate.orEmpty(),
             onPickCustomFolder = { customFolderPicker.launch(null) },
             onDismiss = { showsDownloadFolderSettings = false },
@@ -498,15 +475,12 @@ fun BrowseScreen(
             initialIndex = GalleryPreviewNavigationPolicy.initialPage(sortedFiles, file.info.handle),
             downloadStates = downloadStates,
             selectedHandles = selectedHandles,
-            previewImages = previewImages,
+            previewImages = runtimeDecodedPreviews,
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = canChangeTransferMode,
-            onDismiss = { previewFile = null },
-            onPreviewVisible = { handles ->
-                viewModel.loadPreviewThumbnails(cameraSource, handles)
-            },
+            onDismiss = { viewModel.dismissPreview { previewFile = null } },
             onPreviewImageVisible = { currentFile ->
-                viewModel.loadPreviewImage(cameraSource, currentFile)
+                viewModel.loadPreviewImage(currentFile, sortedFiles)
             },
             onToggleSelection = { currentFile ->
                 if (GalleryDownloadUiPolicy.canSelect(downloadStates[currentFile.info.handle])) {
@@ -582,7 +556,7 @@ fun BrowseScreen(
                 },
                 onModeChange = { mode ->
                     previewFile = null
-                    viewModel.setBrowseMode(cameraSource, mode)
+                    viewModel.setBrowseMode(mode)
                 },
                 onOpenLocalProofing = { startLocalProofing() },
                 onOpenDownloadFolderSettings = { showsDownloadFolderSettings = true },
@@ -596,7 +570,7 @@ fun BrowseScreen(
                         isLoading = isLoading,
                         error = error,
                         activeDate = browseModeState.highDefinitionDate,
-                        previewImages = previewImages,
+                        previewImages = runtimeDecodedPreviews,
                         loadedPreviewHandles = loadedPreviewHandles,
                         loadingPreviewHandles = loadingPreviewHandles,
                         failedPreviewHandles = failedPreviewHandles,
@@ -607,7 +581,7 @@ fun BrowseScreen(
                         onPickDate = { showsDatePicker = true },
                         onPreferenceChanged = onPreferenceChanged,
                         onVisibleHandlesChanged = { visibleHandles ->
-                            viewModel.prioritizeHighDefinitionPreviewVisibleHandles(cameraSource, visibleHandles)
+                            viewModel.prioritizeHighDefinitionPreviewVisibleHandles(visibleHandles)
                         },
                         onQueueDownload = { file ->
                             if (GalleryDownloadUiPolicy.canSelect(downloadStates[file.info.handle])) {
@@ -615,16 +589,6 @@ fun BrowseScreen(
                             }
                         },
                         onCancelQueuedDownload = { file ->
-                            if (downloadStates[file.info.handle] == TransferState.PENDING) {
-                                onCancelQueuedDownloads(listOf(file))
-                            }
-                        },
-                        onQueueDownloadRaw = { file ->
-                            if (GalleryDownloadUiPolicy.canSelect(downloadStates[file.info.handle])) {
-                                onQueueDownloadSelected(listOf(file))
-                            }
-                        },
-                        onCancelQueuedRawDownload = { file ->
                             if (downloadStates[file.info.handle] == TransferState.PENDING) {
                                 onCancelQueuedDownloads(listOf(file))
                             }
@@ -646,7 +610,7 @@ fun BrowseScreen(
                     activeMode = browseModeState.mode,
                     onModeChange = { mode ->
                         previewFile = null
-                        viewModel.setBrowseMode(cameraSource, mode)
+                        viewModel.setBrowseMode(mode)
                     },
                     onPickDate = { showsDatePicker = true },
                     onPickDateRange = { showsDateRangePicker = true },
@@ -668,7 +632,7 @@ fun BrowseScreen(
                             ) {
                                 Text(error!!, color = MaterialTheme.colorScheme.error)
                                 Spacer(Modifier.height(10.dp))
-                                Button(onClick = { viewModel.loadFiles(cameraSource) }) {
+                                Button(onClick = { viewModel.loadFiles() }) {
                                     Text("重试")
                                 }
                             }
@@ -688,8 +652,7 @@ fun BrowseScreen(
                                 gridState = gridState,
                                 selectedHandles = selectedHandles,
                                 downloadStates = downloadStates,
-                                thumbnailState = viewModel::thumbnailState,
-                                decodedThumbnailCache = decodedThumbnailCache,
+                                decodedThumbnails = runtimeDecodedThumbnails,
                                 onColumnCountChange = { newCount ->
                                     columnCount = newCount
                                     prefs.edit().putInt("columnCount", newCount).apply()
