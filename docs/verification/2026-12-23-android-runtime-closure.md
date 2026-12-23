@@ -185,3 +185,11 @@ python3 tools/android_runtime_evidence.py --log camtransfer-diagnostic-export.tx
 | 可选功能 | 另开实验批次 | 仅当有正式协议和设备证据后再设计并放行。拍摄结果未知不重发，监看必须有界背压和停止回收，Darkroom 只消费已提交资产 |
 
 验收闭环条件为主链每个阶段都有同会话和代次证据，目录与 GalleryReady 分开，下载每项有读回，取消和恢复不误删，权限和服务重建通过，未知能力保持禁用。任一缺证据项标记为未完成，不能用本地测试替代。
+
+## 7. 本次执行结果
+
+- 本地单元测试：136 个测试套件，1136 项，失败 0，错误 0，跳过 0。
+- Debug：`/Users/g01d-01-1224/Documents/camtransfer-android-runtime/app/build/outputs/apk/debug/app-debug.apk`，SHA-256 `0b2aea9291fe3ef065d57261e4a61e2aea8be28aabb8fc530f070da922af22d6`，使用本地 debug 证书通过 v2 签名校验。
+- Release：`/Users/g01d-01-1224/Documents/camtransfer-android-runtime/app/build/outputs/apk/release/app-release-unsigned.apk`，SHA-256 `e8a5cf62e973db59b1af097b7ea10f3fd9eee1fda2bd83c4130f08c2aced23f9`。这是 R8 构建的未签名包，签名校验不通过属于预期，不能直接安装发布。
+- lint：0 errors，47 warnings。警告集中在依赖版本、图标资源、API 注解和弃用 API。
+- 设备：`adb devices -l` 没有设备。没有执行安装、覆盖升级、配对删除、清库、推送文件或相机操作。
