@@ -1,12 +1,21 @@
 package com.camtransfer.ble
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 class CameraVendorBleNotificationSubscriptionPolicyTest {
     @Test
-    fun handshakePreparationSubscribesCameraStateCharacteristics() {
-        val characteristics = listOf(
+    fun handshakePreparationSubscribesOnlyProtocolStatusCharacteristics() {
+        listOf(
+            CameraVendorBleProfile.SECURE_STATUS_CHAR,
+        ).forEach { uuid ->
+            assertTrue(CameraVendorBleNotificationSubscriptionPolicy.shouldSubscribeDuringHandshake(uuid))
+        }
+        listOf(
+            CameraVendorBleProfile.AP_STATE_CHAR,
+            CameraVendorBleProfile.TRANSFER_STATE_CHAR,
             CameraVendorBleProfile.CAMERA_WIFI_SSID_CHAR,
             CameraVendorBleProfile.CAMERA_WIFI_PASSPHRASE_CHAR,
             CameraVendorBleProfile.CAMERA_WIFI_MAC_ADDRESS_CHAR,
@@ -14,16 +23,9 @@ class CameraVendorBleNotificationSubscriptionPolicyTest {
             CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
             CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
             CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
-            CameraVendorBleProfile.AP_STATE_CHAR,
-            CameraVendorBleProfile.TRANSFER_STATE_CHAR,
-            CameraVendorBleProfile.SECURE_STATUS_CHAR,
-        )
-
-        characteristics.forEach { uuid ->
-            assertTrue(
-                "Handshake should subscribe $uuid when it is notifiable",
-                CameraVendorBleNotificationSubscriptionPolicy.shouldSubscribeDuringHandshake(uuid),
-            )
+            UUID.randomUUID(),
+        ).forEach { uuid ->
+            assertFalse(CameraVendorBleNotificationSubscriptionPolicy.shouldSubscribeDuringHandshake(uuid))
         }
     }
 }

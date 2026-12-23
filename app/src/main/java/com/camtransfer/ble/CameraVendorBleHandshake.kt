@@ -833,6 +833,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         )
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        Log.d(
+            TAG,
+            "Write request ${ch.uuid.short()} properties=${ch.properties} " +
+                "writeType=$wt len=${value.size}",
+        )
         writeCharacteristic(g, ch, value, wt)
         withTimeout(10_000) { writeResult.await() }
     }
@@ -847,6 +852,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         )
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        Log.d(
+            TAG,
+            "Write request ${ch.uuid.short()} properties=${ch.properties} " +
+                "writeType=$wt len=${value.size}",
+        )
         writeCharacteristic(gatt!!, ch, value, wt)
         withTimeout(10_000) { writeResult.await() }
     }
@@ -982,6 +992,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val result = gatt.writeCharacteristic(characteristic, value, writeType)
             if (result != BluetoothStatusCodes.SUCCESS) {
+                Log.w(
+                    TAG,
+                    "Write start failed ${characteristic.uuid.short()} result=$result " +
+                        "properties=${characteristic.properties} writeType=$writeType",
+                )
                 writeResult.completeExceptionally(Exception("Write start failed: $result"))
             }
             return

@@ -47,6 +47,9 @@ android {
     sourceSets.getByName("test").assets.srcDir("schemas")
     // Robolectric resolves MigrationTestHelper schemas from the debug AssetManager.
     sourceSets.getByName("debug").assets.srcDir("schemas")
+    // Keep the same migration fixtures available when the release unit-test
+    // variant runs. They are test-only inputs and contain no runtime data.
+    sourceSets.getByName("release").assets.srcDir("schemas")
 }
 
 ksp {
