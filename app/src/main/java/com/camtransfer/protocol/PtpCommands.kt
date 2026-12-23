@@ -11,6 +11,11 @@ import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.service.DiagnosticLog
 import kotlinx.coroutines.flow.flow
 import java.io.OutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 private const val TAG = "PtpCommands"
 
@@ -342,52 +347,9 @@ class PtpCommands(
         downloadMode: TransferDownloadMode = TransferDownloadMode.ORIGINAL,
         objectInfo: ObjectInfo? = null,
     ): ByteArray {
-        val resetProperties = mutableListOf<CameraVendorDevicePropertyValue>()
-        try {
-            Log.d(TAG, "Download prepare handle=$handle expectedSize=$expectedSize mode=${downloadMode.name.lowercase()}")
-            runCatching {
-                connection.readDeviceProperty(CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT)
-            }
-            runCatching {
-                connection.readDeviceProperty(CameraVendorDevicePropCode.COMPRESSION_CUT_OFF)
-            }
-            val prepareProperties = CameraVendorDownloadModePolicy.prepareProperties(downloadMode, objectInfo)
-            prepareProperties.forEach { prepareProperty ->
-                val response = setDeviceProperty(prepareProperty)
-                val message = "Download mode prepare handle=$handle mode=${downloadMode.name.lowercase()} " +
-                    "format=${objectInfo?.formatLabel ?: "unknown"} " +
-                    "prop=0x${prepareProperty.code.toString(16)} value=${prepareProperty.value} " +
-                    "width=${prepareProperty.width.name.lowercase()} response=0x${response.responseCode.toString(16)}"
-                Log.d(TAG, message)
-                diagnostic(message)
-                CameraVendorDownloadModePolicy.resetProperty(prepareProperty)?.let(resetProperties::add)
-            }
-            val freshInfo = runCatching { getObjectInfo(handle) }.getOrNull()
-            val size = freshInfo?.compressedSize?.takeIf { it > 0 } ?: expectedSize
-            Log.d(
-                TAG,
-                "Download partial handle=$handle freshSize=${freshInfo?.compressedSize ?: 0} " +
-                    "readSize=${size ?: 0} mode=${downloadMode.name.lowercase()}",
-            )
-            val data = readObjectByPartialObjects(handle, size)
-            Log.d(TAG, "Download complete handle=$handle bytes=${data.size} mode=${downloadMode.name.lowercase()} head=${data.headHex()}")
-            return CameraVendorPtpDataParser.imageData(data)
-        } finally {
-            resetProperties.asReversed().forEach { resetProperty ->
-                runCatching {
-                    val response = setDeviceProperty(resetProperty)
-                    val message = "Download mode reset handle=$handle mode=${downloadMode.name.lowercase()} " +
-                        "prop=0x${resetProperty.code.toString(16)} value=${resetProperty.value} " +
-                        "width=${resetProperty.width.name.lowercase()} response=0x${response.responseCode.toString(16)}"
-                    Log.d(TAG, message)
-                    diagnostic(message)
-                }.onFailure {
-                    Log.d(TAG, "Reset download mode failed: ${it.message}")
-                    diagnostic("Download mode reset failed handle=$handle mode=${downloadMode.name.lowercase()} error=${it.message}")
-                    if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
-                }
-            }
-        }
+        val output = ByteArrayOutputStream()
+        writeObjectToStream(handle, expectedSize, downloadMode, objectInfo, output)
+        return output.toByteArray()
     }
 
     suspend fun writeObjectToStream(
@@ -398,13 +360,19 @@ class PtpCommands(
         output: OutputStream,
     ): Long {
         val resetProperties = mutableListOf<CameraVendorDevicePropertyValue>()
+        var canReset = true
         try {
-            Log.d(TAG, "Download stream prepare handle=$handle expectedSize=$expectedSize mode=${downloadMode.name.lowercase()}")
-            runCatching {
-                connection.readDeviceProperty(CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT)
-            }
-            runCatching {
-                connection.readDeviceProperty(CameraVendorDevicePropCode.COMPRESSION_CUT_OFF)
+            Log.d(TAG, "Download stream prepare handle=$handle expectedSize=$expectedSize mode=$downloadMode")
+            for (code in listOf(
+                CameraVendorDevicePropCode.REFERENCE_APP_GALLERY_OBJECT_CONTEXT,
+                CameraVendorDevicePropCode.COMPRESSION_CUT_OFF,
+            )) {
+                try {
+                    connection.readDeviceProperty(code)
+                } catch (error: IllegalStateException) {
+                    if (error is CancellationException || error is PtpTransactionMismatchException) throw error
+                    Log.d(TAG, "Optional download property unavailable code=$code")
+                }
             }
             val prepareProperties = CameraVendorDownloadModePolicy.prepareProperties(downloadMode, objectInfo)
             prepareProperties.forEach { prepareProperty ->
@@ -417,37 +385,34 @@ class PtpCommands(
                 diagnostic(message)
                 CameraVendorDownloadModePolicy.resetProperty(prepareProperty)?.let(resetProperties::add)
             }
-            val freshInfo = runCatching { getObjectInfo(handle) }.getOrNull()
-            val size = freshInfo?.compressedSize?.takeIf { it > 0 } ?: expectedSize
-            Log.d(
-                TAG,
-                "Download partial stream handle=$handle freshSize=${freshInfo?.compressedSize ?: 0} " +
-                    "readSize=${size ?: 0} mode=${downloadMode.name.lowercase()}",
-            )
-            val bytes = readObjectByPartialObjectsToStream(handle, size, output)
-            Log.d(TAG, "Download stream complete handle=$handle bytes=$bytes mode=${downloadMode.name.lowercase()}")
-            return bytes
-        } finally {
-            resetProperties.asReversed().forEach { resetProperty ->
-                runCatching {
-                    val response = setDeviceProperty(resetProperty)
-                    val message = "Download mode reset handle=$handle mode=${downloadMode.name.lowercase()} " +
-                        "prop=0x${resetProperty.code.toString(16)} value=${resetProperty.value} " +
-                        "width=${resetProperty.width.name.lowercase()} response=0x${response.responseCode.toString(16)}"
-                    Log.d(TAG, message)
-                    diagnostic(message)
-                }.onFailure {
-                    Log.d(TAG, "Reset download mode failed: ${it.message}")
-                    diagnostic("Download stream mode reset failed handle=$handle mode=${downloadMode.name.lowercase()} error=${it.message}")
-                    if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
-                }
+            // ObjectCompressedSize describes the selected rendition only after mode selection.
+            val rawInfo = connection.sendCommandGetData(PtpOpCode.GET_OBJECT_INFO, listOf(handle))
+            if (rawInfo.size < 52) throw IOException("Truncated download ObjectInfo")
+            val freshInfo = CameraVendorPtpDataParser.objectInfo(handle, rawInfo)
+            val size = Integer.toUnsignedLong(freshInfo.compressedSize)
+            if (size == 0L || size == 0xffff_ffffL || freshInfo.isFolder) {
+                throw IOException("Missing download size handle=$handle")
             }
+            if (objectInfo != null && (objectInfo.storageId != freshInfo.storageId ||
+                    objectInfo.filename != freshInfo.filename)) {
+                throw IOException("Download object changed during mode selection handle=$handle")
+            }
+            if (output is ByteArrayOutputStream && size > Int.MAX_VALUE) {
+                throw IOException("Download requires streaming output")
+            }
+            return readObjectByPartialObjectsToStream(freshInfo, size, output)
+        } catch (error: Throwable) {
+            canReset = error !is CancellationException && error !is PtpTransactionMismatchException &&
+                !CameraMediaTransportFailurePolicy.isFatal(error)
+            throw error
+        } finally {
+            if (canReset) resetProperties.asReversed().forEach { setDeviceProperty(it) }
         }
     }
 
     fun getObjectStream(handle: Int) = flow {
-        val expectedSize = runCatching { getObjectInfo(handle).compressedSize }.getOrNull()
-        emit(getObject(handle, expectedSize))
+        val info = getObjectInfo(handle)
+        emit(getObject(handle, info.compressedSize, objectInfo = info))
     }
 
     private suspend fun setDeviceProperty(property: CameraVendorDevicePropertyValue): PtpOperationResponse =
@@ -591,93 +556,40 @@ class PtpCommands(
         return candidates.toList()
     }
 
-    private suspend fun readObjectByPartialObjects(handle: Int, expectedSize: Int?): ByteArray {
-        val maxBytes = expectedSize?.takeIf { it > 0 }
-            ?: CameraVendorReferenceApp.PARTIAL_MAX_BYTES_WITHOUT_KNOWN_SIZE
-        val chunks = mutableListOf<ByteArray>()
-        var offset = 0
-        var readSize = CameraVendorReferenceApp.PARTIAL_FILE_READ_SIZE
-        var previousLastByte: Byte? = null
-        while (offset < maxBytes) {
-            val remaining = maxBytes - offset
-            val requestSize = minOf(readSize, remaining)
-            val chunk = try {
-                getPartialObject(handle, offset, requestSize)
-            } catch (e: Throwable) {
-                if (readSize > CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE) {
-                    readSize = CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE
-                    continue
-                }
-                throw e
-            }
-            if (chunk.isEmpty()) break
-            chunks.add(chunk)
-            offset += chunk.size
-            Log.d(
-                TAG,
-                "Partial chunk handle=$handle offset=$offset/${maxBytes} bytes=${chunk.size} readSize=$readSize",
-            )
-            if (
-                CameraVendorPartialObjectReadPolicy.shouldStopAfterChunk(
-                    expectedSize = expectedSize,
-                    previousLastByte = previousLastByte,
-                    chunk = chunk,
-                    offset = offset,
-                    maxBytes = maxBytes,
-                )
-            ) {
-                return flatten(chunks)
-            }
-            previousLastByte = chunk.last()
-        }
-        return flatten(chunks)
-    }
-
     private suspend fun readObjectByPartialObjectsToStream(
-        handle: Int,
-        expectedSize: Int?,
+        info: ObjectInfo,
+        size: Long,
         output: OutputStream,
     ): Long {
-        val maxBytes = expectedSize?.takeIf { it > 0 }
-            ?: CameraVendorReferenceApp.PARTIAL_MAX_BYTES_WITHOUT_KNOWN_SIZE
-        var offset = 0
-        var totalBytes = 0L
-        var readSize = CameraVendorReferenceApp.PARTIAL_FILE_READ_SIZE
-        var previousLastByte: Byte? = null
-        while (offset < maxBytes) {
-            val remaining = maxBytes - offset
-            val requestSize = minOf(readSize, remaining)
-            val chunk = try {
-                getPartialObject(handle, offset, requestSize)
-            } catch (e: Throwable) {
-                if (readSize > CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE) {
-                    readSize = CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE
-                    continue
-                }
-                throw e
+        val header = ByteArray(minOf(size, 4096L).toInt())
+        var tail = 0
+        var offset = 0L
+        while (offset < size) {
+            currentCoroutineContext().ensureActive()
+            val request = minOf(CameraVendorReferenceApp.PARTIAL_FILE_READ_SIZE.toLong(), size - offset).toInt()
+            val chunk = getPartialObject(info.handle, offset.toInt(), request)
+            if (chunk.size !in 1..request) {
+                throw IOException("Invalid download block offset=$offset size=$size requested=$request got=${chunk.size}")
             }
-            if (chunk.isEmpty()) break
+            if (offset < header.size) {
+                chunk.copyInto(header, offset.toInt(), 0, minOf(chunk.size, header.size - offset.toInt()))
+            }
+            for (i in maxOf(0, chunk.size - 2)..chunk.lastIndex) {
+                tail = ((tail and 0xff) shl 8) or (chunk[i].toInt() and 0xff)
+            }
             output.write(chunk)
-            totalBytes += chunk.size
             offset += chunk.size
-            Log.d(
-                TAG,
-                "Partial stream chunk handle=$handle offset=$offset/${maxBytes} bytes=${chunk.size} readSize=$readSize",
-            )
-            if (
-                CameraVendorPartialObjectReadPolicy.shouldStopAfterChunk(
-                    expectedSize = expectedSize,
-                    previousLastByte = previousLastByte,
-                    chunk = chunk,
-                    offset = offset,
-                    maxBytes = maxBytes,
-                )
-            ) {
-                return totalBytes
-            }
-            previousLastByte = chunk.last()
         }
-        return totalBytes
+        currentCoroutineContext().ensureActive()
+        if (info.isJpeg && (size < 4 || header[0] != 0xff.toByte() || header[1] != 0xd8.toByte() || tail != 0xffd9)) {
+            throw IOException("Invalid JPEG download framing")
+        }
+        if (!info.isJpeg && info.isHeif &&
+            CameraPreviewPayloadValidator.kindOf(header) != com.camtransfer.media.CameraPreviewPayloadKind.HEIF
+        ) {
+            throw IOException("Invalid HEIF download header")
+        }
+        return offset
     }
 
     private fun mergeInfos(infos: List<ObjectInfo>): List<ObjectInfo> =

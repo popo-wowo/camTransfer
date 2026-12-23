@@ -148,8 +148,8 @@ class PtpCameraGallerySource(
         downloadMode: TransferDownloadMode,
     ): ByteArray {
         DiagnosticLog.append(context, TAG, "Get file handle=$handle mode=${downloadMode.name.lowercase()}")
-        val expectedInfo = runCatching { commands.getObjectInfo(handle) }.getOrNull()
-        val expectedSize = expectedInfo?.compressedSize
+        val expectedInfo = commands.getObjectInfo(handle)
+        val expectedSize = expectedInfo.compressedSize
         val data = commands.getObject(
             handle = handle,
             expectedSize = expectedSize,
@@ -170,8 +170,8 @@ class PtpCameraGallerySource(
         output: OutputStream,
     ): Long {
         DiagnosticLog.append(context, TAG, "Stream file handle=$handle mode=${downloadMode.name.lowercase()}")
-        val expectedInfo = runCatching { commands.getObjectInfo(handle) }.getOrNull()
-        val expectedSize = expectedInfo?.compressedSize
+        val expectedInfo = commands.getObjectInfo(handle)
+        val expectedSize = expectedInfo.compressedSize
         val bytes = commands.writeObjectToStream(
             handle = handle,
             expectedSize = expectedSize,
