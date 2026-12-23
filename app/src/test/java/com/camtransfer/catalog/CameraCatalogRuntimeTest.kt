@@ -364,9 +364,10 @@ class CameraCatalogRuntimeTest {
     }
 
     @Test
-    fun staleSameSessionQueryCannotAffectInstalledGallery() = runBlocking {
+    fun staleSameSessionQueryCannotAffectInstalledGalleryEvenWithReusedQueryId() = runBlocking {
         val session = sessionIdentity()
-        val runtime = CameraCatalogRuntime()
+        val repeated = UUID.randomUUID()
+        val runtime = CameraCatalogRuntime(queryIDFactory = { repeated })
         runtime.beginSession(session)
         val initialGateway = FakeCatalogGateway(session) { query ->
             CameraCatalogSnapshot(query.identity, listOf(media(session, 1)))
@@ -699,6 +700,44 @@ class CameraCatalogRuntimeTest {
         job.cancelAndJoin()
 
         assertEquals(listOf(1L), reads)
+    }
+
+    @Test
+    fun twoStorageIdsWithSameHandleCannotReplacePublishedGallery() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val first = media(session, 7)
+        val otherCard = first.copy(
+            identity = first.identity.copy(storageIdentity = "2"),
+            locator = first.locator.copy(storageID = 2),
+        )
+        val good = FakeCatalogGateway(session) { CameraCatalogSnapshot(it.identity, listOf(first)) }
+        val previous = runtime.installGallerySnapshot(runtime.query(good, "storage-a"))
+        val ambiguous = FakeCatalogGateway(session) { CameraCatalogSnapshot(it.identity, listOf(first, otherCard)) }
+        assertTrue(runCatching { runtime.query(ambiguous, "both") }.isFailure)
+        assertSame(previous, runtime.publishedGallery.value)
+    }
+
+    @Test
+    fun revokedSnapshotCannotCompleteHydrationOrReadNextHandle() = runBlocking {
+        val session = sessionIdentity()
+        val runtime = CameraCatalogRuntime()
+        runtime.beginSession(session)
+        val gateway = FakeCatalogGateway(session) {
+            CameraCatalogSnapshot(it.identity, listOf(media(session, 1), media(session, 2)))
+        }
+        val installed = runtime.installGallerySnapshot(runtime.query(gateway, "all"))
+        var reads = 0
+        val result = runCatching {
+            runtime.hydrateSelectedMedia(session, {
+                reads++
+                runtime.revokePublishedGallery(installed.identity)
+                com.camtransfer.media.CameraObjectDetails("file.JPG", 20L, 0x3801)
+            }, installed, listOf(1, 2))
+        }
+        assertTrue(result.isFailure)
+        assertEquals(1, reads)
     }
 
     private class FakeCatalogGateway(

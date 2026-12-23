@@ -116,10 +116,15 @@ class CameraGalleryThumbnailPipeline(
             item.identity.cameraID == fence.session.cameraID &&
                 item.locator.sessionID == fence.session.sessionID
         }) { "thumbnail viewport contains media from another camera session" }
-        val request = ViewportRequest(fence, media.distinctBy { it.locator.objectHandle })
+        if (!isFenceCurrent(fence)) return
+        val distinct = media.distinctBy { it.locator }
+        require(distinct.map { it.locator.objectHandle }.toSet().size == distinct.size) {
+            "Thumbnail viewport has ambiguous storage handles"
+        }
+        val request = ViewportRequest(fence, distinct)
         mutex.withLock {
             if (_state.value.isCancelled || _state.value.terminalFailure != null) return@withLock
-            if (_state.value.fence?.sameCatalogGeneration(fence) != true) {
+            if (_state.value.fence != fence) {
                 // A Catalog snapshot is a new membership boundary. Nothing from
                 // the previous snapshot may be rendered under the new one.
                 _state.value = CameraGalleryThumbnailPipelineState(
@@ -128,8 +133,6 @@ class CameraGalleryThumbnailPipeline(
                 )
                 cacheOrder.clear()
                 encodedCacheOrder.clear()
-            } else if (_state.value.fence != fence) {
-                _state.value = _state.value.copy(fence = fence)
             }
             request.media.forEach { item ->
                 val handle = item.locator.objectHandle
@@ -215,7 +218,7 @@ class CameraGalleryThumbnailPipeline(
                 for (media in request.media) {
                     currentCoroutineContext().ensureActive()
                     val shouldStop = mutex.withLock {
-                        pending != null || _state.value.fence != request.fence
+                        pending != null || _state.value.fence != request.fence || !isFenceCurrent(request.fence)
                     }
                     if (shouldStop) break
 
@@ -255,7 +258,7 @@ class CameraGalleryThumbnailPipeline(
                             )
                         )
                         val terminal = mutex.withLock {
-                            val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
+                            val current = _state.value.fence == request.fence &&
                                 isFenceCurrent(request.fence)
                             if (!current) {
                                 _state.value = _state.value.copy(inFlightHandle = null)
@@ -325,7 +328,7 @@ class CameraGalleryThumbnailPipeline(
                             )
                         )
                         mutex.withLock {
-                            val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
+                            val current = _state.value.fence == request.fence &&
                                 isFenceCurrent(request.fence)
                             _state.value = if (current) {
                                 _state.value.copy(
@@ -341,7 +344,7 @@ class CameraGalleryThumbnailPipeline(
                     }
 
                     val published = mutex.withLock {
-                        val current = _state.value.fence?.sameCatalogGeneration(request.fence) == true &&
+                        val current = _state.value.fence == request.fence &&
                             isFenceCurrent(request.fence)
                         _state.value = if (current) {
                             cacheOrder.remove(handle)
@@ -441,13 +444,6 @@ class CameraGalleryThumbnailPipeline(
         val fence: CameraGalleryThumbnailFence,
         val media: List<CameraMediaReference>,
     )
-
-    private fun CameraGalleryThumbnailFence.sameCatalogGeneration(
-        other: CameraGalleryThumbnailFence,
-    ): Boolean = session == other.session &&
-        catalog.cameraID == other.catalog.cameraID &&
-        catalog.sessionID == other.catalog.sessionID &&
-        catalog.catalogGeneration == other.catalog.catalogGeneration
 
     private companion object {
         const val DEFAULT_CACHE_ENTRIES = 1000

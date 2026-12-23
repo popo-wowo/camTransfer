@@ -88,34 +88,23 @@ class CameraGallerySessionTest {
     }
 
     @Test
-    fun immutableCatalogReplacementUpdatesMembershipWithoutChangingGenerationFence() = runBlocking {
+    fun metadataRevisionCannotReplaceMembershipOrSnapshotIdentity() {
         val fixture = fixture()
-        val added = media(fixture.gateway.identity).copy(
-            locator = CameraMediaLocator(fixture.gateway.identity.sessionID, 1, 2),
-        )
-        val replacement = fixture.snapshot.copy(
+        val added = fixture.media.copy(locator = fixture.media.locator.copy(objectHandle = 2))
+        val replacement = fixture.snapshot.copy(media = listOf(fixture.media, added), metadataRevision = 1)
+        assertFalse(fixture.gallery.publishSnapshot(replacement))
+        val foreign = fixture.snapshot.copy(
             identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
-            media = listOf(fixture.media, added),
             metadataRevision = 1,
         )
-
-        fixture.gallery.publishSnapshot(replacement)
-        fixture.currentCatalog = replacement.identity
-
-        assertEquals(listOf(1L, 2L), fixture.gallery.currentSnapshot.value.media.map { it.locator.objectHandle })
-        fixture.gallery.submitThumbnailViewport(listOf(added))
-        eventually { 2L in fixture.gallery.thumbnailPipelineState.value.loadedHandles }
-        fixture.currentCatalog = fixture.snapshot.identity.copy(catalogGeneration = 2)
-        fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
-        eventually { fixture.gallery.thumbnailPipelineState.value.inFlightHandle == null }
-        assertFalse(1L in fixture.gallery.thumbnailPipelineState.value.loadedHandles)
+        assertFalse(fixture.gallery.publishSnapshot(foreign))
+        assertEquals(fixture.snapshot, fixture.gallery.snapshot)
     }
 
     @Test
     fun newerMetadataRevisionReplacesCurrentButOldRevisionCannotRollBack() {
         val fixture = fixture()
         val newer = fixture.snapshot.copy(
-            identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
             resolvedMetadataCount = 1,
             metadataRevision = 1,
         )
@@ -131,7 +120,6 @@ class CameraGallerySessionTest {
         fixture.gallery.submitThumbnailViewport(listOf(fixture.media))
         eventually { fixture.gallery.thumbnailPipelineState.value.loadedHandles == setOf(1L) }
         val newer = fixture.snapshot.copy(
-            identity = fixture.snapshot.identity.copy(snapshotID = UUID.randomUUID()),
             resolvedMetadataCount = 1,
             metadataRevision = 1,
         )
@@ -256,6 +244,16 @@ class CameraGallerySessionTest {
         kotlinx.coroutines.withTimeout(2_000) {
             while (!condition()) kotlinx.coroutines.delay(1)
         }
+    }
+
+    @Test
+    fun duplicateHandleOnDifferentStorageCannotRetargetViewportOrHdFocus() = runBlocking {
+        val fixture = fixture()
+        val otherCard = fixture.media.copy(locator = fixture.media.locator.copy(storageID = 2))
+        fixture.gallery.submitThumbnailViewport(listOf(otherCard))
+        fixture.gallery.activateHighDefinitionFocus(CameraGalleryHDPreviewFocus(CameraGalleryHDPreviewMode.LIST, otherCard))
+        assertTrue(fixture.gateway.calls.isEmpty())
+        assertFalse(fixture.gallery.publishSnapshot(fixture.snapshot.copy(media = listOf(otherCard), metadataRevision = 1)))
     }
 
     private fun fixture(): Fixture {

@@ -6,7 +6,6 @@ import com.camtransfer.media.CameraMediaLocator
 import com.camtransfer.media.CameraMediaReference
 import com.camtransfer.media.CameraObjectDetails
 import com.camtransfer.media.GalleryMediaGateway
-import com.camtransfer.runtime.CameraCatalogIdentity
 import com.camtransfer.runtime.CameraRuntimeMediaKey
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraTransportKind
@@ -153,13 +152,11 @@ class CameraCatalogHydrationTest {
     @Test
     fun hydratesSelectedPlaceholdersInSelectionOrderBeforeDownloadAdmission() = runBlocking {
         val session = sessionIdentity()
-        val snapshot = CameraGallerySnapshot(
-            identity = catalogIdentity(session),
-            media = listOf(placeholder(session, 7), placeholder(session, 9)),
-        )
+        val media = listOf(placeholder(session, 7), placeholder(session, 9))
         val gateway = RecordingGateway(session)
         val runtime = CameraCatalogRuntime()
         runtime.beginSession(session)
+        val snapshot = runtime.installGallerySnapshot(runtime.query(catalogGateway(session, media), "all"))
 
         val hydrated = runtime.hydrateSelectedMedia(
             gateway = gateway,
@@ -178,9 +175,11 @@ class CameraCatalogHydrationTest {
     @Test
     fun undefinedAuthoritativeFormatIsRejectedBeforeBatchCreation() {
         val session = sessionIdentity()
-        val snapshot = CameraGallerySnapshot(catalogIdentity(session), listOf(placeholder(session, 7)))
         val runtime = CameraCatalogRuntime()
-        runBlocking { runtime.beginSession(session) }
+        val snapshot = runBlocking {
+            runtime.beginSession(session)
+            runtime.installGallerySnapshot(runtime.query(catalogGateway(session, listOf(placeholder(session, 7))), "all"))
+        }
         val gateway = object : GalleryMediaGateway {
             override val identity = session
             override suspend fun readObjectInfo(media: CameraMediaReference) =
@@ -206,9 +205,9 @@ class CameraCatalogHydrationTest {
                 strength = CameraMediaIdentityStrength.STORAGE_PATH_EXACT,
             ),
         )
-        val snapshot = CameraGallerySnapshot(catalogIdentity(session), listOf(unresolved))
         val runtime = CameraCatalogRuntime()
         runtime.beginSession(session)
+        val snapshot = runtime.installGallerySnapshot(runtime.query(catalogGateway(session, listOf(unresolved)), "all"))
 
         val hydrated = runtime.hydrateSelectedMedia(
             gateway = RecordingGateway(session),
@@ -258,13 +257,6 @@ class CameraCatalogHydrationTest {
         cameraID = "camera-a",
         transport = CameraTransportKind.WIFI_PTP,
         generation = 4,
-    )
-
-    private fun catalogIdentity(session: CameraSessionIdentity) = CameraCatalogIdentity(
-        cameraID = session.cameraID,
-        sessionID = session.sessionID,
-        catalogGeneration = 1,
-        snapshotID = UUID.randomUUID(),
     )
 
     private fun placeholder(session: CameraSessionIdentity, handle: Long) = CameraMediaReference(
