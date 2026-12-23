@@ -273,7 +273,6 @@ fun CamTransferApp(
             isTransferring = isTransferring,
             preferCompressedDownloads = preferCompressedDownloads,
             canChangeTransferMode = GalleryTransferModeUiPolicy.canChangeTransferMode(isTransferring),
-            onFilesLoaded = runtimeVM::syncDownloadedFiles,
             onPreferenceChanged = runtimeVM::setPreferCompressedDownloads,
             onQueueDownloadSelected = { files ->
                 runtimeVM.enqueue(

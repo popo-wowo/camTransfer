@@ -24,7 +24,7 @@ class CameraVendorBleHandshakeCoordinatorTest {
     }
 
     @Test
-    fun discoveredGattFactsCarryDeviceInformationAndDeriveFamilyOnlyFromGattProfile() {
+    fun discoveredGattFactsCarryDeviceInformationAndDeriveFamilyFromProtocolFlag() {
         val facts = CameraVendorBleGattFacts.from(
             characteristicsByService = mapOf(
                 CameraVendorBleProfile.MODERN_PAIR_SERVICE to setOf(
@@ -35,11 +35,18 @@ class CameraVendorBleHandshakeCoordinatorTest {
                 modelName = "X-CAMERA",
                 firmwareVersion = "1.23",
             ),
+            protocolProbeValue = byteArrayOf(0x10),
         )
 
         assertEquals("X-CAMERA", facts.modelName)
         assertEquals("1.23", facts.firmwareVersion)
         assertEquals(CameraCompatibilityFamily.RED, facts.compatibilityFamily)
+
+        val legacy = CameraVendorBleGattFacts.from(
+            characteristicsByService = mapOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE to emptySet()),
+            protocolProbeValue = byteArrayOf(0x00),
+        )
+        assertEquals(CameraCompatibilityFamily.LEGACY, legacy.compatibilityFamily)
 
         val unknown = CameraVendorBleGattFacts.from(
             characteristicsByService = mapOf(

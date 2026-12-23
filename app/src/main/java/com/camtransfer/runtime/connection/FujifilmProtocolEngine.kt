@@ -448,7 +448,8 @@ internal class FujifilmProtocolStrategyException(
 ) : IllegalArgumentException("unsupported $strategyKind strategy: $strategyID", cause)
 
 internal enum class FujifilmActivationPrimitive {
-    REFERENCE_APP_IMAGE_TRANSFER,
+    LEGACY_IMAGE_TRANSFER,
+    MODERN_IMAGE_TRANSFER,
 }
 
 internal data class FujifilmActivationDispatch(
@@ -466,9 +467,10 @@ internal object FujifilmBleStrategyDispatcher {
 
     fun selectActivation(strategy: ActivationStrategyID): FujifilmActivationDispatch =
         when (strategy) {
-            ActivationStrategyID.LEGACY_IMAGE_TRANSFER,
-            ActivationStrategyID.MODERN_IMAGE_TRANSFER,
-            -> FujifilmActivationDispatch(strategy, FujifilmActivationPrimitive.REFERENCE_APP_IMAGE_TRANSFER)
+            ActivationStrategyID.LEGACY_IMAGE_TRANSFER ->
+                FujifilmActivationDispatch(strategy, FujifilmActivationPrimitive.LEGACY_IMAGE_TRANSFER)
+            ActivationStrategyID.MODERN_IMAGE_TRANSFER ->
+                FujifilmActivationDispatch(strategy, FujifilmActivationPrimitive.MODERN_IMAGE_TRANSFER)
             else -> throw FujifilmProtocolStrategyException("activation", strategy.value)
         }
 
@@ -910,7 +912,8 @@ internal class FujifilmProductionProtocolPrimitiveFactory(
             val authorized = handle as AuthorizedWifiHandle
             FujifilmBleStrategyDispatcher.activation(attempt.plan.activationStrategy) { dispatch ->
                 when (dispatch.primitive) {
-                    FujifilmActivationPrimitive.REFERENCE_APP_IMAGE_TRANSFER ->
+                    FujifilmActivationPrimitive.LEGACY_IMAGE_TRANSFER,
+                    FujifilmActivationPrimitive.MODERN_IMAGE_TRANSFER ->
                         FujifilmProductionActivation.execute(
                             preferCompressedDownloads = preferCompressedDownloads(),
                             write = authorized.handshake::writeTransferActivationRequest,

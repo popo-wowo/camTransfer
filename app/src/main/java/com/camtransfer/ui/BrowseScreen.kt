@@ -128,7 +128,6 @@ fun BrowseScreen(
     isTransferring: Boolean,
     preferCompressedDownloads: Boolean,
     canChangeTransferMode: Boolean = true,
-    onFilesLoaded: (List<CameraFile>) -> Unit,
     onPreferenceChanged: (Boolean) -> Unit,
     onQueueDownloadSelected: (List<CameraFile>) -> Unit,
     onCancelQueuedDownloads: (List<CameraFile>) -> Unit,
@@ -321,13 +320,7 @@ fun BrowseScreen(
         onDispose { stopLocalProofing() }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.loadFilesIfNeeded()
-    }
-
-    LaunchedEffect(files) {
-        if (files.isNotEmpty()) onFilesLoaded(files)
-    }
+    LaunchedEffect(Unit) { viewModel.reloadGallery() }
 
     LaunchedEffect(filterState, sortMode) {
         if (GalleryScrollResetPolicy.shouldScrollToTopAfterFilterOrSortChange()) {
@@ -336,12 +329,12 @@ fun BrowseScreen(
     }
     LaunchedEffect(filterState.date, files) {
         if (GalleryDateMetadataPolicy.shouldLoadMetadataForDateFilter(files, filterState.date)) {
-            viewModel.loadFiles()
+            viewModel.reloadGallery()
         }
     }
     LaunchedEffect(isTransferring) {
         if (!isTransferring) {
-            viewModel.resumeGalleryLoadingAfterTransfer()
+            viewModel.reloadGallery()
         }
     }
     LaunchedEffect(browseModeState.mode, files.isNotEmpty()) {
@@ -632,7 +625,7 @@ fun BrowseScreen(
                             ) {
                                 Text(error!!, color = MaterialTheme.colorScheme.error)
                                 Spacer(Modifier.height(10.dp))
-                                Button(onClick = { viewModel.loadFiles() }) {
+                                Button(onClick = { viewModel.reloadGallery() }) {
                                     Text("重试")
                                 }
                             }

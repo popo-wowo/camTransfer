@@ -728,7 +728,6 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun syncDownloadedFiles(files: List<CameraFile>) = Unit
     fun clearDownloadedCache() {
         _downloadedItems.value = emptyList()
         _historyItems.value = emptyList()

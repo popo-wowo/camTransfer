@@ -45,6 +45,12 @@ enum class CameraVendorBleProfileType {
     LEGACY_BASIC, MODERN_TOKEN, MODERN_SECURE, UNKNOWN
 }
 
+enum class CameraVendorBleProtocolSelection {
+    LEGACY,
+    MODERN,
+    UNKNOWN,
+}
+
 data class CameraVendorBleGattFacts(
     val services: Set<UUID>,
     val characteristics: Set<UUID>,
@@ -52,6 +58,9 @@ data class CameraVendorBleGattFacts(
     val advertisedServices: Set<UUID> = emptySet(),
     val modelName: String? = null,
     val firmwareVersion: String? = null,
+    val protocolProbeCharacteristic: UUID? = null,
+    val protocolProbeValue: ByteArray? = null,
+    val protocolSelection: CameraVendorBleProtocolSelection = CameraVendorBleProtocolSelection.UNKNOWN,
     val compatibilityFamily: CameraCompatibilityFamily? = null,
 ) {
     companion object {
@@ -59,6 +68,7 @@ data class CameraVendorBleGattFacts(
             characteristicsByService: Map<UUID, Set<UUID>>,
             advertisedServices: Set<UUID> = emptySet(),
             metadata: CameraVendorBleGattMetadata = CameraVendorBleGattMetadata(),
+            protocolProbeValue: ByteArray? = null,
         ): CameraVendorBleGattFacts {
             val services = characteristicsByService.keys.toSet()
             val characteristics = characteristicsByService.values.flatten().toSet()
@@ -72,12 +82,20 @@ data class CameraVendorBleGattFacts(
                     CameraVendorBleProfileType.LEGACY_BASIC
                 else -> CameraVendorBleProfileType.UNKNOWN
             }
-            val compatibilityFamily = when (profile) {
-                CameraVendorBleProfileType.MODERN_TOKEN,
-                CameraVendorBleProfileType.MODERN_SECURE,
-                -> CameraCompatibilityFamily.RED
-                CameraVendorBleProfileType.LEGACY_BASIC -> CameraCompatibilityFamily.LEGACY
-                CameraVendorBleProfileType.UNKNOWN -> null
+            val protocolSelection = protocolProbeValue?.let { value ->
+                if (value.isEmpty()) CameraVendorBleProtocolSelection.UNKNOWN
+                else if ((value[0].toInt() and (1 shl 4)) != 0) {
+                    CameraVendorBleProtocolSelection.MODERN
+                } else {
+                    CameraVendorBleProtocolSelection.LEGACY
+                }
+            } ?: CameraVendorBleProtocolSelection.UNKNOWN
+            // Advertisement and GATT profile identify candidates. The protocol
+            // flag is the only source used to assign the compatibility family.
+            val compatibilityFamily = when (protocolSelection) {
+                CameraVendorBleProtocolSelection.LEGACY -> CameraCompatibilityFamily.LEGACY
+                CameraVendorBleProtocolSelection.MODERN -> CameraCompatibilityFamily.RED
+                CameraVendorBleProtocolSelection.UNKNOWN -> null
             }
             return CameraVendorBleGattFacts(
                 services = services,
@@ -86,6 +104,9 @@ data class CameraVendorBleGattFacts(
                 advertisedServices = advertisedServices.toSet(),
                 modelName = metadata.modelName,
                 firmwareVersion = metadata.firmwareVersion,
+                protocolProbeCharacteristic = CameraVendorBleProfile.IDENTIFIER_CHAR,
+                protocolProbeValue = protocolProbeValue?.copyOf(),
+                protocolSelection = protocolSelection,
                 compatibilityFamily = compatibilityFamily,
             )
         }

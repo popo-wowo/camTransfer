@@ -148,7 +148,10 @@ class DynamicProductionStrategyClosureTest {
             listOf(ActivationStrategyID.LEGACY_IMAGE_TRANSFER, ActivationStrategyID.MODERN_IMAGE_TRANSFER),
             activationDispatches.map { it.strategy },
         )
-        assertTrue(activationDispatches.all { it.primitive == FujifilmActivationPrimitive.REFERENCE_APP_IMAGE_TRANSFER })
+        assertEquals(
+            listOf(FujifilmActivationPrimitive.LEGACY_IMAGE_TRANSFER, FujifilmActivationPrimitive.MODERN_IMAGE_TRANSFER),
+            activationDispatches.map { it.primitive },
+        )
         assertEquals(listOf(InitialCatalogStrategyID.VENDOR_SPECIFIED_HANDLES), catalogDispatches.map { it.strategy })
         assertEquals(FujifilmInitialCatalogPrimitive.VENDOR_SPECIFIED_HANDLES, catalogDispatches.single().primitive)
 

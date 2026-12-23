@@ -130,9 +130,11 @@ class BrowseViewModel : ViewModel() {
         }
     }
 
-    fun loadFilesIfNeeded() = Unit
-    fun loadFiles() = Unit
-    fun resumeGalleryLoadingAfterTransfer() = Unit
+    /** Re-issues a runtime-owned thumbnail request for the current catalog. */
+    fun reloadGallery() {
+        val handles = _files.value.map { it.info.handle }
+        if (handles.isNotEmpty()) loadVisibleThumbnails(handles)
+    }
     fun cachedThumbnails(): Map<Int, ByteArray> = thumbnailStore.snapshot()
     fun thumbnailState(handle: Int) = thumbnailStore.thumbnailState(handle)
 

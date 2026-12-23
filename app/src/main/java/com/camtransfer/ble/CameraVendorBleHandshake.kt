@@ -40,6 +40,7 @@ class CameraVendorBleHandshake(private val context: Context) {
     private var cameraSerialNumber: String? = null
     private var cameraModelName: String? = null
     private var cameraFirmwareVersion: String? = null
+    private var protocolProbeValue: ByteArray? = null
     private var advertisedServices: Set<UUID> = emptySet()
     private var preferredWifiNetwork: CameraVendorWifiNetworkConfiguration? = null
     @Volatile
@@ -118,6 +119,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             val pending = pendingWriteOperation
             if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
                     g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                    , pending?.token
                 )
             ) {
                 Log.d(TAG, "Ignoring stale/unexpected write callback ${c.uuid.short()}")
@@ -135,6 +137,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             val pending = pendingReadOperation
             if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
                     g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                    , pending?.token
                 )
             ) {
                 Log.d(TAG, "Ignoring stale/unexpected read callback ${c.uuid.short()}")
@@ -156,6 +159,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             val pending = pendingReadOperation
             if (!CameraVendorBleCallbackPolicy.matchesCharacteristic(
                     g, gatt, c.uuid, pending?.gatt, pending?.characteristicUuid
+                    , pending?.token
                 )
             ) {
                 Log.d(TAG, "Ignoring stale/unexpected read callback ${c.uuid.short()}")
@@ -171,8 +175,17 @@ class CameraVendorBleHandshake(private val context: Context) {
             status: Int
         ) {
             Log.d(TAG, "Descriptor write ${descriptor.characteristic.uuid.short()}: status=$status")
-            if (status == BluetoothGatt.GATT_SUCCESS) descriptorWriteResult.complete(true)
-            else descriptorWriteResult.completeExceptionally(Exception("Descriptor write failed: $status"))
+            val pending = pendingDescriptorWriteOperation
+            if (!CameraVendorBleCallbackPolicy.matchesDescriptor(
+                    g, gatt, descriptor, pending?.gatt, pending?.descriptor,
+                    pending?.characteristicUuid, pending?.token,
+                )
+            ) {
+                Log.d(TAG, "Ignoring stale/unexpected descriptor callback")
+                return
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) pending!!.result.complete(true)
+            else pending!!.result.completeExceptionally(Exception("Descriptor write failed: $status"))
         }
 
         override fun onCharacteristicChanged(
@@ -245,6 +258,7 @@ class CameraVendorBleHandshake(private val context: Context) {
         secureIdentificationNumberAlreadyPaired = false
         cameraModelName = null
         cameraFirmwareVersion = null
+        protocolProbeValue = null
 
         connectGatt(device, autoConnect)
         val services = discoverServices()
@@ -257,6 +271,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             coordinator.completeCharacteristicDiscovery(svc.uuid.toString())
         }
         readHandshakeMetadata(services, coordinator)
+        protocolProbeValue = readProtocolProbe(services)
         subscribeToNotifiableCharacteristics(services, coordinator)
 
         val serviceUuids = services.map { it.uuid }.toSet()
@@ -264,11 +279,11 @@ class CameraVendorBleHandshake(private val context: Context) {
         val hasLegacyPair = CameraVendorBleProfile.LEGACY_PAIR_SERVICE in serviceUuids
         Log.d(TAG, "modern=$hasModernPair legacy=$hasLegacyPair token=${token != null}")
 
-        val pairService = when {
-            hasModernPair -> CameraVendorBleProfile.MODERN_PAIR_SERVICE
-            hasLegacyPair -> CameraVendorBleProfile.LEGACY_PAIR_SERVICE
-            else -> throw Exception("未找到配对服务")
-        }
+        val pairService = when (protocolSelectionForServices(services)) {
+            CameraVendorBleProtocolSelection.MODERN -> CameraVendorBleProfile.MODERN_PAIR_SERVICE
+            CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfile.LEGACY_PAIR_SERVICE
+            CameraVendorBleProtocolSelection.UNKNOWN -> throw Exception("无法根据协议标志选择配对服务")
+        }.takeIf { it in serviceUuids } ?: throw Exception("协议标志对应的配对服务不存在")
 
         val pairChars = services.find { it.uuid == pairService }
             ?.characteristics?.map { it.uuid } ?: emptyList()
@@ -276,14 +291,19 @@ class CameraVendorBleHandshake(private val context: Context) {
         val hasPairToken = CameraVendorBleProfile.PAIR_TOKEN_CHAR in pairChars
         val hasIdentifier = CameraVendorBleProfile.IDENTIFIER_CHAR in pairChars
 
+        val protocolSelection = protocolSelectionForServices(services)
+
         val profile: CameraVendorBleProfileType
 
         if (!mode.shouldRunPairingHandshake) {
             Log.d(TAG, "=== Remembered gallery flow ===")
             profile = when {
-                hasModernPair && hasSecureStatus -> CameraVendorBleProfileType.MODERN_SECURE
-                hasModernPair -> CameraVendorBleProfileType.MODERN_TOKEN
-                hasLegacyPair -> CameraVendorBleProfileType.LEGACY_BASIC
+                protocolSelection == CameraVendorBleProtocolSelection.MODERN && hasSecureStatus ->
+                    CameraVendorBleProfileType.MODERN_SECURE
+                protocolSelection == CameraVendorBleProtocolSelection.MODERN ->
+                    CameraVendorBleProfileType.MODERN_TOKEN
+                protocolSelection == CameraVendorBleProtocolSelection.LEGACY ->
+                    CameraVendorBleProfileType.LEGACY_BASIC
                 else -> CameraVendorBleProfileType.UNKNOWN
             }
         } else if (token != null && hasPairToken) {
@@ -292,12 +312,16 @@ class CameraVendorBleHandshake(private val context: Context) {
             }
             coordinator.markHandshakeStarted()
             Log.d(TAG, "=== Token flow ===")
+            profile = when (protocolSelection) {
+                CameraVendorBleProtocolSelection.MODERN -> CameraVendorBleProfileType.MODERN_TOKEN
+                CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfileType.LEGACY_BASIC
+                CameraVendorBleProtocolSelection.UNKNOWN ->
+                    throw Exception("配对协议标志未知，停止选择 BLE 写入分支")
+            }
             writeChar(pairService, CameraVendorBleProfile.PAIR_TOKEN_CHAR, token)
             if (hasIdentifier) writeChar(pairService, CameraVendorBleProfile.IDENTIFIER_CHAR, appName())
             hasWrittenPairingIdentifier = hasIdentifier
             hasPendingHandshakeSummary = true
-            profile = if (hasModernPair) CameraVendorBleProfileType.MODERN_TOKEN
-                      else CameraVendorBleProfileType.LEGACY_BASIC
         } else if (hasSecureStatus) {
             if (!coordinator.canStartSecureHandshake(
                     hasConnectedDeviceNameCharacteristic = hasIdentifier,
@@ -308,6 +332,9 @@ class CameraVendorBleHandshake(private val context: Context) {
             }
             coordinator.markHandshakeStarted()
             Log.d(TAG, "=== Secure flow ===")
+            if (protocolSelection == CameraVendorBleProtocolSelection.UNKNOWN) {
+                throw Exception("安全配对协议标志未知，停止选择 BLE 写入分支")
+            }
             profile = CameraVendorBleProfileType.MODERN_SECURE
             performSecureHandshake(pairService, hasIdentifier, device, mode)
         } else if (hasIdentifier) {
@@ -316,10 +343,15 @@ class CameraVendorBleHandshake(private val context: Context) {
             }
             coordinator.markHandshakeStarted()
             Log.d(TAG, "=== Identifier-only flow ===")
+            profile = when (protocolSelection) {
+                CameraVendorBleProtocolSelection.MODERN -> CameraVendorBleProfileType.MODERN_TOKEN
+                CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfileType.LEGACY_BASIC
+                CameraVendorBleProtocolSelection.UNKNOWN ->
+                    throw Exception("配对协议标志未知，停止选择 BLE 写入分支")
+            }
             writeChar(pairService, CameraVendorBleProfile.IDENTIFIER_CHAR, appName())
             hasWrittenPairingIdentifier = true
             hasPendingHandshakeSummary = true
-            profile = CameraVendorBleProfileType.MODERN_TOKEN
         } else {
             throw Exception("配对服务中没有可用的特征值")
         }
@@ -408,6 +440,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             modelName = cameraModelName,
             firmwareVersion = cameraFirmwareVersion,
         ),
+        protocolProbeValue = protocolProbeValue,
     )
 
     fun canCompletePhonePairingConfirmation(): Boolean {
@@ -502,7 +535,7 @@ class CameraVendorBleHandshake(private val context: Context) {
                     }
                 }
 
-                Log.d(TAG, "Secure status read attempt $attempt/3")
+                Log.d(TAG, "Secure status read attempt $attempt/$maxAttempts")
                 val status = readChar(
                     pairService,
                     CameraVendorBleProfile.SECURE_STATUS_CHAR,
@@ -531,7 +564,8 @@ class CameraVendorBleHandshake(private val context: Context) {
                     DiagnosticLog.append(
                         context,
                         TAG,
-                        "Fresh secure pairing failed; stop without automatic retry " +
+                        "Fresh secure pairing attempt failed " +
+                            "willRetry=${isInsufficientEncryptionError(e) && attempt < maxAttempts} " +
                             "errorType=${e.javaClass.simpleName}",
                     )
                 }
@@ -991,6 +1025,31 @@ class CameraVendorBleHandshake(private val context: Context) {
         }
     }
 
+    private suspend fun readProtocolProbe(services: List<BluetoothGattService>): ByteArray? {
+        val characteristic = services.asSequence()
+            .flatMap { it.characteristics.asSequence() }
+            .firstOrNull { it.uuid == CameraVendorBleProfile.IDENTIFIER_CHAR }
+            ?: return null
+        if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_READ == 0) {
+            Log.w(TAG, "Protocol probe is present but not readable")
+            return null
+        }
+        return runCatching {
+            readChar(characteristic.service.uuid, characteristic.uuid, timeoutMs = 8_000L)
+                .also { Log.d(TAG, "Protocol probe read len=${it.size} bit4=${it.firstOrNull()?.toInt()?.and(0x10) != 0}") }
+        }.onFailure {
+            Log.w(TAG, "Protocol probe read failed errorType=${it.javaClass.simpleName}")
+        }.getOrNull()
+    }
+
+    private fun protocolSelectionForServices(services: List<BluetoothGattService>): CameraVendorBleProtocolSelection =
+        CameraVendorBleGattFacts.from(
+            characteristicsByService = services.associate { service ->
+                service.uuid to service.characteristics.mapTo(linkedSetOf()) { it.uuid }
+            },
+            protocolProbeValue = protocolProbeValue,
+        ).protocolSelection
+
     private suspend fun subscribeToNotifiableCharacteristics(
         services: List<BluetoothGattService>,
         coordinator: CameraVendorBleHandshakeCoordinator,
@@ -1194,9 +1253,10 @@ internal object CameraVendorBleCallbackPolicy {
         callbackUuid: UUID,
         operationGatt: BluetoothGatt?,
         operationUuid: UUID?,
+        operationToken: Long?,
     ): Boolean = callbackGatt === currentGatt &&
         callbackGatt === operationGatt &&
-        callbackUuid == operationUuid
+        callbackUuid == operationUuid && operationToken != null
 
     fun matchesDescriptor(
         callbackGatt: BluetoothGatt,
@@ -1205,10 +1265,11 @@ internal object CameraVendorBleCallbackPolicy {
         operationGatt: BluetoothGatt?,
         operationDescriptor: BluetoothGattDescriptor?,
         operationCharacteristicUuid: UUID?,
+        operationToken: Long?,
     ): Boolean = callbackGatt === currentGatt &&
         callbackGatt === operationGatt &&
         callbackDescriptor === operationDescriptor &&
-        callbackDescriptor.characteristic.uuid == operationCharacteristicUuid
+        callbackDescriptor.characteristic.uuid == operationCharacteristicUuid && operationToken != null
 }
 
 internal object CameraVendorBleEncryptionErrorPolicy {
