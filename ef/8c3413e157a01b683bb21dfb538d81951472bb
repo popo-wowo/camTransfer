@@ -1,0 +1,169 @@
+app/src/test/java/com/camtransfer/download/MediaStoreDownloadSinkTest.kt
+  a45c7ac0441e9b3f 21-26,48-112,445-449,458,461-468,480,497-498
+  d334a57e5c9ea1f9 373-444,499,502
+app/src/test/java/com/camtransfer/protocol/PtpDownloadTest.kt
+  d334a57e5c9ea1f9 1-109
+app/src/test/java/com/camtransfer/wifi/WifiNetworkCallbackStateTest.kt
+  2e9d5f20480379e5 1-2,8-14,53-71,73,80-82,84-98,100-119
+app/src/main/java/com/camtransfer/download/SafDocumentDownloadSink.kt
+  d334a57e5c9ea1f9 5,27,39,57,68-75,95,104-107
+app/src/main/java/com/camtransfer/protocol/PtpCommands.kt
+  d334a57e5c9ea1f9 14-20,79-81,84-85,87-88,91-138,352-354,365,367-377,381-384,392-402,404-415,420-421,566-567,570-584,589-598
+  6cff8d663d0c0936 447-454,476-512,514-517,631,640
+  20798f43cfba4117 455-462,513
+  2e9d5f20480379e5 9-10,304
+  a7c371912b34a4e1 226-227,254-255,263,342,723-725,735,740-741
+  983e931dae46869e 62-76,83,141-144,149-157,162-164,217,228-251,306,604-608,648-651,710-714,717,726-728,730
+app/src/main/java/com/camtransfer/download/DownloadSink.kt
+  2e9d5f20480379e5 22,97
+  d334a57e5c9ea1f9 25,53,125,137-138,149-160
+app/src/main/java/com/camtransfer/download/CameraDownloadRuntime.kt
+  d334a57e5c9ea1f9 25-27,81-82,99,447-450,453,460,466,470,520-522,524,547,550,582-584,592-595,604-605,609,613,622-623,650,653,796
+  2e9d5f20480379e5 857
+app/src/main/java/com/camtransfer/service/gallery/PtpCameraGallerySource.kt
+  9576f18c92583d9d 5,7,10,14,18,50,57-58,146-150,153-163,167-172,175-187,193-219
+  a7c371912b34a4e1 1-4,6,8,11-13,15-17,19-29,31-37,40,61-91,95-102,141-145,164-166,190-191,222-223,225-232,235-236
+  20798f43cfba4117 9,30,92-94,103-140,224
+  d334a57e5c9ea1f9 38-39,42-43,45,49,151-152,173-174,192
+  df865d53bb9b61e7 188-189,220
+app/src/test/java/com/camtransfer/download/CameraDownloadRuntimeTest.kt
+  d334a57e5c9ea1f9 682-704
+  a45c7ac0441e9b3f 15-16,19,23-26,105-113,115-178,180-199,659-668,675-678,774,801-803
+app/src/main/java/com/camtransfer/download/MediaStoreDownloadSink.kt
+  2e9d5f20480379e5 9,37-39,48,53,59,62-69,117-120,124,153,170,262,325,331,365-367,369,375-376,387
+  d334a57e5c9ea1f9 22-27,92-98,108-115,135-136,141-149,151,158-160,187-189,203-204,219,242,337,390-405,468
+app/src/test/java/com/camtransfer/download/DownloadSinkReconciliationTest.kt
+  2e9d5f20480379e5 76,78-89,101-102,116,143-145
+  d334a57e5c9ea1f9 62,77,90-100,110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "ef8c3413e157a01b683bb21dfb538d81951472bb",
+  "prompts": {
+    "20798f43cfba4117": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cfe9bf44-ae21-407f-a83b-544f5af19690",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 53,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/b40f40ab8cf0ebbe9c8cd70dcb8dcaba837ecbf1a9ce8c712fab20e6e3b853de"
+    },
+    "2e9d5f20480379e5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019ff489-0e64-7751-8b3b-c980d9947855",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 124,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/f486d57e96b8d4aaa6c7afba69369334a904ae0a29ba6f85eb2f94667a23418c"
+    },
+    "6cff8d663d0c0936": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019ee98c-0c8f-7e43-a3b1-c7037e9ce45c",
+        "model": "gpt-5.4"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 77,
+      "total_deletions": 43,
+      "accepted_lines": 51,
+      "overriden_lines": 0
+    },
+    "9576f18c92583d9d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019f2a8e-ad93-7861-bcb5-05c7f662883c",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 70,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/3212f14b07733edce2d3158733b2cb3aa9091e3e459ae22a81993dccadaec00d"
+    },
+    "983e931dae46869e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e8daa-1aee-7bb3-9a69-d36426d30591",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 77,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/c2b1731a72df944d82376be2fd2797b6967dbe4cad379b14f0a28b06ee978c26"
+    },
+    "a45c7ac0441e9b3f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019fff92-39b0-7cd0-a416-4dad373071e0",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 206,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/0991814a405dafc1f1ca73f6600da52b4ba384324855aae03a187ee366c0e308"
+    },
+    "a7c371912b34a4e1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019edf4a-8905-7551-80e8-696054deafd5",
+        "model": "gpt-5.5"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 104,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/731e106fa50535de03ed6cfb5db44b31cd9511d46d813b5839c94104f1761b9a"
+    },
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 3702,
+      "total_deletions": 15,
+      "accepted_lines": 495,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/48e9e6c298e42fff0c89cd1264d9b50b59aee9556a5513d840ccf8332a0ff197"
+    },
+    "df865d53bb9b61e7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019eeab5-9ebb-7ba1-9a34-9751dc9fe15a",
+        "model": "gpt-5.4"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 3,
+      "overriden_lines": 0
+    }
+  }
+}
