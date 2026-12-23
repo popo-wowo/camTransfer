@@ -19,6 +19,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.InputStream
+import java.io.IOException
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -83,9 +89,13 @@ class MediaStoreDownloadSink internal constructor(
             }
             throw error
         }
-        if (row != null && !row.pending && row.size == intent.expectedBytes &&
-            compatibleDisplayName(intent.displayName, row.displayName) && compatibleMime(intent.mimeType, row.mimeType)
-        ) {
+        if (row != null && !row.pending) {
+            if (persistedPhase < DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED ||
+                finalUri != row.uri.toString() || intent.expectedBytes <= 0 || row.size != intent.expectedBytes ||
+                !compatibleDisplayName(intent.displayName, row.displayName) ||
+                !compatibleMime(intent.mimeType, row.mimeType) ||
+                (intent.verifiedHash != null && digest { provider.openInput(finalUri) } != intent.verifiedHash)
+            ) throw IOException("Published media cannot be verified, refusing to overwrite or duplicate it")
             emit(
                 intent,
                 CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED,
@@ -95,7 +105,14 @@ class MediaStoreDownloadSink internal constructor(
             )
             return DownloadReconciliation.AlreadyCommitted(row.uri.toString())
         }
-        if (staging != null && staging.isFile && staging.length() == intent.expectedBytes) {
+        if (persistedPhase >= DownloadCommitJournalPhase.COMMIT_PUBLISHED ||
+            (persistedPhase == DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED &&
+                (finalUri == null || row?.uri?.toString() != finalUri))
+        ) throw IOException("MediaStore publication outcome unknown")
+        if (persistedPhase >= DownloadCommitJournalPhase.TRANSFER_VERIFIED &&
+            staging != null && staging.isFile && intent.expectedBytes > 0 && staging.length() == intent.expectedBytes &&
+            intent.verifiedHash != null && digest { staging.inputStream() } == intent.verifiedHash
+        ) {
             return DownloadReconciliation.ResumeLocal(staging.path, row?.uri?.toString())
         }
         return DownloadReconciliation.Allocate
@@ -115,23 +132,32 @@ class MediaStoreDownloadSink internal constructor(
     ) : DownloadAllocation {
         private var commitStartedEmitted = false
         private var readbackVerified = false
+        private var hash = intent.verifiedHash
+        private var copyVerified = false
         override val stagingDescriptor: String get() = staging.path
 
         override suspend fun <T> withOutputStream(block: suspend (OutputStream) -> T): T {
             staging.parentFile?.mkdirs()
-            val output = FileOutputStream(staging, false)
-            return try {
-                block(output)
-            } finally {
-                output.close()
+            val digest = MessageDigest.getInstance("SHA-256")
+            val result = DigestOutputStream(FileOutputStream(staging, false), digest).use { block(it) }
+            hash = digest.hex()
+            return result
+        }
+
+        override suspend fun verifyStaging(expectedBytes: Long): String {
+            if (expectedBytes <= 0 || staging.length() != expectedBytes || hash == null) {
+                throw IOException("Download staging length mismatch")
             }
+            return requireNotNull(hash)
         }
 
         override suspend fun prepareProvider(): String {
             emitCommitStarted()
             if (providerUri != null) return providerUri!!
             providerUri = try {
-                provider.find(intent, null)?.uri?.toString() ?: provider.insert(intent).toString()
+                val existing = provider.find(intent, null)
+                check(existing == null || existing.pending) { "Cannot overwrite published media" }
+                existing?.uri?.toString() ?: provider.insert(intent).toString()
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 emitFailure("INSERT")
@@ -158,6 +184,9 @@ class MediaStoreDownloadSink internal constructor(
                         output.flush()
                     }
                 }
+                // Verify bytes while the row is still private and the copy can be cancelled.
+                if (digest { provider.openInput(uri) } != hash) throw IOException("MediaStore content mismatch")
+                copyVerified = true
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 emitFailure("COPY")
@@ -171,6 +200,8 @@ class MediaStoreDownloadSink internal constructor(
         override suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult {
             emitCommitStarted()
             val uri = requireNotNull(providerUri)
+            check(copyVerified) { "MediaStore copy must be verified before publication" }
+            verifyStaging(expectedBytes)
             val updateCount = try {
                 provider.publish(uri, intent.displayName)
             } catch (error: Throwable) {
@@ -185,6 +216,7 @@ class MediaStoreDownloadSink internal constructor(
                 throw DownloadCommitException(
                     DownloadCommitJournalPhase.COMMIT_PUBLISHED, uri, updateCount,
                     expectedBytes, provider.read(uri)?.size, "MediaStore publish update count was $updateCount",
+                    IOException("MediaStore publish outcome requires reconciliation"),
                 )
             }
             emit(CameraRuntimeEvent.MEDIA_STORE_PUBLISHED, CameraRuntimeOutcome.SUCCESS, expectedBytes)
@@ -207,7 +239,7 @@ class MediaStoreDownloadSink internal constructor(
             val verifiedRow = requireNotNull(row)
             emit(CameraRuntimeEvent.MEDIA_STORE_READBACK_VERIFIED, CameraRuntimeOutcome.SUCCESS, verifiedRow.size)
             readbackVerified = true
-            return DownloadCommitResult(uri, verifiedRow.size, null)
+            return DownloadCommitResult(uri, verifiedRow.size, hash)
         }
 
         private suspend fun readbackWithRetry(uri: String, expectedBytes: Long): MediaStoreRow? {
@@ -302,6 +334,7 @@ class MediaStoreDownloadSink internal constructor(
             queryCollection(collectionUri(kind), key)?.uri?.toString()
         }
 
+        override fun openInput(uri: String): InputStream = requireNotNull(resolver.openInputStream(Uri.parse(uri)))
         override fun openOutput(uri: String): OutputStream = requireNotNull(resolver.openOutputStream(Uri.parse(uri), "w"))
 
         override fun publish(uri: String, displayName: String): Int = resolver.update(
@@ -354,6 +387,22 @@ class MediaStoreDownloadSink internal constructor(
     }
 
     private companion object {
+        fun MessageDigest.hex(): String = digest().joinToString("") { "%02x".format(it) }
+
+        suspend fun digest(open: () -> InputStream): String = withContext(Dispatchers.IO) {
+            val hash = MessageDigest.getInstance("SHA-256")
+            open().use { input ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    hash.update(buffer, 0, count)
+                }
+            }
+            hash.hex()
+        }
+
         const val READBACK_ATTEMPTS = 20
         const val READBACK_RETRY_DELAY_MS = 100L
 
@@ -416,6 +465,7 @@ internal interface MediaStoreProvider {
     fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow?
     fun findUri(key: String): String?
     fun openOutput(uri: String): OutputStream
+    fun openInput(uri: String): InputStream
     fun publish(uri: String, displayName: String): Int
     fun read(uri: String): MediaStoreRow?
     fun deleteIfPending(uri: String?)

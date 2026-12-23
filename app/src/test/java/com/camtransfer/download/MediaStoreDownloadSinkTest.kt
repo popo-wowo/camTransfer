@@ -370,6 +370,78 @@ class MediaStoreDownloadSinkTest {
         database.close()
     }
 
+    @Test
+    fun sameLengthUnverifiedStagingCannotBePublishedAfterRestart() = runBlocking {
+        val sink = sink(FakeMediaStoreProvider())
+        val staged = sink.acquire(intent())
+        staged.withOutputStream { it.write(BYTES) }
+        assertEquals(
+            DownloadReconciliation.Allocate,
+            sink.reconcile(intent(), DownloadCommitJournalPhase.STAGING_ALLOCATED, staged.stagingDescriptor, null),
+        )
+    }
+
+    @Test
+    fun damagedStagingDoesNotReachPublicMedia() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val allocation = sink(provider).acquire(intent())
+        allocation.withOutputStream { it.write(BYTES) }
+        File(allocation.stagingDescriptor).writeBytes(byteArrayOf(1, 2, 4))
+        assertTrue(runCatching { allocation.commit(3) }.isFailure)
+        assertTrue(provider.pending)
+    }
+
+    @Test
+    fun alreadyPublishedRowIsNeverReusedAsWritableStaging() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val sink = sink(provider)
+        val staged = sink.acquire(intent())
+        staged.withOutputStream { it.write(BYTES) }
+        val result = runCatching {
+            sink.reconcile(intent().copy(expectedBytes = 4), DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED,
+                staged.stagingDescriptor, PROVIDER_URI)
+        }
+        assertTrue(result.isFailure)
+        assertFalse(provider.deleted)
+    }
+
+    @Test
+    fun restartChecksBothPrivateAndPublishedContentAgainstVerifiedHash() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val sink = sink(provider)
+        val intent = intent()
+        val allocation = sink.acquire(intent)
+        allocation.withOutputStream { it.write(BYTES) }
+        val verified = intent.copy(verifiedHash = allocation.verifyStaging(3))
+        val staging = allocation.stagingDescriptor
+        assertEquals(
+            DownloadReconciliation.ResumeLocal(staging, null),
+            sink.reconcile(verified, DownloadCommitJournalPhase.TRANSFER_VERIFIED, staging, null),
+        )
+        val resumed = sink.resumeLocal(verified, staging, null)
+        assertEquals(verified.verifiedHash, resumed.commit(3).verifiedHash)
+        assertEquals(
+            DownloadReconciliation.AlreadyCommitted(PROVIDER_URI),
+            sink.reconcile(verified, DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, staging, PROVIDER_URI),
+        )
+        provider.output.reset()
+        provider.output.write(byteArrayOf(3, 2, 1))
+        assertTrue(runCatching {
+            sink.reconcile(verified, DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED, staging, PROVIDER_URI)
+        }.isFailure)
+        assertFalse(provider.deleted)
+    }
+
+    @Test
+    fun unverifiedPendingMediaCannotBePublished() = runBlocking {
+        val provider = FakeMediaStoreProvider()
+        val allocation = sink(provider).acquire(intent())
+        allocation.withOutputStream { it.write(BYTES) }
+        allocation.prepareProvider()
+        assertTrue(runCatching { allocation.publishAndReadback(3) }.isFailure)
+        assertTrue(provider.pending)
+    }
+
     private fun sink(
         provider: MediaStoreProvider,
         telemetry: com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink =
@@ -424,9 +496,10 @@ class MediaStoreDownloadSinkTest {
         }
         override fun find(intent: DownloadSinkIntent, descriptor: String?): MediaStoreRow? {
             findFailure?.let { throw it }
-            return descriptor?.let { readback.copy(uri = Uri.parse(it), pending = true) }
+            return descriptor?.let { readback.copy(uri = Uri.parse(it), pending = pending) }
         }
         override fun findUri(key: String): String? = insertedUri
+        override fun openInput(uri: String) = output.toByteArray().inputStream()
         override fun openOutput(uri: String): OutputStream = object : OutputStream() {
             override fun write(b: Int) {
                 copyFailure?.let { throw it }

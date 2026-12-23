@@ -22,6 +22,7 @@ data class DownloadSinkIntent(
     val expectedBytes: Long = 0L,
     val telemetryContext: CameraRuntimeTelemetryContext? = null,
     val telemetryCorrelations: CameraRuntimeCorrelationIDs = CameraRuntimeCorrelationIDs(),
+    val verifiedHash: String? = null,
 )
 
 data class DownloadCommitResult(
@@ -49,6 +50,7 @@ sealed interface DownloadReconciliation {
 
 interface DownloadAllocation : CameraDownloadSink {
     val stagingDescriptor: String
+    suspend fun verifyStaging(expectedBytes: Long): String? = null
     suspend fun prepareProvider(): String? = null
     suspend fun copyToProvider() = Unit
     suspend fun publishAndReadback(expectedBytes: Long): DownloadCommitResult = commit(expectedBytes)
@@ -120,6 +122,7 @@ open class ProviderBackedDownloadSink(
 ) : DownloadSink {
     override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
         val objectRef = provider.find(intent.externalAllocationKey) ?: provider.allocate(intent)
+        check(!objectRef.committed) { "Refusing to overwrite a committed document" }
         return object : DownloadAllocation {
             override val stagingDescriptor: String = objectRef.stagingDescriptor
 
@@ -131,7 +134,8 @@ open class ProviderBackedDownloadSink(
                 provider.commit(objectRef, expectedBytes)
 
             override suspend fun abort() {
-                provider.delete(objectRef)
+                val current = provider.find(intent.externalAllocationKey, stagingDescriptor) ?: return
+                if (!current.committed) provider.delete(current)
             }
         }
     }
@@ -142,18 +146,23 @@ open class ProviderBackedDownloadSink(
         stagingDescriptor: String?,
         finalUri: String?,
     ): DownloadReconciliation {
-        val objectRef = provider.find(intent.externalAllocationKey, stagingDescriptor)
-            ?: return DownloadReconciliation.Allocate
-        if (objectRef.committed && (intent.expectedBytes <= 0L || objectRef.observedSize == intent.expectedBytes)) {
+        val objectRef = provider.find(intent.externalAllocationKey, finalUri ?: stagingDescriptor)
+        if (objectRef == null) {
+            check(persistedPhase < DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED) {
+                "Document publication outcome unknown, refusing duplicate allocation"
+            }
+            return DownloadReconciliation.Allocate
+        }
+        if (objectRef.committed) {
+            check(persistedPhase >= DownloadCommitJournalPhase.COMMIT_STARTED &&
+                intent.expectedBytes > 0 && objectRef.observedSize == intent.expectedBytes &&
+                objectRef.finalDisplayName == intent.displayName
+            ) { "Committed document does not match verified download" }
             return DownloadReconciliation.AlreadyCommitted(
                 requireNotNull(objectRef.finalUri ?: finalUri) {
                     "committed provider object must expose a final URI"
                 },
             )
-        }
-        if (objectRef.committed) {
-            provider.delete(objectRef)
-            return DownloadReconciliation.Allocate
         }
         return DownloadReconciliation.Adopt(
             stagingDescriptor = objectRef.stagingDescriptor,
