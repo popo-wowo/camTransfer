@@ -9,6 +9,20 @@ import org.junit.Test
 class CameraRuntimeOwnerGraphTest {
 
     @Test
+    fun onlyRuntimeCanStartTheVerifiedWifiCatalogAndNoHandleScanningRemains() {
+        val main = File("src/main/java/com/camtransfer")
+        val sources = main.walkTopDown().filter { it.extension == "kt" }.toList()
+        val calls = sources.filter { it.readText().contains(".loadCameraVendorGalleryObjectHandles(") }
+        assertEquals(listOf("VendorWifiMediaPort.kt"), calls.map { it.name })
+        val wireless = listOf("protocol/PtpCommands.kt", "service/gallery/PtpCameraGallerySource.kt",
+            "media/wifi/VendorWifiMediaPort.kt").joinToString { File(main, it).readText() }
+        for (obsolete in listOf("hiddenHandleCandidates", "hiddenStillObjectInfos", "forwardObjectInfos",
+            "galleryObjectInfos(", "GET_STORAGE_IDS", "GET_OBJECT_HANDLES", "fun listFiles(")) {
+            assertFalse("obsolete Wi-Fi catalog path $obsolete", wireless.contains(obsolete))
+        }
+    }
+
+    @Test
     fun productionHasOneRuntimeServiceAndNoLegacyOwners() {
         val manifest = source("src/main/AndroidManifest.xml")
         assertEquals(1, Regex("CameraRuntimeService").findAll(manifest).count())

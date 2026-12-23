@@ -58,7 +58,7 @@ class WiredCameraService(override val context: Context) : CameraFileSource {
         }
     }
 
-    override suspend fun listFiles(): List<CameraFile> = withContext(Dispatchers.IO) {
+    suspend fun listFiles(): List<CameraFile> = withContext(Dispatchers.IO) {
         val mtp = mtpDevice ?: throw IllegalStateException("请先连接 USB 相机")
         val files = mutableListOf<CameraFile>()
         val handleMap = mutableMapOf<Int, Int>()

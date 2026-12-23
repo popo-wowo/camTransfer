@@ -181,10 +181,6 @@ class VendorWifiTransportOperationsTest {
             return files
         }
 
-        override suspend fun listFiles(): List<CameraFile> {
-            calls += "list-files"
-            return files
-        }
 
         override suspend fun resolveFile(handle: Int): CameraFile? {
             resolveCalls += 1

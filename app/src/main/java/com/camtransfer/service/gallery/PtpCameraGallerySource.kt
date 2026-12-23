@@ -1,8 +1,6 @@
 package com.camtransfer.service.gallery
 
 import android.content.Context
-import com.camtransfer.media.CameraMediaTransportFailurePolicy
-import kotlinx.coroutines.CancellationException
 import com.camtransfer.model.CameraFile
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import kotlinx.coroutines.CancellationException
@@ -10,7 +8,6 @@ import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.model.ObjectInfo
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.protocol.CameraVendorGalleryDiscoveryPolicy
-import com.camtransfer.protocol.CameraVendorHiddenObjectProbePolicy
 import com.camtransfer.protocol.CameraVendorOfficialGalleryStartupPolicy
 import com.camtransfer.protocol.PtpCommands
 import com.camtransfer.protocol.PtpConnection
@@ -28,16 +25,6 @@ class PtpCameraGallerySource(
     private val connection: PtpConnection,
     private val commands: PtpCommands,
 ) : CameraFileSource {
-    override suspend fun listFiles(): List<CameraFile> {
-        DiagnosticLog.append(context, TAG, "Reading gallery object infos")
-        val files = commands.galleryObjectInfos()
-            .filterNot { it.isFolder }
-            .map { CameraFile(it) }
-            .sortedWith(compareByDescending<CameraFile> { it.info.captureDate }.thenByDescending { it.info.handle })
-        DiagnosticLog.append(context, TAG, "Gallery object infos visible=${files.size}")
-        return files
-    }
-
     override suspend fun fastInitialFiles(): List<CameraFile> {
         val directory = checkNotNull(connection.directory) { "Camera catalog has not been loaded" }
         val handles = CameraVendorGalleryDiscoveryPolicy.initialPlaceholderHandles(directory.handles)
@@ -93,7 +80,7 @@ class PtpCameraGallerySource(
                 DiagnosticLog.append(
                     context,
                     TAG,
-                    "Resolved file metadata handle=$handle filename=${file.info.filename} " +
+                    "Resolved file metadata handle=$handle " +
                         "format=0x${file.info.format.toString(16)} label=${file.info.formatLabel} " +
                         "expected=${file.info.compressedSize}",
                 )
@@ -103,44 +90,6 @@ class PtpCameraGallerySource(
                 DiagnosticLog.append(context, TAG, "Resolve file metadata failed handle=$handle", error)
             }
             .getOrNull()
-    }
-
-    override fun hiddenProbeCandidates(knownHandles: List<Int>): List<Int> {
-        val gapCandidates = CameraVendorHiddenObjectProbePolicy.backgroundHiddenHandleCandidates(knownHandles)
-        val forwardCandidates = CameraVendorHiddenObjectProbePolicy.forwardProbeCandidates(knownHandles)
-        return (gapCandidates + forwardCandidates).distinct().filterNot { it in knownHandles.toSet() }
-    }
-
-    override suspend fun resolveForwardFiles(knownHandles: List<Int>): List<CameraFile> {
-        val candidates = CameraVendorHiddenObjectProbePolicy.forwardProbeCandidates(knownHandles)
-        if (candidates.isEmpty()) return emptyList()
-        DiagnosticLog.append(context, TAG, "Forward probe candidates=${candidates.size}")
-        val known = knownHandles.toSet()
-        val files = mutableListOf<CameraFile>()
-        var consecutiveFailures = 0
-        for (handle in candidates) {
-            if (handle in known) continue
-            val info = runCatching { commands.getObjectInfo(handle) }
-                .onSuccess { consecutiveFailures = 0 }
-                .onFailure { consecutiveFailures++ }
-                .getOrNull()
-            if (info != null && !info.isFolder) {
-                files.add(CameraFile(info))
-            }
-            if (consecutiveFailures >= 8) break
-        }
-        DiagnosticLog.append(context, TAG, "Forward probe found=${files.size}")
-        return files.sortedByDescending { it.info.handle }
-    }
-
-    override suspend fun resolveAdditionalFiles(knownHandles: List<Int>): List<CameraFile> {
-        val files = commands.hiddenStillObjectInfos(knownHandles)
-            .filterNot { it.isFolder }
-            .filter { it.isHeif || it.isRaw || it.isVideo }
-            .map { CameraFile(it) }
-            .sortedByDescending { it.info.handle }
-        DiagnosticLog.append(context, TAG, "Resolved additional hidden files count=${files.size}")
-        return files
     }
 
     override suspend fun getPreviewImage(handle: Int): ByteArray {

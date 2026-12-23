@@ -10,7 +10,12 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 class PtpGalleryDirectoryTest {
+    private fun source(connection: PtpConnection) = com.camtransfer.service.gallery.PtpCameraGallerySource(
+        androidx.test.core.app.ApplicationProvider.getApplicationContext(), connection, PtpCommands(connection),
+    )
+
     @Test
     fun truncatedDateGroupsAreNotAnEmptyCatalog() = runBlocking {
         val connection = openCatalog(byteArrayOf(1, 0), emptyList())
@@ -42,7 +47,7 @@ class PtpGalleryDirectoryTest {
         val connection = openCatalog(word(0), emptyList())
         connection.loadCameraVendorGalleryObjectHandles()
         assertEquals(0, connection.directory?.handles?.size)
-        assertTrue(PtpCommands(connection).galleryObjectInfos().isEmpty())
+        assertTrue(source(connection).fastInitialFiles().isEmpty())
     }
 
     @Test
@@ -58,6 +63,10 @@ class PtpGalleryDirectoryTest {
         connection.loadCameraVendorGalleryObjectHandles()
         assertEquals(listOf(3, 9, 7), connection.directory?.handles)
         assertEquals(3, connection.directory?.handles?.size)
+        repeat(2) {
+            assertEquals(listOf(3, 9, 7), source(connection).fastInitialFiles().map { it.info.handle })
+            assertTrue(connection.hasTransport)
+        }
     }
 
     @Test
@@ -87,7 +96,7 @@ class PtpGalleryDirectoryTest {
     @Test
     fun missingDirectoryCannotTriggerAQueryFromMetadataLookup() = runBlocking {
         val connection = openCatalog(groups(1), listOf(7))
-        val failure = runCatching { PtpCommands(connection).galleryObjectInfos() }.exceptionOrNull()
+        val failure = runCatching { source(connection).fastInitialFiles() }.exceptionOrNull()
         assertTrue(failure is IllegalStateException)
         connection.loadCameraVendorGalleryObjectHandles()
         assertEquals(listOf(7), connection.directory?.handles)

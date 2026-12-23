@@ -1,22 +1,6 @@
 package com.camtransfer.protocol
 
 object CameraVendorGalleryDiscoveryPolicy {
-    const val INITIAL_LARGE_GALLERY_HANDLE_LIMIT = 200
-    const val MAX_STANDARD_OBJECT_INFO_PROBE_COUNT = 300
-    private const val LARGE_GALLERY_THRESHOLD = 500
-
-    fun shouldIncludeStandardEnumeration(specifiedHandleCount: Int): Boolean =
-        specifiedHandleCount in 1..LARGE_GALLERY_THRESHOLD
-
-    fun shouldProbeStandardWhenNoExtendedStill(hasExtendedStill: Boolean): Boolean =
-        !hasExtendedStill
-
-    fun initialSpecifiedHandles(specifiedHandles: List<Int>): List<Int> {
-        val sorted = specifiedHandles.distinct().sortedDescending()
-        if (sorted.size <= LARGE_GALLERY_THRESHOLD) return sorted
-        return sorted.take(INITIAL_LARGE_GALLERY_HANDLE_LIMIT)
-    }
-
     fun initialPlaceholderHandles(specifiedHandles: List<Int>): List<Int> =
         specifiedHandles.distinct()
 
@@ -37,8 +21,9 @@ object CameraVendorGalleryDiscoveryPolicy {
         require(countsByDate.all { it.numberOfImages >= 0 }) {
             "date-group evidence contains a negative count"
         }
-        require(countsByDate.sumOf { it.numberOfImages } == expectedHandleCount) {
-            "date-group total=${countsByDate.sumOf { it.numberOfImages }} differs from D620 count=$expectedHandleCount"
+        val total = countsByDate.sumOf { it.numberOfImages.toLong() }
+        require(total == expectedHandleCount.toLong()) {
+            "date-group total=$total differs from D620 count=$expectedHandleCount"
         }
     }
 
@@ -59,7 +44,4 @@ object CameraVendorGalleryDiscoveryPolicy {
         }
         return result
     }
-
-    fun isLargeGallery(specifiedHandleCount: Int): Boolean =
-        specifiedHandleCount > LARGE_GALLERY_THRESHOLD
 }

@@ -10,7 +10,6 @@ import com.camtransfer.media.CameraPreviewPayloadValidator
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.service.DiagnosticLog
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.flow
 import java.io.OutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -38,22 +37,6 @@ class PtpCommands(
     private val diagnosticContext: Context? = null,
 ) {
 
-    suspend fun getStorageIDs(): List<Int> {
-        val data = connection.sendCommandGetData(PtpOpCode.GET_STORAGE_IDS)
-        return CameraVendorPtpDataParser.uint32Array(data)
-    }
-
-    suspend fun getObjectHandles(
-        storageId: Int,
-        formatCode: Int = 0,
-        parentHandle: Int = CameraVendorConst.ALL_HANDLES,
-    ): List<Int> {
-        val data = connection.sendCommandGetData(
-            PtpOpCode.GET_OBJECT_HANDLES, listOf(storageId, formatCode, parentHandle)
-        )
-        return CameraVendorPtpDataParser.uint32Array(data)
-    }
-
     suspend fun getObjectInfo(handle: Int): ObjectInfo {
         val data = connection.sendCommandGetData(PtpOpCode.GET_OBJECT_INFO, listOf(handle))
         return CameraVendorPtpDataParser.objectInfo(handle, data)
@@ -72,70 +55,6 @@ class PtpCommands(
             )
         }
         return info
-    }
-
-    suspend fun galleryObjectInfos(): List<ObjectInfo> {
-        val startedMs = SystemClock.elapsedRealtime()
-        // Catalog startup belongs to the runtime query. A verified zero is final.
-        val specifiedHandles = checkNotNull(connection.directory) { "Camera catalog has not been loaded" }.handles
-        if (specifiedHandles.isEmpty()) return emptyList()
-        resetCameraVendorCompressionMode()
-        diagnostic("Gallery discovery ${specifiedHandles.summaryLabel("specifiedHandles")}")
-        val initialHandles = CameraVendorGalleryDiscoveryPolicy.initialSpecifiedHandles(specifiedHandles)
-        if (initialHandles.size < specifiedHandles.size) {
-            diagnostic(
-                "Gallery discovery initialHandles=${initialHandles.size}/${specifiedHandles.size} " +
-                    "largeGallery=true",
-            )
-        }
-        val vendorStartedMs = SystemClock.elapsedRealtime()
-        val specifiedInfos = initialHandles.map { handle ->
-            runCatching { getObjectInfo(handle) }
-                .getOrElse { placeholderObjectInfo(handle) }
-        }
-        val forwardInfos = if (CameraVendorGalleryDiscoveryPolicy.isLargeGallery(specifiedHandles.size)) {
-            emptyList()
-        } else {
-            forwardObjectInfos(initialHandles, specifiedInfos)
-        }
-        val hiddenInfos = if (CameraVendorHiddenObjectProbePolicy.shouldProbeHiddenHandles(specifiedHandles)) {
-            hiddenObjectInfos(initialHandles, specifiedInfos)
-        } else {
-            emptyList()
-        }
-        val vendorInfos = mergeInfos(specifiedInfos + hiddenInfos + forwardInfos)
-        diagnostic(
-            "Gallery discovery vendorInfos=${vendorInfos.size} " +
-                "elapsedMs=${SystemClock.elapsedRealtime() - vendorStartedMs}",
-        )
-        val hasExtendedStill = vendorInfos.any { it.isHeif || it.isRaw }
-        val standardInfos = if (
-            CameraVendorGalleryDiscoveryPolicy.shouldIncludeStandardEnumeration(specifiedHandles.size) ||
-            CameraVendorGalleryDiscoveryPolicy.shouldProbeStandardWhenNoExtendedStill(hasExtendedStill)
-        ) {
-            val standardStartedMs = SystemClock.elapsedRealtime()
-            runCatching { standardObjectInfosCapped() }
-                .onSuccess {
-                    val elapsedMs = SystemClock.elapsedRealtime() - standardStartedMs
-                    Log.d(TAG, "Standard enumeration loaded count=${it.size} elapsedMs=$elapsedMs")
-                    diagnostic("Gallery discovery standardInfos=${it.size} elapsedMs=$elapsedMs hasExtendedStill=$hasExtendedStill")
-                }
-                .onFailure { Log.d(TAG, "Standard enumeration failed: ${it.message}") }
-                .getOrElse { emptyList() }
-        } else {
-            emptyList()
-        }
-        val useStandard = standardInfos.isNotEmpty() && (
-            standardInfos.any { it.isHeif || it.isRaw || it.isVideo } ||
-            standardInfos.size > vendorInfos.size
-        )
-        val merged = if (useStandard) {
-            mergeInfos(vendorInfos + standardInfos)
-        } else {
-            vendorInfos
-        }
-        diagnostic("Gallery discovery merged=${merged.size} elapsedMs=${SystemClock.elapsedRealtime() - startedMs}")
-        return merged
     }
 
     suspend fun getThumb(handle: Int): ByteArray =
@@ -230,29 +149,6 @@ class PtpCommands(
         throw IllegalStateException(
             "Thumbnail unavailable handle=$handle; partial object fallback is disabled by policy",
         )
-    }
-
-    private suspend fun readVendorExtensionThumbnail(handle: Int, startedMs: Long): ByteArray {
-        val vendorStartedMs = SystemClock.elapsedRealtime()
-        val data = connection.sendCommandGetData(
-            PtpOpCode.CAMERA_VENDOR_GET_EXTENSION_THUMB,
-            listOf(handle),
-            readTimeoutMs = CameraVendorThumbnailReadPolicy.VENDOR_EXTENSION_THUMB_TIMEOUT_MS,
-        )
-        val normalized = CameraVendorPtpDataParser.imageData(data)
-        if (!CameraVendorPtpDataParser.isLikelyImageData(normalized)) {
-            throw IllegalStateException(
-                "Vendor extension thumbnail is not image data: rawBytes=${data.size} " +
-                    "imageBytes=${normalized.size} head=${normalized.headHex()}",
-            )
-        }
-        val message = "Thumbnail vendorExtension handle=$handle rawBytes=${data.size} " +
-            "imageBytes=${normalized.size} head=${normalized.headHex()} " +
-            "elapsedMs=${SystemClock.elapsedRealtime() - vendorStartedMs} " +
-            "totalElapsedMs=${SystemClock.elapsedRealtime() - startedMs}"
-        Log.d(TAG, message)
-        diagnostic(message)
-        return normalized
     }
 
     suspend fun getPreviewImage(handle: Int): ByteArray {
@@ -417,11 +313,6 @@ class PtpCommands(
         }
     }
 
-    fun getObjectStream(handle: Int) = flow {
-        val info = getObjectInfo(handle)
-        emit(getObject(handle, info.compressedSize, objectInfo = info))
-    }
-
     private suspend fun setDeviceProperty(property: CameraVendorDevicePropertyValue): PtpOperationResponse =
         when (property.width) {
             CameraVendorDevicePropertyWidth.UINT16 -> connection.setDevicePropertyUInt16(property.code, property.value)
@@ -434,133 +325,6 @@ class PtpCommands(
             listOf(handle, offset, maxBytes),
             readTimeoutMs = CameraVendorReferenceApp.PARTIAL_FILE_READ_TIMEOUT_MS,
         )
-    }
-
-    private suspend fun resetCameraVendorCompressionMode() {
-        runCatching {
-            connection.setDevicePropertyUInt16(CameraVendorDevicePropCode.IMAGE_FORCE_COMPRESSION, 0)
-            connection.setDevicePropertyUInt16(CameraVendorDevicePropCode.IMAGE_COMPRESSION_REAL_INFO, 0)
-        }.onFailure {
-            Log.d(TAG, "Compression reset skipped: ${it.message}")
-        }
-    }
-
-    private suspend fun standardObjectInfosCapped(): List<ObjectInfo> {
-        val maxProbe = CameraVendorGalleryDiscoveryPolicy.MAX_STANDARD_OBJECT_INFO_PROBE_COUNT
-        val infos = mutableListOf<ObjectInfo>()
-        for (storageId in getStorageIDs()) {
-            val handles = getObjectHandles(storageId)
-            diagnostic("Standard enumeration storageId=0x${storageId.toString(16)} handles=${handles.size}")
-            for (handle in handles.take(maxProbe)) {
-                if (infos.size >= maxProbe) break
-                runCatching { getObjectInfo(handle) }
-                    .onSuccess { if (!it.isFolder) infos.add(it) }
-                    .onFailure { Log.d(TAG, "Standard ObjectInfo failed handle=$handle: ${it.message}") }
-            }
-        }
-        return infos.sortedByDescending { it.handle }
-    }
-
-    private suspend fun hiddenObjectInfos(
-        specifiedHandles: List<Int>,
-        currentInfos: List<ObjectInfo>,
-    ): List<ObjectInfo> {
-        val candidates = hiddenHandleCandidates(specifiedHandles)
-        val existing = currentInfos.map { it.handle }.toSet()
-        return candidates.filterNot { it in existing }.mapNotNull { handle ->
-            runCatching { getObjectInfo(handle) }
-                .onFailure { Log.d(TAG, "Hidden ObjectInfo failed handle=$handle: ${it.message}") }
-                .getOrNull()
-        }
-    }
-
-    suspend fun hiddenStillObjectInfos(knownHandles: List<Int>): List<ObjectInfo> {
-        val gapCandidates = CameraVendorHiddenObjectProbePolicy.backgroundHiddenHandleCandidates(knownHandles)
-        val forwardCandidates = CameraVendorHiddenObjectProbePolicy.forwardProbeCandidates(knownHandles)
-        val allCandidates = (gapCandidates + forwardCandidates).distinct()
-        if (allCandidates.isEmpty()) {
-            diagnostic("Gallery hidden metadata skipped because no candidates found")
-            return emptyList()
-        }
-        diagnostic("Gallery hidden metadata probing candidates=${allCandidates.size} gaps=${gapCandidates.size} forward=${forwardCandidates.size}")
-        val known = knownHandles.toSet()
-        var consecutiveForwardFailures = 0
-        val infos = mutableListOf<ObjectInfo>()
-        for (handle in allCandidates) {
-            if (handle in known) continue
-            val info = runCatching { getObjectInfo(handle) }
-                .onSuccess {
-                    consecutiveForwardFailures = 0
-                    if (it.isHeif || it.isRaw || it.isVideo) {
-                        diagnostic(
-                            "Gallery hidden metadata found handle=$handle " +
-                                "format=0x${it.format.toString(16)} label=${it.formatLabel} filename=${it.filename}",
-                        )
-                    }
-                }
-                .onFailure {
-                    consecutiveForwardFailures++
-                    Log.d(TAG, "Background hidden ObjectInfo failed handle=$handle: ${it.message}")
-                }
-                .getOrNull()
-            if (info != null && (info.isHeif || info.isRaw || info.isVideo)) {
-                infos.add(info)
-            }
-            // Stop forward probing after too many consecutive failures
-            if (handle in forwardCandidates.toSet() && consecutiveForwardFailures >= 8) {
-                diagnostic("Gallery hidden forward probe stopped after $consecutiveForwardFailures consecutive failures")
-                break
-            }
-        }
-        diagnostic("Gallery hidden metadata selected=${infos.size}")
-        return mergeInfos(infos)
-    }
-
-    private suspend fun forwardObjectInfos(
-        specifiedHandles: List<Int>,
-        currentInfos: List<ObjectInfo>,
-    ): List<ObjectInfo> {
-        val maxHandle = specifiedHandles.maxOrNull() ?: return emptyList()
-        val existing = currentInfos.map { it.handle }.toMutableSet()
-        val infos = mutableListOf<ObjectInfo>()
-        var consecutiveFailures = 0
-        for (handle in (maxHandle + 1)..(maxHandle + 120)) {
-            if (handle in existing) continue
-            val info = runCatching { getObjectInfo(handle) }.getOrNull()
-            if (info != null) {
-                infos.add(info)
-                existing.add(handle)
-                consecutiveFailures = 0
-            } else {
-                consecutiveFailures += 1
-                val limit = if (infos.isEmpty()) 8 else 3
-                if (consecutiveFailures >= limit) break
-            }
-        }
-        return infos
-    }
-
-    private fun hiddenHandleCandidates(handles: List<Int>): List<Int> {
-        val unique = handles.toSet()
-        val min = unique.minOrNull() ?: return emptyList()
-        val max = unique.maxOrNull() ?: return emptyList()
-        if (max < min || max - min > CameraVendorHiddenObjectProbePolicy.MAX_HANDLE_RANGE) return emptyList()
-
-        val candidates = linkedSetOf<Int>()
-        for (handle in handles) {
-            if (handle > 0 && handle - 1 !in unique) candidates.add(handle - 1)
-            if (handle < Int.MAX_VALUE && handle + 1 !in unique) candidates.add(handle + 1)
-        }
-        val sorted = unique.sorted()
-        for (i in 0 until sorted.lastIndex) {
-            val lower = sorted[i]
-            val upper = sorted[i + 1]
-            val gapSize = upper - lower - 1
-            if (gapSize in 1..8) {
-                for (candidate in (lower + 1) until upper) candidates.add(candidate)
-            }
-        }
-        return candidates.toList()
     }
 
     private suspend fun readObjectByPartialObjectsToStream(
@@ -599,14 +363,6 @@ class PtpCommands(
         return offset
     }
 
-    private fun mergeInfos(infos: List<ObjectInfo>): List<ObjectInfo> =
-        infos.associateBy { it.handle }.values.sortedByDescending { it.handle }
-
-    private fun List<Int>.summaryLabel(name: String): String {
-        if (isEmpty()) return "$name=0"
-        return "$name=$size min=${minOrNull()} max=${maxOrNull()}"
-    }
-
     private fun flatten(chunks: List<ByteArray>): ByteArray {
         val total = chunks.sumOf { it.size }
         val out = ByteArray(total)
@@ -617,30 +373,6 @@ class PtpCommands(
         }
         return out
     }
-
-    private fun hasJpegEndMarker(previousLastByte: Byte?, chunk: ByteArray): Boolean {
-        if (chunk.isEmpty()) return false
-        if (previousLastByte == 0xFF.toByte() && chunk.first() == 0xD9.toByte()) return true
-        return chunk.size >= 2 &&
-            chunk[chunk.size - 2] == 0xFF.toByte() &&
-            chunk[chunk.size - 1] == 0xD9.toByte()
-    }
-
-    private fun placeholderObjectInfo(handle: Int): ObjectInfo = ObjectInfo(
-        handle = handle,
-        storageId = 0,
-        format = PtpObjectFormat.UNDEFINED,
-        compressedSize = 0,
-        thumbFormat = 0,
-        thumbCompressedSize = 0,
-        thumbPixWidth = 0,
-        thumbPixHeight = 0,
-        imagePixWidth = 0,
-        imagePixHeight = 0,
-        parentObject = 0,
-        filename = "0x%08X".format(handle),
-        captureDate = "",
-    )
 
     private fun ByteArray.headHex(byteCount: Int = 16): String {
         return take(byteCount).joinToString("") { "%02x".format(it) }
