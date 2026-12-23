@@ -223,6 +223,15 @@ class GalleryUiPolicyTest {
     }
 
     @Test
+    fun unknownStorageCannotAppearAsCardZeroAndStorageIsNotASlotNumber() {
+        val photo = file(1, PtpObjectFormat.JPEG, "20260529T081500", parentObject = 0)
+        val unknown = photo.copy(info = photo.info.copy(storageId = 0))
+        val stats = GalleryFilterStatsPolicy.stats(listOf(unknown, photo))
+        assertEquals(2, stats.totalCount)
+        assertEquals(listOf("存储 0x00000001"), stats.folderCounts.map { it.label })
+    }
+
+    @Test
     fun filterStatsCountFoldersAndFormatsFromCurrentFileSet() {
         val files = listOf(
             file(1, PtpObjectFormat.JPEG, "20260529T081500", parentObject = 100),
