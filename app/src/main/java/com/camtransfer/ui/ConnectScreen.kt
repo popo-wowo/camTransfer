@@ -63,6 +63,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.camtransfer.service.CameraForgetPairingResult
+import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.service.CameraConnectionAction
 import com.camtransfer.service.CameraConnectionIssue
 import com.camtransfer.service.CameraConnectionPhase
@@ -92,6 +94,33 @@ fun ConnectScreen(
     val selectedCameraId by viewModel.selectedCameraId.collectAsState()
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val forgetResult by viewModel.forgetPairingResult.collectAsState()
+    val feedback = when (forgetResult) {
+        CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED -> "已移除本地记录。请在系统蓝牙设置中核对目标相机的配对状态。"
+        CameraForgetPairingResult.STALE_TARGET -> "相机选择或配对记录已更新，请重新选择相机。"
+        CameraForgetPairingResult.SESSION_BUSY -> "请先断开当前连接或取消配对，再忘记相机。"
+        CameraForgetPairingResult.UNCONFIRMED -> "无法确认删除结果，请核对已保存的相机。"
+        else -> null
+    }
+    if (feedback != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissForgetPairingResult,
+            text = { Text(feedback) },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (forgetResult == CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED) {
+                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    }
+                    viewModel.dismissForgetPairingResult()
+                }) { Text(if (forgetResult == CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED) "系统蓝牙设置" else "知道了") }
+            },
+            dismissButton = {
+                if (forgetResult == CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED) {
+                    TextButton(onClick = viewModel::dismissForgetPairingResult) { Text("关闭") }
+                }
+            },
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -126,6 +155,7 @@ fun ConnectScreen(
                     activeStep = activeStep,
                     showLiveGuidance = showLiveGuidance,
                     onRename = viewModel::renamePairedCamera,
+                    prepareRemoval = viewModel::prepareForgetPairing,
                     onRemove = viewModel::forgetPairing,
                 )
                 QuickDownloadEntryPanel(
@@ -308,7 +338,7 @@ internal object ConnectionFailureActionPolicy {
             CameraConnectionAction.RetryConnection -> "重新检测并连接"
             CameraConnectionAction.ExportDiagnosticLog -> "诊断日志"
             CameraConnectionAction.RestartPairing -> "重新配对"
-            CameraConnectionAction.ResetConnection -> "重置连接"
+            CameraConnectionAction.OpenSystemBluetoothSettings -> "系统蓝牙设置"
             else -> "重试"
         }
 }
@@ -316,14 +346,12 @@ internal object ConnectionFailureActionPolicy {
 internal object ConnectionPairedPrimaryActionPolicy {
     fun primaryAction(issue: CameraConnectionIssue?): CameraConnectionAction =
         when {
-            issue?.primaryAction == CameraConnectionAction.ResetConnection -> CameraConnectionAction.ResetConnection
             issue?.phase == CameraConnectionPhase.ENTER_GALLERY -> CameraConnectionAction.RetryStep
             else -> CameraConnectionAction.EnterGallery
         }
 
     fun primaryLabel(issue: CameraConnectionIssue?): String =
         when (primaryAction(issue)) {
-            CameraConnectionAction.ResetConnection -> "重置连接"
             CameraConnectionAction.RetryStep -> "重试"
             else -> "进入相机相册"
         }
@@ -524,7 +552,8 @@ private fun CameraConnectionOverviewPanel(
     activeStep: CameraConnectionStep?,
     showLiveGuidance: Boolean,
     onRename: (String, String) -> Unit,
-    onRemove: () -> Unit,
+    prepareRemoval: (String) -> CameraRuntimeCommand.ForgetPairing?,
+    onRemove: (CameraRuntimeCommand.ForgetPairing) -> Unit,
 ) {
     val content = ConnectionCameraIdentityPolicy.content(
         camera = camera,
@@ -534,6 +563,7 @@ private fun CameraConnectionOverviewPanel(
         issue = issue,
         activeStep = activeStep,
     )
+    var pendingRemoval by remember(camera.cameraId) { mutableStateOf<CameraRuntimeCommand.ForgetPairing?>(null) }
     var editing by remember(camera.cameraId) { mutableStateOf(false) }
     var menuExpanded by remember(camera.cameraId) { mutableStateOf(false) }
     var draftName by remember(camera.cameraId, content.displayName) { mutableStateOf(content.displayName) }
@@ -612,7 +642,7 @@ private fun CameraConnectionOverviewPanel(
                     },
                     onRemove = {
                         menuExpanded = false
-                        onRemove()
+                        pendingRemoval = prepareRemoval(camera.cameraId)
                     },
                 )
             }
@@ -676,6 +706,20 @@ private fun CameraConnectionOverviewPanel(
         }
     }
 
+    pendingRemoval?.let { command ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            title = { Text("忘记“${content.displayName}”？") },
+            text = { Text("将删除这台相机在 App 中的配对记录，并尝试解除对应的系统蓝牙配对。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRemoval = null
+                    onRemove(command)
+                }) { Text("忘记相机") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("取消") } },
+        )
+    }
     if (editing) {
         AlertDialog(
             onDismissRequest = { editing = false },
@@ -1015,7 +1059,6 @@ private fun connectionActionLabel(action: CameraConnectionAction): String =
         CameraConnectionAction.RetryStep -> "重试当前步骤"
         CameraConnectionAction.RetryConnection -> "重新检测并连接"
         CameraConnectionAction.RestartPairing -> "重新配对"
-        CameraConnectionAction.ResetConnection -> "重置连接"
         CameraConnectionAction.EnterGallery -> "进入相册"
         CameraConnectionAction.ConfirmCameraPairingMode -> "我已准备好，开始搜索"
         CameraConnectionAction.ConfirmCameraReady -> "我已在相机上确认，继续"
@@ -1577,8 +1620,7 @@ private fun ConnectionActions(
                             CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
                             CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
                             CameraConnectionAction.ExportDiagnosticLog -> onShareDiagnosticLog()
-                            CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
-                            CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
+                            CameraConnectionAction.RestartPairing -> viewModel.connect()
                             CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
                             CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
                             CameraConnectionAction.OpenSystemBluetoothSettings -> {
@@ -1608,10 +1650,16 @@ private fun ConnectionActions(
                 if (showPairedPrimaryAction) {
                     if (issue?.phase == CameraConnectionPhase.PAIR_CAMERA) {
                         PrimaryAction(
-                            label = "继续处理配对问题",
+                            label = ConnectionFailureActionPolicy.primaryLabel(issue),
                             containerColor = CamTransferColors.Ink,
                             contentColor = CamTransferColors.Card,
-                            onClick = { viewModel.retryCurrentIssue() },
+                            onClick = {
+                                if (issue.primaryAction == CameraConnectionAction.OpenSystemBluetoothSettings) {
+                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                } else {
+                                    viewModel.retryCurrentIssue()
+                                }
+                            },
                         )
                     } else {
                         val action = ConnectionPairedPrimaryActionPolicy.primaryAction(issue)
@@ -1621,13 +1669,12 @@ private fun ConnectionActions(
                             contentColor = CamTransferColors.Card,
                             onClick = {
                                 when (action) {
-                                    CameraConnectionAction.ResetConnection -> viewModel.resetConnectionForFreshPairing()
                                     CameraConnectionAction.RetryStep -> viewModel.retryCurrentIssue()
                                     CameraConnectionAction.RetryConnection -> viewModel.retryConnection()
                                     CameraConnectionAction.EnterGallery -> viewModel.enterCameraAlbum()
                                     CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()
                                     CameraConnectionAction.ConfirmCameraReady -> viewModel.confirmCameraPairingSucceeded()
-                                    CameraConnectionAction.RestartPairing -> viewModel.forgetPairing()
+                                    CameraConnectionAction.RestartPairing -> viewModel.connect()
                                     CameraConnectionAction.OpenSystemBluetoothSettings -> {
                                         context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
                                     }

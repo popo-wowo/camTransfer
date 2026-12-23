@@ -9,16 +9,16 @@ enum class CameraConnectionRetryTarget {
     PairingScan,
     PairingModeConfirmation,
     GalleryEntryWithBle,
-    ResetConnection,
+    SystemBluetoothSettings,
 }
 
 internal object CameraConnectionRetryPolicy {
     fun targetForStep(step: CameraConnectionStep?): CameraConnectionRetryTarget = when (step) {
         CameraConnectionStep.PairingConfirmation -> CameraConnectionRetryTarget.PairingConfirmation
         CameraConnectionStep.JoinCameraWifi -> CameraConnectionRetryTarget.WifiHandoffWithoutBle
-        CameraConnectionStep.ConnectPtp,
+        CameraConnectionStep.ConnectPtp -> CameraConnectionRetryTarget.GalleryEntryWithBle
         CameraConnectionStep.RegistrationConsistencyCheck,
-        -> CameraConnectionRetryTarget.ResetConnection
+        -> CameraConnectionRetryTarget.SystemBluetoothSettings
         CameraConnectionStep.StaleBondCheck,
         CameraConnectionStep.BleScan,
         CameraConnectionStep.BleHandshake,

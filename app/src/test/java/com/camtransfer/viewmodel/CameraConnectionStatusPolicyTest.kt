@@ -58,10 +58,10 @@ class CameraConnectionStatusPolicyTest {
     }
 
     @Test
-    fun ptpFailureRequiresFreshRegistrationReset() {
+    fun ptpFailureRetriesGalleryEntry() {
         val target = CameraConnectionRetryPolicy.targetForStep(CameraConnectionStep.ConnectPtp)
 
-        assertEquals(CameraConnectionRetryTarget.ResetConnection, target)
+        assertEquals(CameraConnectionRetryTarget.GalleryEntryWithBle, target)
     }
 
     @Test

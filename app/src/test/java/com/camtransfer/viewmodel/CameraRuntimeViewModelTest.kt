@@ -229,7 +229,7 @@ class CameraRuntimeViewModelTest {
         assertEquals(com.camtransfer.service.CameraConnectionFailure.WifiJoinTimeout, wifi.connectionIssue?.failure)
         assertEquals(com.camtransfer.service.CameraConnectionAction.RetryConnection, wifi.connectionIssue?.primaryAction)
         assertEquals(com.camtransfer.service.CameraConnectionFailure.PtpNotReady, ptp.connectionIssue?.failure)
-        assertEquals(com.camtransfer.service.CameraConnectionAction.ResetConnection, ptp.connectionIssue?.primaryAction)
+        assertEquals(com.camtransfer.service.CameraConnectionAction.RetryConnection, ptp.connectionIssue?.primaryAction)
     }
 
     @Test
@@ -269,7 +269,7 @@ class CameraRuntimeViewModelTest {
             CameraConnectionFailureKind.TIMEOUT to com.camtransfer.service.CameraConnectionAction.RetryConnection,
             CameraConnectionFailureKind.TRANSFER_AUTHORIZATION_MISSING to com.camtransfer.service.CameraConnectionAction.ConfirmCameraReady,
             CameraConnectionFailureKind.CANCELLED to com.camtransfer.service.CameraConnectionAction.RetryStep,
-            CameraConnectionFailureKind.STALE_GENERATION to com.camtransfer.service.CameraConnectionAction.ResetConnection,
+            CameraConnectionFailureKind.STALE_GENERATION to com.camtransfer.service.CameraConnectionAction.RetryConnection,
         )
 
         expected.forEach { (kind, action) ->
@@ -446,7 +446,7 @@ class CameraRuntimeViewModelTest {
         assertFalse(connectScreen.contains("CameraConnectionAction.ConfirmWifiJoined"))
         assertTrue(connectScreen.contains("CameraConnectionAction.ConfirmCameraPairingMode -> viewModel.connect()"))
         assertFalse(viewModel.contains("runConnectAndLoadGallery(CameraRuntimeCommand.ConfirmPairingAndConnect"))
-        assertTrue(viewModel.contains("client.send(\n                CameraRuntimeCommand.ResetPairing"))
+        assertFalse(viewModel.contains("CameraRuntimeCommand.ResetPairing"))
         assertFalse(viewModel.contains("pairingStore.clear()"))
         assertFalse(viewModel.contains("pairingStore::remove"))
     }

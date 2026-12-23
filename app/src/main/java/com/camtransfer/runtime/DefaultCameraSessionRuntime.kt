@@ -1,5 +1,6 @@
 package com.camtransfer.runtime
 
+import com.camtransfer.service.CameraForgetPairingResult
 import com.camtransfer.catalog.CameraCatalogRuntime
 import com.camtransfer.catalog.CameraGallerySnapshot
 import com.camtransfer.catalog.CatalogCandidateKind
@@ -183,7 +184,8 @@ class DefaultCameraSessionRuntime(
     },
     private val cancelPairing: () -> Unit = {},
     private val connectionPreflight: suspend (String) -> Unit = {},
-    private val resetPairingAction: suspend () -> Unit = {},
+    private val forgetPairingAction: suspend (String, Long) -> CameraForgetPairingResult =
+        { _, _ -> error("pairing store unavailable") },
     private val catalogRuntime: CameraCatalogRuntime = CameraCatalogRuntime(telemetry = telemetry),
     private val downloadRuntime: CameraDownloadRuntime = CameraDownloadRuntime(journal, telemetry = telemetry),
     private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal, telemetry = telemetry),
@@ -877,7 +879,7 @@ class DefaultCameraSessionRuntime(
         }
         is CameraRuntimeCommand.Connect -> runConnectionAttempt { connect(command) }
         is CameraRuntimeCommand.Disconnect -> disconnect(command)
-        CameraRuntimeCommand.ResetPairing -> resetPairing()
+        is CameraRuntimeCommand.ForgetPairing -> forgetPairing(command)
         is CameraRuntimeCommand.LoadGallery -> loadGallery(command)
         is CameraRuntimeCommand.StartManualDownload -> startManualDownload(command)
         is CameraRuntimeCommand.StartQuickDownload -> startQuickDownload(command)
@@ -1629,18 +1631,16 @@ class DefaultCameraSessionRuntime(
         _navigationEffect.value = navigationEffects.publish(destination)
     }
 
-    private suspend fun resetPairing(): String {
-        requestConnectionCancellation()
-        wifiTransportBinding.set(null)
-        cancelMetadataExpansion()
-        val current = mutation.currentSession()?.identity
-        if (current != null) {
-            publish(CameraRuntimeEvent.Disconnecting(current))
-            mutation.disconnect("reset-pairing")
+    private suspend fun forgetPairing(command: CameraRuntimeCommand.ForgetPairing): String {
+        // An active session or pending pairing owns its transport until explicit disconnect.
+        if (mutation.currentSession() != null || snapshot.value.pairing != CameraPairingState.IDLE) {
+            return CameraForgetPairingResult.SESSION_BUSY.name
         }
-        resetPairingAction.invoke()
-        publish(CameraRuntimeEvent.PairingCleared)
-        return "pairing-reset"
+        val result = forgetPairingAction(command.cameraID, command.selectionRevision)
+        if (result == CameraForgetPairingResult.FORGOTTEN || result == CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED) {
+            publish(CameraRuntimeEvent.PairingCleared)
+        }
+        return result.name
     }
 
     private suspend fun prepareForNewConnection(reason: String) {

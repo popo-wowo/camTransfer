@@ -133,16 +133,16 @@ class CameraConnectionFlowTest {
     }
 
     @Test
-    fun ptpTimeoutOffersConnectionResetForFreshPairing() {
+    fun ptpTimeoutOffersNonDestructiveReconnect() {
         val issue = CameraConnectionIssue.ptpNotReady()
 
         assertEquals(CameraConnectionPhase.ENTER_GALLERY, issue.phase)
         assertEquals(CameraConnectionStep.ConnectPtp, issue.step)
-        assertEquals(CameraConnectionAction.ResetConnection, issue.primaryAction)
-        assertTrue(issue.allowedActions.contains(CameraConnectionAction.ResetConnection))
+        assertEquals(CameraConnectionAction.RetryConnection, issue.primaryAction)
+        assertTrue(issue.allowedActions.contains(CameraConnectionAction.RetryConnection))
         assertTrue(issue.allowedActions.contains(CameraConnectionAction.ExportDiagnosticLog))
         assertTrue(issue.detail.contains("原厂 App"))
-        assertTrue(issue.detail.contains("重置连接"))
+        assertTrue(issue.detail.contains("重新连接"))
     }
 
     @Test
@@ -180,7 +180,7 @@ class CameraConnectionFlowTest {
     }
 
     @Test
-    fun rememberedBleIdentityMismatchRequiresConnectionReset() {
+    fun rememberedBleIdentityMismatchOffersSystemBluetoothSettings() {
         val issue = CameraConnectionIssueClassifier.fromThrowable(
             step = CameraConnectionStep.ReconnectPairedBle,
             throwable = IllegalStateException("已连接的相机不是当前选中的已配对相机，请重新配对后再进入相册"),
@@ -188,8 +188,8 @@ class CameraConnectionFlowTest {
 
         assertEquals(CameraConnectionFailure.PairingRegistrationOutOfSync, issue.failure)
         assertEquals(CameraConnectionStep.RegistrationConsistencyCheck, issue.step)
-        assertEquals(CameraConnectionAction.ResetConnection, issue.primaryAction)
-        assertTrue(issue.detail.contains("重置连接"))
+        assertEquals(CameraConnectionAction.OpenSystemBluetoothSettings, issue.primaryAction)
+        assertTrue(issue.detail.contains("核对系统蓝牙"))
     }
 
     @Test

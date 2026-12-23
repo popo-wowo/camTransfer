@@ -1,6 +1,19 @@
 package com.camtransfer.service
 
+enum class CameraForgetPairingResult { FORGOTTEN, SYSTEM_SETTINGS_REQUIRED, STALE_TARGET, SESSION_BUSY, UNCONFIRMED }
+
 object CameraVendorPairingForgetPolicy {
+    internal fun ownedAddress(
+        target: CameraVendorPairedCameraRecord,
+        records: List<CameraVendorPairedCameraRecord>,
+    ): String? {
+        val address = target.bluetoothAddress?.let(::normalizeBluetoothAddress) ?: return null
+        if (!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address)) return null
+        return address.takeIf {
+            records.count { it.bluetoothAddress?.let(::normalizeBluetoothAddress) == address } == 1
+        }
+    }
+
     fun canUseSystemBondAsRememberedPairing(
         bluetoothAddress: String,
         deletedBluetoothAddresses: Set<String>,

@@ -75,7 +75,7 @@ class CameraRuntimeService : LifecycleService() {
                 val issue = cameraService.registrationConsistencyIssue(cameraID)
                 if (issue != null) throw com.camtransfer.service.CameraPairingIssueException(issue)
             },
-            resetPairingAction = cameraService::resetConnectionForFreshPairing,
+            forgetPairingAction = cameraService::forgetPairing,
         )
         cameraService.setTransportBindingListener(runtime::bindWifiTransport)
         cameraService.setTransportLossListener(runtime::notifyTransportLost)

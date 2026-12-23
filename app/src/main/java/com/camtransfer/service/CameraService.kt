@@ -5,7 +5,6 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
 import com.camtransfer.ble.CameraVendorBleHandshake
 import com.camtransfer.ble.CameraVendorBleScanner
 import com.camtransfer.ble.CameraVendorBleSessionReusePolicy
@@ -122,13 +121,6 @@ class CameraService(private val context: Context) {
             }
         }
         return issue
-    }
-
-    private fun systemBluetoothBonds(): List<CameraVendorSystemBluetoothBond> {
-        return when (val read = systemBluetoothBondRead()) {
-            is CameraBluetoothRead.Available -> read.value
-            is CameraBluetoothRead.Unavailable -> emptyList()
-        }
     }
 
     private fun systemBluetoothBondRead(): CameraBluetoothRead<List<CameraVendorSystemBluetoothBond>> =
@@ -322,35 +314,6 @@ class CameraService(private val context: Context) {
         return record
     }
 
-    private fun rememberedBluetoothAddressCandidates(
-        remembered: CameraVendorPairedCameraRecord,
-    ): List<String> {
-        val systemBonds = when (val read = CameraBluetoothPermissionPolicy.readableBondedDevices(context)) {
-            is CameraBluetoothRead.Available -> read.value.map { bonded ->
-                CameraVendorBleEndpointPolicy.SystemBond(
-                    name = bonded.snapshot.name.orEmpty(),
-                    address = bonded.snapshot.address.orEmpty(),
-                    type = bonded.snapshot.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN,
-                )
-            }
-            is CameraBluetoothRead.Unavailable -> {
-                DiagnosticLog.append(
-                    context,
-                    TAG,
-                    "Skipped system BLE endpoint candidates: bluetoothRead=${read.reason}",
-                )
-                emptyList()
-            }
-        }
-        val candidates = CameraVendorBleEndpointPolicy.identityVerifiedCandidates(
-            remembered = remembered,
-            systemBonds = systemBonds,
-        )
-        Log.d(TAG, "Remembered BLE endpoint candidates count=${candidates.size}")
-        DiagnosticLog.append(context, TAG, "Remembered BLE address candidates count=${candidates.size}")
-        return candidates.map { it.address }
-    }
-
     fun preferCompressedDownloads(): Boolean =
         if (transferPrefs.contains(TRANSFER_COMPRESSION_KEY)) {
             transferPrefs.getBoolean(
@@ -373,38 +336,23 @@ class CameraService(private val context: Context) {
         )
     }
 
-    private suspend fun disconnect() {
-        DiagnosticLog.append(context, TAG, "Disconnecting services")
-        connection.disconnect()
-        wifiConnector.disconnect()
-        handshake?.disconnect()
-        clearHandshake()
-    }
-
-    suspend fun forgetPairing() {
-        resetConnectionForFreshPairing()
-    }
-
-    suspend fun resetConnectionForFreshPairing() {
-        DiagnosticLog.append(context, TAG, "Reset connection for fresh pairing")
-        val remembered = rememberedPairing()
-        val bluetoothAddresses = remembered
-            ?.let {
-                (listOfNotNull(it.bluetoothAddress) + rememberedBluetoothAddressCandidates(it))
-                    .filter { address -> address.isNotBlank() }
-                    .distinct()
+    internal suspend fun forgetPairing(cameraId: String, expectedRevision: Long): CameraForgetPairingResult {
+        val removed = pairingStore.remove(cameraId, expectedRevision) ?: return CameraForgetPairingResult.STALE_TARGET
+        val address = removed.ownedBluetoothAddress
+        val result = if (address == null) {
+            CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED
+        } else {
+            if (handshake?.bluetoothAddress()?.let(CameraVendorPairingForgetPolicy::normalizeBluetoothAddress) == address) {
+                cancelPairingForRuntime()
             }
-            .orEmpty() + CameraVendorPairingRegistrationPolicy.systemCameraBondAddresses(systemBluetoothBonds())
-        disconnect()
-        val cleanupAddresses = bluetoothAddresses.distinct()
-        pairingStore.rememberDeletedBluetoothAddresses(cleanupAddresses)
-        val remainingSystemBondAddresses = removeSystemBluetoothBonds(cleanupAddresses)
-        if (remainingSystemBondAddresses.isNotEmpty()) {
-            DiagnosticLog.append(context, TAG, "System BLE bonds still present after removal wait: $remainingSystemBondAddresses")
+            if (removeSystemBluetoothBonds(listOf(address)).isEmpty()) CameraForgetPairingResult.FORGOTTEN
+            else CameraForgetPairingResult.SYSTEM_SETTINGS_REQUIRED
         }
-        pairingStore.clear()
-        CameraVendorTerminalIdentityStore(context).clearRegisteredTerminalName()
-        DiagnosticLog.append(context, TAG, "Cleared pairing store and registered terminal name for fresh pairing")
+        if (removed.lastRecord && result == CameraForgetPairingResult.FORGOTTEN && pairingStore.loadAll().isEmpty()) {
+            CameraVendorTerminalIdentityStore(context).clearRegisteredTerminalName()
+        }
+        DiagnosticLog.append(context, TAG, "Local pairing removed cameraDiagnosticID=${cameraDiagnosticID(cameraId)} result=$result")
+        return result
     }
 
     @SuppressLint("MissingPermission")
@@ -413,8 +361,8 @@ class CameraService(private val context: Context) {
             .map(CameraVendorPairingForgetPolicy::normalizeBluetoothAddress)
             .toSet()
         if (normalizedAddresses.isEmpty()) return emptyList()
-        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) {
-            DiagnosticLog.append(context, TAG, "Skipped system BLE bond removal: missing BLUETOOTH_CONNECT")
+        if (!systemBluetoothReady()) {
+            DiagnosticLog.append(context, TAG, "Skipped system BLE bond removal: adapter or permission unavailable")
             return normalizedAddresses.toList()
         }
 
@@ -457,7 +405,18 @@ class CameraService(private val context: Context) {
         return remaining
     }
 
+    @SuppressLint("MissingPermission")
+    private fun systemBluetoothReady(): Boolean {
+        if (!CameraBluetoothPermissionPolicy.canReadSystemBonds(context)) return false
+        return try {
+            context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     private fun remainingSystemBondAddresses(normalizedAddresses: Set<String>): List<String> {
+        if (!systemBluetoothReady()) return normalizedAddresses.toList()
         val systemBonds = when (val read = systemBluetoothBondRead()) {
             is CameraBluetoothRead.Available -> read.value
             is CameraBluetoothRead.Unavailable -> return normalizedAddresses.toList()
