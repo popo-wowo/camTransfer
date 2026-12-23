@@ -38,6 +38,7 @@ import com.camtransfer.persistence.DownloadBatchJournalRecord
 import com.camtransfer.persistence.RuntimeCommandAdmission
 import com.camtransfer.persistence.RuntimeJournal
 import com.camtransfer.persistence.RuntimeRecoveryJournalRecord
+import com.camtransfer.persistence.DownloadItemJournalState
 import com.camtransfer.quickdownload.QuickDownloadUseCase
 import com.camtransfer.runtime.connection.CameraConnectionBarrier
 import com.camtransfer.runtime.connection.CameraConnectionFailure
@@ -250,6 +251,7 @@ class DefaultCameraSessionRuntime(
             val completed: CompletableDeferred<Unit>,
         ) : Message
         data class LocalRecoveryFinished(
+            val attemptID: UUID,
             val batchID: UUID,
             val result: LocalDownloadReconcileResult?,
             val error: Throwable?,
@@ -348,6 +350,7 @@ class DefaultCameraSessionRuntime(
         .stateIn(scope, SharingStarted.Eagerly, CameraGalleryPresentation.empty())
     private var activeDownloadJob: Job? = null
     private var localRecoveryJob: Job? = null
+    private var localRecoveryAttemptID: UUID? = null
     private var appForeground = false
     private var activeDownloadBatchID: UUID? = null
     private var galleryAccess: CameraMediaAccess<GalleryMediaGateway>? = null
@@ -376,10 +379,10 @@ class DefaultCameraSessionRuntime(
     }
 
     override suspend fun send(envelope: CameraRuntimeCommandEnvelope): CameraRuntimeCommandResult {
-        val result = CompletableDeferred<CameraRuntimeCommandResult>()
+        val result = CompletableDeferred<CameraRuntimeCommandResult>(scope.coroutineContext[Job])
         mailbox.send(Message.Submission(envelope, result))
         val completed = result.await()
-        val fence = CompletableDeferred<Unit>()
+        val fence = CompletableDeferred<Unit>(scope.coroutineContext[Job])
         eventMailbox.send(EventMessage.Fence(fence))
         fence.await()
         return completed
@@ -416,7 +419,7 @@ class DefaultCameraSessionRuntime(
     }
 
     override suspend fun notifyTransportLost(loss: CameraMediaTransportLoss) {
-        val published = CompletableDeferred<Unit>()
+        val published = CompletableDeferred<Unit>(scope.coroutineContext[Job])
         mailbox.send(
             Message.TransportLost(
                 identity = loss.identity,
@@ -438,7 +441,7 @@ class DefaultCameraSessionRuntime(
     }
 
     override suspend fun setAppForeground(isForeground: Boolean) {
-        val completed = CompletableDeferred<Unit>()
+        val completed = CompletableDeferred<Unit>(scope.coroutineContext[Job])
         mailbox.send(Message.AppForegroundChanged(isForeground, completed))
         completed.await()
     }
@@ -491,7 +494,7 @@ class DefaultCameraSessionRuntime(
     }
 
     override suspend fun acknowledgeNavigationEffect(effectID: Long) {
-        val completed = CompletableDeferred<Unit>()
+        val completed = CompletableDeferred<Unit>(scope.coroutineContext[Job])
         mailbox.send(Message.AcknowledgeNavigation(effectID, completed))
         completed.await()
     }
@@ -515,9 +518,12 @@ class DefaultCameraSessionRuntime(
     override fun close() {
         requestConnectionCancellation()
         localRecoveryJob?.cancel()
-        mailbox.close()
-        eventMailbox.close()
-        scope.cancel()
+        // A terminal download may be publishing while Android destroys the service.
+        // Discard queued work and propagate cancellation to both senders and waiters.
+        val stopped = CancellationException("Camera runtime closed")
+        scope.cancel(stopped)
+        mailbox.cancel(stopped)
+        eventMailbox.cancel(stopped)
     }
 
     private suspend fun handle(message: Message) {
@@ -530,7 +536,9 @@ class DefaultCameraSessionRuntime(
             }
             is Message.DownloadTerminal -> finishDownload(message)
             is Message.RecoveryOfferFound -> {
-                if (_snapshot.value.recovery == CameraRecoveryState.None) {
+                if (activeDownloadBatchID == null && _snapshot.value.recovery == CameraRecoveryState.None &&
+                    journal.findRecoverableBatch()?.batchID == message.batchID
+                ) {
                     publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(message.batchID)))
                 }
             }
@@ -553,6 +561,7 @@ class DefaultCameraSessionRuntime(
         appForeground = isForeground
         if (!isForeground) {
             val batchID = (snapshot.value.recovery as? CameraRecoveryState.LocalCommitRecovering)?.batchID
+            localRecoveryAttemptID = null
             localRecoveryJob?.cancelAndJoin()
             localRecoveryJob = null
             if (batchID != null) {
@@ -566,14 +575,17 @@ class DefaultCameraSessionRuntime(
             }
             return
         }
-        if (localRecoveryJob != null) return
+        if (localRecoveryJob != null || activeDownloadBatchID != null || activeDownloadJob != null) return
         val batch = journal.findRecoverableBatch() ?: return
+        val attemptID = UUID.randomUUID()
+        localRecoveryAttemptID = attemptID
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.LocalCommitRecovering(batch.batchID)))
         publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batch.batchID)))
         localRecoveryJob = scope.launch {
             val outcome = runCatching { downloadRuntime.reconcileLocal(batch.batchID, sink) }
             mailbox.send(
                 Message.LocalRecoveryFinished(
+                    attemptID,
                     batch.batchID,
                     outcome.getOrNull(),
                     outcome.exceptionOrNull(),
@@ -583,6 +595,8 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun finishLocalRecovery(message: Message.LocalRecoveryFinished) {
+        if (localRecoveryAttemptID != message.attemptID) return
+        localRecoveryAttemptID = null
         localRecoveryJob = null
         if (!appForeground) return
         when (message.result) {
@@ -592,7 +606,9 @@ class DefaultCameraSessionRuntime(
             }
             LocalDownloadReconcileResult.CameraTransferRequired -> {
                 publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Paused(message.batchID)))
-                publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.CameraTransferRequired(message.batchID)))
+                val missing = journal.downloadItems(message.batchID).filter { it.state != DownloadItemJournalState.COMPLETED }
+                val identified = missing.isNotEmpty() && missing.all { !it.stableMediaKey.isNullOrBlank() }
+                publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.CameraTransferRequired(message.batchID, identified)))
             }
             LocalDownloadReconcileResult.NoWork -> {
                 publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
@@ -859,7 +875,9 @@ class DefaultCameraSessionRuntime(
                         publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Paused(envelope.command.batchID)))
                         publish(
                             CameraRuntimeEvent.RecoveryChanged(
-                                CameraRecoveryState.CameraTransferRequired(envelope.command.batchID),
+                                if (journal.findRecoverableBatch()?.batchID == envelope.command.batchID) {
+                                    CameraRecoveryState.CameraTransferRequired(envelope.command.batchID)
+                                } else CameraRecoveryState.None,
                             ),
                         )
                     }
@@ -1278,11 +1296,14 @@ class DefaultCameraSessionRuntime(
     private suspend fun confirmRecovery(batchID: UUID): String {
         check(activeDownloadJob == null) { "another download batch is active" }
         val required = snapshot.value.recovery as? CameraRecoveryState.CameraTransferRequired
-        require(required?.batchID == batchID) {
+        require(required?.batchID == batchID && required.canIdentifyMedia) {
             "camera transfer recovery must be required by completed local reconciliation"
         }
         val batch = requireNotNull(journal.findRecoverableBatch()) { "recovery offer no longer exists" }
         require(batch.batchID == batchID) { "recovery batch does not match the current offer" }
+        val recoveryItems = journal.downloadItems(batchID).filter { it.state != DownloadItemJournalState.COMPLETED }
+        require(recoveryItems.isNotEmpty() && recoveryItems.all { !it.stableMediaKey.isNullOrBlank() })
+        connectionPreflight(batch.cameraID)
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Reconnecting(batchID)))
         prepareForNewConnection("recovery-new-session")
         connectionAttemptCameraID = batch.cameraID
@@ -1302,22 +1323,20 @@ class DefaultCameraSessionRuntime(
         } finally {
             catalogAccess.release()
         }
-        val mediaByStableKey = resolution.media.mapNotNull { media ->
-            DownloadRecoveryPolicy.stableMediaKey(media.identity)?.let { it to media }
-        }.toMap()
+        val mediaByStableKey = resolution.media.groupBy { DownloadRecoveryPolicy.stableMediaKey(it.identity) }
         val completionPolicy = DownloadCompletionPolicy.valueOf(batch.completionPolicy)
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Resuming(batchID)))
         publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batchID)))
-        val access = acquireDownloadAccess(session, batchID)
-        val recoveryItems = journal.downloadItems(batchID)
         val matchedPairs = recoveryItems.mapNotNull { item ->
             val stableKey = item.stableMediaKey ?: return@mapNotNull null
-            val media = mediaByStableKey[stableKey] ?: resolution.media.filter {
+            val media = mediaByStableKey[stableKey]?.singleOrNull() ?: resolution.media.filter {
                 DownloadRecoveryPolicy.matchesPathCandidate(stableKey, it.identity)
             }.singleOrNull() ?: return@mapNotNull null
             item to media
         }
+        require(matchedPairs.size == recoveryItems.size) { "cannot identify every pending object" }
         val matched = matchedPairs.map { it.second }
+        val access = acquireDownloadAccess(session, batchID)
         var handedOff = false
         try {
             val hydrated =
@@ -1465,7 +1484,10 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun finishDownload(message: Message.DownloadTerminal) {
-        if (activeDownloadBatchID != message.batchID && activeDownloadBatchID != null) return
+        if (activeDownloadBatchID != message.batchID) {
+            if (activeDownloadBatchID != null || localRecoveryJob != null) return
+            if (journal.downloadBatch(message.batchID) == null) return
+        }
         publishDownloadRuntimeState(message.batchID, message.state)
         emitDownloadGalleryRequestSummary(message.batchID)
         activeDownloadJob = null
@@ -1485,14 +1507,13 @@ class DefaultCameraSessionRuntime(
             is DownloadRuntimeState.Stopping,
             -> DownloadTerminalOutcome.SYSTEM_STOPPED
         }
-        if (message.recovery && outcome == DownloadTerminalOutcome.COMPLETED) {
-            publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.None))
-        } else if (message.recovery && message.state is DownloadRuntimeState.Failed) {
-            publish(
-                CameraRuntimeEvent.RecoveryChanged(
-                    CameraRecoveryState.Failed(message.batchID, "recovery download failed"),
-                ),
-            )
+        if (message.recovery) {
+            val state = when (outcome) {
+                DownloadTerminalOutcome.PAUSED, DownloadTerminalOutcome.FAILED_RECOVERABLE,
+                DownloadTerminalOutcome.SYSTEM_STOPPED -> CameraRecoveryState.Failed(message.batchID, "recovery interrupted")
+                else -> CameraRecoveryState.None
+            }
+            publish(CameraRuntimeEvent.RecoveryChanged(state))
         }
         routeTerminalOutcome(
             rootOrigin = message.rootOrigin,
@@ -1645,14 +1666,23 @@ class DefaultCameraSessionRuntime(
         val current = mutation.currentSession()?.identity
         if (current == null) {
             publish(CameraRuntimeEvent.PairingCleared)
+            offerInterruptedBatch()
             publishNavigation(CameraRuntimeNavigationDestination.Home)
             return "pairing-cancelled"
         }
         publish(CameraRuntimeEvent.Disconnecting(current))
         mutation.disconnect(command.reason)
         publish(CameraRuntimeEvent.Disconnected(current))
+        offerInterruptedBatch()
         publishNavigation(CameraRuntimeNavigationDestination.Home)
         return "disconnected"
+    }
+
+    private suspend fun offerInterruptedBatch() {
+        if (snapshot.value.recovery != CameraRecoveryState.None) return
+        journal.findRecoverableBatch()?.let {
+            publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.OfferAvailable(it.batchID)))
+        }
     }
 
     private fun publishNavigation(destination: CameraRuntimeNavigationDestination) {
@@ -1704,10 +1734,29 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun discardRecovery(command: CameraRuntimeCommand.DiscardRecovery): String {
+        check(activeDownloadJob == null && activeDownloadBatchID == null) { "download still active" }
+        val batchID = command.batchID
+        require(snapshot.value.pendingRecoveryBatch() == batchID &&
+            journal.findRecoverableBatch()?.batchID == batchID
+        ) { "stale recovery confirmation" }
+        localRecoveryAttemptID = null
         localRecoveryJob?.cancelAndJoin()
         localRecoveryJob = null
-        check(downloadRuntime.discard(command.batchID, sink)) { "recoverable batch does not exist" }
-        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Discarded(command.batchID)))
+        try {
+            check(downloadRuntime.discard(batchID, sink)) { "recovery batch changed" }
+        } catch (error: Throwable) {
+            if (journal.findRecoverableBatch()?.batchID == batchID) {
+                publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Failed(batchID, recoverable = true)))
+                publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Failed(batchID, "discard failed")))
+            } else {
+                publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+                publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.None))
+            }
+            throw error
+        }
+        publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Idle))
+        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.Discarded(batchID)))
+        publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.None))
         return command.batchID.toString()
     }
 
@@ -1759,7 +1808,7 @@ class DefaultCameraSessionRuntime(
         state: GalleryIntentState,
         operation: GalleryIntentOperation,
     ): Boolean {
-        val result = CompletableDeferred<Boolean>()
+        val result = CompletableDeferred<Boolean>(scope.coroutineContext[Job])
         mailbox.send(Message.GalleryIntent(state, operation, result))
         return result.await()
     }
@@ -1881,7 +1930,9 @@ class DefaultCameraSessionRuntime(
                     CameraRuntimeOutcome.ACCEPTED,
                     telemetryCorrelations(current.execution),
                 )
-                CameraRecoveryState.None -> if (previous.recovery != CameraRecoveryState.None) {
+                CameraRecoveryState.None -> if (previous.recovery != CameraRecoveryState.None &&
+                    current.download is CameraDownloadState.Completed
+                ) {
                     emitRuntimeEvent(
                         DiagnosticRuntimeEvent.RECOVERY_COMPLETED,
                         current,
@@ -2011,7 +2062,7 @@ class DefaultCameraSessionRuntime(
     }
 
     private suspend fun publish(event: CameraRuntimeEvent) {
-        val reduced = CompletableDeferred<Unit>()
+        val reduced = CompletableDeferred<Unit>(scope.coroutineContext[Job])
         eventMailbox.send(EventMessage.RuntimeEvent(event, reduced))
         reduced.await()
     }

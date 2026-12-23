@@ -33,12 +33,14 @@ import com.camtransfer.runtime.telemetry.CameraRuntimeOutcome
 import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
 import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
 import com.camtransfer.runtime.telemetry.emitSafely
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CameraRuntimeService : LifecycleService() {
     inner class RuntimeBinder : Binder() {
@@ -62,9 +64,15 @@ class CameraRuntimeService : LifecycleService() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeRenewal: Job? = null
+    private var destroying = false
+    private var ownsRuntime = false
+    private val runtimeJob = SupervisorJob()
 
     override fun onCreate() {
         super.onCreate()
+        ownsRuntime = processOwner.tryAcquire()
+        // Until the previous instance drains its socket and DB, null bindings are retryable.
+        if (!ownsRuntime) return
         val telemetry = DiagnosticCameraRuntimeTelemetrySink(applicationContext)
         this.telemetry = telemetry
         val cameraService = CameraService(applicationContext)
@@ -77,6 +85,7 @@ class CameraRuntimeService : LifecycleService() {
         val journal = RoomRuntimeJournal(database)
         val mediaStoreSink = MediaStoreDownloadSink(applicationContext, telemetry)
         runtime = DefaultCameraSessionRuntime(
+            scope = CoroutineScope(runtimeJob + Dispatchers.Default),
             journal = journal,
             mutation = SessionMutationCoordinator(sessionFactory),
             sink = mediaStoreSink,
@@ -104,13 +113,15 @@ class CameraRuntimeService : LifecycleService() {
         }
     }
 
-    override fun onBind(intent: Intent): IBinder {
+    override fun onBind(intent: Intent): IBinder? {
         super.onBind(intent)
+        if (!ownsRuntime || destroying) return null
         boundClients += 1
         return binder
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        if (!ownsRuntime || destroying) return false
         boundClients = (boundClients - 1).coerceAtLeast(0)
         if (boundClients == 0) pendingCameraCommands = 0
         applySnapshot(runtime.snapshot.value)
@@ -124,6 +135,13 @@ class CameraRuntimeService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (!ownsRuntime || destroying) {
+            if (intent?.action == ACTION_ENSURE_CAMERA_FOREGROUND) {
+                CameraRuntimeServiceController.acknowledge(intent, false)
+            }
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_ENSURE_CAMERA_FOREGROUND -> {
                 val promoted = AppPermissionPolicy.hasCameraAccess(this) &&
@@ -147,27 +165,38 @@ class CameraRuntimeService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        destroying = true
+        foreground = false
         try {
-            if (::runtime.isInitialized) {
-                runBlocking(Dispatchers.IO) {
-                    runCatching { runtime.prepareForServiceDestruction("SERVICE_DESTROYED") }
+            releaseLocks()
+            if (ownsRuntime) {
+                ownsRuntime = false
+                if (::runtime.isInitialized) runCatching { runtime.requestConnectionCancellation() }
+                // Keep the mailbox live until the existing teardown has drained active transfers.
+                processOwner.releaseAfter {
+                    try {
+                        if (::runtime.isInitialized) {
+                            runtime.prepareForServiceDestruction("SERVICE_DESTROYED")
+                            telemetry.emitSafely(
+                                CameraRuntimeLogEvent.service(
+                                    CameraRuntimeEvent.SERVICE_DESTROYED,
+                                    runtimeTelemetryContext(),
+                                    CameraRuntimeOutcome.SUCCESS,
+                                ),
+                            )
+                        }
+                    } finally {
+                        try {
+                            if (::runtime.isInitialized) runtime.close()
+                        } finally {
+                            runtimeJob.cancel()
+                            runtimeJob.join()
+                            if (::database.isInitialized) database.close()
+                        }
+                    }
                 }
             }
-            if (::telemetry.isInitialized) {
-                telemetry.emitSafely(
-                    CameraRuntimeLogEvent.service(
-                        CameraRuntimeEvent.SERVICE_DESTROYED,
-                        runtimeTelemetryContext(),
-                        CameraRuntimeOutcome.SUCCESS,
-                    ),
-                )
-            }
         } finally {
-            CameraRuntimeServiceCleanup.execute(
-                closeRuntime = { if (::runtime.isInitialized) runtime.close() },
-                releaseLocks = ::releaseLocks,
-                closeDatabase = { if (::database.isInitialized) database.close() },
-            )
             super.onDestroy()
         }
     }
@@ -226,6 +255,7 @@ class CameraRuntimeService : LifecycleService() {
     }
 
     private fun applySnapshot(snapshot: com.camtransfer.runtime.CameraRuntimeSnapshot) {
+        if (destroying) return
         val decision = CameraRuntimeServicePolicy.decide(snapshot, boundClients > 0)
         if (decision.foregroundRequired && foreground) {
             val text = CameraRuntimeNotificationPolicy.text(snapshot)
@@ -341,6 +371,7 @@ class CameraRuntimeService : LifecycleService() {
         const val ACTION_ENSURE_CAMERA_FOREGROUND = "com.camtransfer.runtime.ENSURE_CAMERA_FOREGROUND"
         const val ACTION_DISCONNECT = "com.camtransfer.runtime.DISCONNECT"
         const val ACTION_STOP_IF_IDLE = "com.camtransfer.runtime.STOP_IF_IDLE"
+        private val processOwner = CameraRuntimeServiceOwner()
         private const val TAG = "CameraRuntimeService"
         private const val WAKE_TIMEOUT_MS = 10 * 60 * 1_000L
         private const val DATABASE_NAME = "camtransfer-runtime.db"
@@ -362,14 +393,25 @@ internal object CameraRuntimeServiceCleanup {
         releaseLocks()
         false
     }
+}
 
-    fun execute(
-        closeRuntime: () -> Unit,
-        releaseLocks: () -> Unit,
-        closeDatabase: () -> Unit,
-    ) {
-        runCatching(closeRuntime)
-        runCatching(releaseLocks)
-        runCatching(closeDatabase)
+// One lease per process, including the interval after Android has destroyed the old Service.
+internal class CameraRuntimeServiceOwner(
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    private val occupied = AtomicBoolean(false)
+
+    fun tryAcquire(): Boolean = occupied.compareAndSet(false, true)
+
+    fun releaseAfter(cleanup: suspend () -> Unit) {
+        cleanupScope.launch {
+            try {
+                cleanup()
+            } catch (error: Exception) {
+                android.util.Log.e("CameraRuntimeService", "Camera runtime teardown failed", error)
+            } finally {
+                occupied.set(false)
+            }
+        }
     }
 }

@@ -52,6 +52,8 @@ import com.camtransfer.ui.MainActivityDestination
 import com.camtransfer.ui.MainActivityNavigationPolicy
 import com.camtransfer.quickdownload.QuickDownloadEntryIntent
 import com.camtransfer.runtime.CameraRuntimeNavigationEffect
+import com.camtransfer.runtime.CameraRecoveryState
+import com.camtransfer.runtime.pendingRecoveryBatch
 import com.camtransfer.model.TransferDownloadMode
 import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.viewmodel.BrowseViewModel
@@ -330,6 +332,54 @@ fun CamTransferApp(
             },
             onCancel = { currentScreen = Screen.CONNECT },
         )
+    }
+
+    val pendingBatch = runtimeSnapshot.pendingRecoveryBatch()
+    if (pendingBatch != null && runtimeSnapshot.recovery !is CameraRecoveryState.LocalCommitRecovering &&
+        accessIssue == null && !showsDisclaimer
+    ) {
+        val required = runtimeSnapshot.recovery as? CameraRecoveryState.CameraTransferRequired
+        val failed by runtimeVM.recoveryError.collectAsState()
+        var confirming by remember(pendingBatch, required) { mutableStateOf(false) }
+        var later by rememberSaveable(pendingBatch.toString()) { mutableStateOf(false) }
+        if (later) {
+            androidx.compose.foundation.layout.Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                Button(onClick = { later = false }, modifier = Modifier.padding(24.dp)) { Text("处理未完成的下载") }
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = { if (confirming) confirming = false else later = true },
+                title = { Text(if (confirming) "放弃未完成的下载？" else "下载尚未完成") },
+                text = {
+                    Text(when {
+                        confirming -> "将移除这批任务及可确认归属的临时文件。已保存的照片会保留。"
+                        failed == pendingBatch -> "操作未完成，请确认相机连接与存储权限后再试。"
+                        required?.canIdentifyMedia == false -> "无法跨连接确认原文件。请放弃未完成的任务后，回到相册重新选择。已保存的照片会保留。"
+                        required != null -> "需要重新连接原相机并核对剩余文件，已完成的照片会跳过。"
+                        else -> "可以先核对手机上的文件。需要重新连接相机时会再请你确认。"
+                    })
+                },
+                confirmButton = {
+                    if (confirming) {
+                        TextButton(onClick = {
+                            confirming = false
+                            runtimeVM.resolveInterruptedDownload(pendingBatch, true)
+                        }) { Text("确认放弃") }
+                    } else if (required?.canIdentifyMedia != false) {
+                        TextButton(onClick = { runtimeVM.resolveInterruptedDownload(pendingBatch, false) }) {
+                            Text(if (required == null) "核对本地文件" else "重新连接并继续")
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (confirming) TextButton(onClick = { confirming = false }) { Text("取消") }
+                    else {
+                        TextButton(onClick = { later = true }) { Text("稍后") }
+                        TextButton(onClick = { confirming = true }) { Text("放弃任务") }
+                    }
+                },
+            )
+        }
     }
 
     if (showsDisclaimer) {

@@ -1,6 +1,10 @@
 package com.camtransfer.runtime.service
 
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,29 +60,36 @@ class CameraRuntimeServiceLifecycleTest {
 
         assertTrue(destroy.contains("runtime.prepareForServiceDestruction"))
         assertTrue(destroy.indexOf("runtime.prepareForServiceDestruction") < destroy.indexOf("runtime.close()"))
-        assertTrue(destroy.contains("finally"))
-        assertTrue(destroy.contains("CameraRuntimeServiceCleanup.execute"))
+        assertFalse(destroy.contains("runBlocking"))
+        assertTrue(destroy.indexOf("releaseLocks()") < destroy.indexOf("processOwner.releaseAfter"))
+        assertTrue(destroy.indexOf("runtime.requestConnectionCancellation()") < destroy.indexOf("processOwner.releaseAfter"))
+        assertTrue(destroy.indexOf("runtimeJob.join()") < destroy.indexOf("database.close()"))
         assertFalse(destroy.contains("CameraRuntimeServiceDisconnect.execute"))
         assertFalse(destroy.contains("CameraRuntimeCommand.CancelDownload"))
+        assertTrue(source.indexOf("processOwner.tryAcquire()") < source.indexOf("CameraRuntimeDatabaseFactory.open("))
+        assertTrue(source.contains("if (!ownsRuntime || destroying) return null"))
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun destructionCleanupContinuesAfterRuntimeAndLockFailures() {
+    fun newServiceCannotAcquireTheDatabaseOrCameraWhileOldOwnerDrains() = runTest {
+        val owner = CameraRuntimeServiceOwner(this)
+        val blocked = CompletableDeferred<Unit>()
         val events = mutableListOf<String>()
-
-        CameraRuntimeServiceCleanup.execute(
-            closeRuntime = {
-                events += "runtime"
-                error("runtime close failed")
-            },
-            releaseLocks = {
-                events += "locks"
-                error("lock release failed")
-            },
-            closeDatabase = { events += "database" },
-        )
-
-        assertTrue(events == listOf("runtime", "locks", "database"))
+        assertTrue(owner.tryAcquire())
+        owner.releaseAfter {
+            events += "draining"
+            blocked.await()
+            events += "database closed"
+        }
+        assertFalse(owner.tryAcquire())
+        runCurrent()
+        assertTrue(events == listOf("draining"))
+        assertFalse(owner.tryAcquire())
+        blocked.complete(Unit)
+        runCurrent()
+        assertTrue(events == listOf("draining", "database closed"))
+        assertTrue(owner.tryAcquire())
     }
 
     @Test

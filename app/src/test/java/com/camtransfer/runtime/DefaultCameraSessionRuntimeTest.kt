@@ -175,9 +175,9 @@ class DefaultCameraSessionRuntimeTest {
                     itemID,
                     batchID,
                     0,
-                    "stable-media",
-                    "stable-media",
-                    "STORAGE_PATH_EXACT",
+                    "session:old:1",
+                    null,
+                    "SESSION_ONLY",
                     state = DownloadItemJournalState.FAILED_RECOVERABLE,
                     stateVersion = 0,
                     bytesTransferred = 0,
@@ -202,6 +202,20 @@ class DefaultCameraSessionRuntimeTest {
         assertEquals(0, cameraFactoryCalls)
         assertEquals(CameraSessionState.Idle, runtime.snapshot.value.session)
         assertEquals(CameraDownloadState.Paused(batchID), runtime.snapshot.value.download)
+        assertEquals(CameraRecoveryState.CameraTransferRequired(batchID, false), runtime.snapshot.value.recovery)
+        val resume = CameraRuntimeCommand.ConfirmRecovery(batchID)
+        assertTrue(runtime.send(envelope(resume, "weak-resume", batchID.toString())) is CameraRuntimeCommandResult.Failed)
+        assertEquals(0, cameraFactoryCalls)
+        val wrong = CameraRuntimeCommand.DiscardRecovery(UUID.randomUUID())
+        assertTrue(runtime.send(envelope(wrong, "wrong-discard", "wrong")) is CameraRuntimeCommandResult.Failed)
+        assertEquals(batchID, journal.findRecoverableBatch()?.batchID)
+        val discard = CameraRuntimeCommand.DiscardRecovery(batchID)
+        assertTrue(runtime.send(envelope(discard, "discard", batchID.toString())) is CameraRuntimeCommandResult.Completed)
+        assertEquals(CameraRecoveryState.None, runtime.snapshot.value.recovery)
+        assertEquals(CameraDownloadState.Idle, runtime.snapshot.value.download)
+        assertNull(journal.findRecoverableBatch())
+        runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "after-discard", "camera-a"))
+        assertEquals(1, cameraFactoryCalls)
         runtime.close()
     }
 
@@ -444,8 +458,26 @@ class DefaultCameraSessionRuntimeTest {
         assertTrue(discarded is CameraRuntimeCommandResult.Completed)
         withTimeout(2_000) { copyCancelled.await() }
         assertNull(journal.downloadBatch(batchID))
-        assertEquals(CameraRecoveryState.Discarded(batchID), runtime.snapshot.value.recovery)
+        assertEquals(CameraRecoveryState.None, runtime.snapshot.value.recovery)
         runtime.close()
+    }
+
+    @Test
+    fun closingRuntimeUnblocksAnExternalCallerWaitingForAQueuedCommand() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtime = DefaultCameraSessionRuntime(
+            journal,
+            SessionMutationCoordinator(CameraSessionFactory { error("must not connect") }),
+            sink = NoOpSink,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+        )
+        val caller = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { runtime.send(envelope(CameraRuntimeCommand.Connect("a"), "closed", "a")) }
+        }
+        runtime.close()
+        assertTrue(caller.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        val late = runCatching { runtime.setAppForeground(true) }
+        assertTrue(late.exceptionOrNull() is kotlinx.coroutines.CancellationException)
     }
 
     @Test
@@ -2330,11 +2362,17 @@ class DefaultCameraSessionRuntimeTest {
             assertTrue(download.await() is CameraRuntimeCommandResult.Completed)
             assertFalse(viewport.await())
             assertTrue(runtime.snapshot.value.execution is CameraExecutionState.Downloading)
+            async { runtime.setAppForeground(true) }.also { advanceUntilIdle() }.await()
+            assertEquals(CameraRecoveryState.None, runtime.snapshot.value.recovery)
+            assertTrue(runtime.snapshot.value.execution is CameraExecutionState.Downloading)
+            assertTrue(send(CameraRuntimeCommand.DiscardRecovery(batchID), "active-discard") is CameraRuntimeCommandResult.Failed)
             assertTrue(
                 send(CameraRuntimeCommand.PauseDownload(batchID), "atomic-pause") is
                     CameraRuntimeCommandResult.Completed,
             )
             assertEquals(CameraDownloadState.Paused(batchID), runtime.snapshot.value.download)
+            assertTrue(send(CameraRuntimeCommand.DiscardRecovery(batchID), "paused-discard") is CameraRuntimeCommandResult.Completed)
+            assertNull(journal.findRecoverableBatch())
         } finally {
             runtime.close()
         }

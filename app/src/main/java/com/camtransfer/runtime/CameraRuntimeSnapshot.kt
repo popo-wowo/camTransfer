@@ -96,7 +96,7 @@ sealed interface CameraRecoveryState {
     data object None : CameraRecoveryState
     data class OfferAvailable(val batchID: UUID) : CameraRecoveryState
     data class LocalCommitRecovering(val batchID: UUID) : CameraRecoveryState
-    data class CameraTransferRequired(val batchID: UUID) : CameraRecoveryState
+    data class CameraTransferRequired(val batchID: UUID, val canIdentifyMedia: Boolean = true) : CameraRecoveryState
     data class Reconnecting(val batchID: UUID) : CameraRecoveryState
     data class ResolvingMedia(val batchID: UUID) : CameraRecoveryState
     data class Resuming(val batchID: UUID) : CameraRecoveryState
@@ -142,4 +142,17 @@ data class CameraRuntimeSnapshot(
             startupIssue = null,
         )
     }
+}
+
+internal fun CameraRuntimeSnapshot.pendingRecoveryBatch(): UUID? = when (val state = recovery) {
+    is CameraRecoveryState.OfferAvailable -> state.batchID
+    is CameraRecoveryState.CameraTransferRequired -> state.batchID
+    is CameraRecoveryState.LocalCommitRecovering -> state.batchID
+    is CameraRecoveryState.Failed -> state.batchID
+    CameraRecoveryState.None -> when (val transfer = download) {
+        is CameraDownloadState.Paused -> transfer.batchID
+        is CameraDownloadState.Failed -> transfer.batchID.takeIf { transfer.recoverable }
+        else -> null
+    }
+    else -> null
 }

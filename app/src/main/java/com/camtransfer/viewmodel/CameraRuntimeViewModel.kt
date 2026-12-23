@@ -11,6 +11,8 @@ import com.camtransfer.download.DownloadTransferMode
 import com.camtransfer.download.CameraDownloadProgress
 import com.camtransfer.runtime.CameraDownloadState
 import com.camtransfer.runtime.CameraExecutionState
+import com.camtransfer.runtime.CameraRecoveryState
+import com.camtransfer.runtime.pendingRecoveryBatch
 import com.camtransfer.runtime.CameraRuntimeCommand
 import com.camtransfer.runtime.CameraRuntimeCommandResult
 import com.camtransfer.runtime.CameraRuntimeMediaKey
@@ -494,6 +496,36 @@ class CameraRuntimeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setAppForeground(isForeground: Boolean) {
         viewModelScope.launch { client.setAppForeground(isForeground) }
+    }
+
+    private val recoveryAction = CameraConnectionIntentAdmission()
+    private val _recoveryError = MutableStateFlow<UUID?>(null)
+    val recoveryError = _recoveryError.asStateFlow()
+
+    fun resolveInterruptedDownload(batchID: UUID, discard: Boolean) {
+        val current = snapshot.value
+        if (current.pendingRecoveryBatch() != batchID) return
+        val token = recoveryAction.begin() ?: return
+        _recoveryError.value = null
+        viewModelScope.launch {
+            try {
+                val required = current.recovery as? CameraRecoveryState.CameraTransferRequired
+                val command = when {
+                    discard -> CameraRuntimeCommand.DiscardRecovery(batchID)
+                    required == null -> {
+                        client.bindForForegroundLocalRecovery()
+                        return@launch
+                    }
+                    required.canIdentifyMedia -> CameraRuntimeCommand.ConfirmRecovery(batchID)
+                    else -> return@launch
+                }
+                val key = "${command.type.name}:$batchID"
+                val result = client.send(command, "$key:$token", key)
+                if (result !is CameraRuntimeCommandResult.Completed) _recoveryError.value = batchID
+            } finally {
+                recoveryAction.finish(token)
+            }
+        }
     }
 
     private fun startQuickDownload(cameraID: String, rule: QuickDownloadRule) {
