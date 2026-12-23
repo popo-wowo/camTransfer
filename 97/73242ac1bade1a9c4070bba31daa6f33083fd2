@@ -1,0 +1,24 @@
+app/src/main/java/com/camtransfer/download/DownloadSink.kt
+  d334a57e5c9ea1f9 3-4,7-8,11-12,28-29,59-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "9773242ac1bade1a9c4070bba31daa6f33083fd2",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 79,
+      "total_deletions": 2,
+      "accepted_lines": 5844,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/7707d13b6aa7698606e6fe92c172aaeb922a49fb162fb072d58777603235ba17"
+    }
+  }
+}
