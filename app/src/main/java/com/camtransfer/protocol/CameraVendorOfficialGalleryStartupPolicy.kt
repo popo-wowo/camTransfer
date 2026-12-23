@@ -14,7 +14,8 @@ enum class CameraVendorOfficialGalleryStartupOperation {
 }
 
 object CameraVendorOfficialGalleryStartupPolicy {
-    const val REMOTE_PHOTO_VIEW_EX_FUNCTION_VERSION = 3
+    /** Highest function version supported by this app, according to the XApp flow. */
+    const val MAX_SUPPORTED_FUNCTION_VERSION = 3
     const val OPTIONAL_CONTEXT_PRIME_TIMEOUT_MS = 7_000
 
     fun initialObjectFormatMask(): Int = CameraVendorSearchMode.ALL_FORMATS
@@ -46,5 +47,15 @@ object CameraVendorOfficialGalleryStartupPolicy {
     fun functionVersion(data: ByteArray): Int {
         require(data.size >= 4) { "Function version response too short: ${data.size}" }
         return ByteBuffer.wrap(data, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+    }
+
+    fun selectFunctionVersion(firstRead: Int, secondRead: Int): Int {
+        require(firstRead == secondRead) {
+            "Function version reads disagree: first=$firstRead second=$secondRead"
+        }
+        require(firstRead in 1..MAX_SUPPORTED_FUNCTION_VERSION) {
+            "Unsupported camera function version: $firstRead"
+        }
+        return firstRead
     }
 }

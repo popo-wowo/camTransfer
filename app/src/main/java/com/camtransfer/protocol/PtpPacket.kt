@@ -3,7 +3,11 @@ package com.camtransfer.protocol
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-data class PtpPacket(val type: Int, val payload: ByteArray) {
+data class PtpPacket(
+    val type: Int,
+    val payload: ByteArray,
+    val transactionId: Int? = null,
+) {
 
     val totalLength: Int get() = 8 + payload.size
 
@@ -174,16 +178,28 @@ object CameraVendorLegacyPacketDecoder {
         return when (kind) {
             2, 21 -> {
                 require(body.size >= 6) { "Legacy data packet too short: ${body.size} bytes" }
-                PtpPacket(PtpPacketType.DATA_PACKET, body.copyOfRange(6, body.size))
+                PtpPacket(
+                    PtpPacketType.DATA_PACKET,
+                    body.copyOfRange(6, body.size),
+                    transactionId = leInt(body, 2),
+                )
             }
-            3 -> PtpPacket(PtpPacketType.OPERATION_RESPONSE, body)
+            3 -> PtpPacket(
+                PtpPacketType.OPERATION_RESPONSE,
+                body,
+                transactionId = body.takeIf { it.size >= 6 }?.let { leInt(it, 2) },
+            )
             12 -> PtpPacket(
                 PtpPacketType.OPERATION_RESPONSE,
                 byteArrayOf(0x01, 0x20) + body.copyOfRange(2, minOf(body.size, 6)),
+                transactionId = body.takeIf { it.size >= 6 }?.let { leInt(it, 2) },
             )
             else -> PtpPacket(kind, body)
         }
     }
+
+    private fun leInt(data: ByteArray, offset: Int): Int =
+        ByteBuffer.wrap(data, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int
 }
 
 internal object CameraVendorLegacyPacketNormalizer {

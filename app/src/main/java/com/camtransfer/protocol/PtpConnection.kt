@@ -48,6 +48,15 @@ private class PtpOperationRejectedException(opCode: Int, val responseCode: Int) 
     "PTP operation 0x${opCode.toString(16)} returned 0x${responseCode.toString(16)}",
 )
 
+class PtpTransactionMismatchException(
+    val expectedTransactionId: Int,
+    val actualTransactionId: Int?,
+    val opCode: Int,
+) : IllegalStateException(
+    "PTP operation 0x${opCode.toString(16)} transaction mismatch " +
+        "expected=$expectedTransactionId actual=${actualTransactionId ?: "missing"}",
+)
+
 class PtpInitRejectedException(message: String) : IllegalStateException(message)
 
 data class CameraVendorFunctionInspection(
@@ -187,7 +196,12 @@ class PtpConnection {
                 val packet = PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params)
                 socket.getOutputStream().write(packet)
                 socket.getOutputStream().flush()
-                readOperationResponse(socket.getInputStream(), opCode)
+                try {
+                    readOperationResponse(socket.getInputStream(), opCode, tid)
+                } catch (error: PtpTransactionMismatchException) {
+                    closeTransportSocket(socket)
+                    throw error
+                }
             }
         }
     }
@@ -208,7 +222,12 @@ class PtpConnection {
                     PtpPacketBuilder.buildCameraVendorLegacyDataOutRequest(opCode, tid, data)
                 )
                 socket.getOutputStream().flush()
-                readOperationResponse(socket.getInputStream(), opCode)
+                try {
+                    readOperationResponse(socket.getInputStream(), opCode, tid)
+                } catch (error: PtpTransactionMismatchException) {
+                    closeTransportSocket(socket)
+                    throw error
+                }
             }
         }
     }
@@ -237,7 +256,12 @@ class PtpConnection {
                         PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params)
                     )
                     socket.getOutputStream().flush()
-                    readDataPhase(socket.getInputStream(), opCode, traceLabel)
+                    try {
+                        readDataPhase(socket.getInputStream(), opCode, traceLabel, tid)
+                    } catch (error: PtpTransactionMismatchException) {
+                        closeTransportSocket(socket)
+                        throw error
+                    }
                 } catch (error: Throwable) {
                     if (traceLabel != null) {
                         Log.d(
@@ -271,6 +295,7 @@ class PtpConnection {
     private suspend fun closeTransportSocket(socket: Socket? = cmdSocket) {
         withContext(Dispatchers.IO) { runCatching { socket?.close() } }
         if (cmdSocket === socket) cmdSocket = null
+        sessionOpen = false
     }
 
     private fun resetProtocolState() {
@@ -306,12 +331,15 @@ class PtpConnection {
             code = CameraVendorDevicePropCode.REFERENCE_APP_IMAGE_HOST,
         )
         val functionVersion = CameraVendorOfficialGalleryStartupPolicy.functionVersion(secondFunctionVersionData)
-        val officialFunctionVersion = CameraVendorOfficialGalleryStartupPolicy.REMOTE_PHOTO_VIEW_EX_FUNCTION_VERSION
+        val selectedFunctionVersion = CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(
+            firstRead = firstFunctionVersion,
+            secondRead = functionVersion,
+        )
         return CameraVendorFunctionInspection(
             functionMode = functionModeData.littleEndianUInt16OrNull()?.toUInt(),
             firstFunctionVersion = firstFunctionVersion.toUInt(),
             cameraFunctionVersion = functionVersion.toUInt(),
-            selectedFunctionVersion = officialFunctionVersion.toUInt(),
+            selectedFunctionVersion = selectedFunctionVersion.toUInt(),
         )
     }
 
@@ -614,19 +642,30 @@ class PtpConnection {
     suspend fun setDevicePropertyUInt32(code: Int, value: Int): PtpOperationResponse =
         sendCommandWithData(PtpOpCode.SET_DEVICE_PROP_VALUE, listOf(code), littleEndianUInt32(value))
 
-    private fun readOperationResponse(input: InputStream, opCode: Int): PtpOperationResponse {
+    private fun readOperationResponse(
+        input: InputStream,
+        opCode: Int,
+        expectedTransactionId: Int,
+    ): PtpOperationResponse {
         val packet = readLegacyPacket(input, traceLabel = null, packetIndex = 0, opCode = opCode)
         if (packet.type != PtpPacketType.OPERATION_RESPONSE) {
             throw IllegalStateException("Expected OperationResponse, got 0x${packet.type.toString(16)}")
         }
+        checkTransaction(packet.transactionId, expectedTransactionId, opCode)
         return parseOperationResponse(packet.payload, opCode)
     }
 
-    private fun readDataPhase(input: InputStream, opCode: Int, traceLabel: String?): ByteArray {
+    private fun readDataPhase(
+        input: InputStream,
+        opCode: Int,
+        traceLabel: String?,
+        expectedTransactionId: Int,
+    ): ByteArray {
         val chunks = mutableListOf<ByteArray>()
         var packetIndex = 0
         while (true) {
             val packet = readLegacyPacket(input, traceLabel, packetIndex++, opCode)
+            checkTransaction(packet.transactionId, expectedTransactionId, opCode)
             when (packet.type) {
                 PtpPacketType.START_DATA_PACKET -> {
                     if (traceLabel != null) {
@@ -670,6 +709,12 @@ class PtpConnection {
                 }
                 else -> throw IllegalStateException("Unexpected packet 0x${packet.type.toString(16)}")
             }
+        }
+    }
+
+    private fun checkTransaction(actual: Int?, expected: Int, opCode: Int) {
+        if (actual != expected) {
+            throw PtpTransactionMismatchException(expected, actual, opCode)
         }
     }
 

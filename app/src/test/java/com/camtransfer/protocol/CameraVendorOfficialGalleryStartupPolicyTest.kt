@@ -27,6 +27,27 @@ class CameraVendorOfficialGalleryStartupPolicyTest {
     }
 
     @Test
+    fun selectedFunctionVersionFollowsMatchingCameraVersionWithinAppLimit() {
+        assertEquals(1, CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(1, 1))
+        assertEquals(2, CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(2, 2))
+        assertEquals(3, CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(3, 3))
+    }
+
+    @Test
+    fun selectedFunctionVersionRejectsConflictZeroAndVersionAboveAppLimit() {
+        listOf(
+            1 to 2,
+            0 to 0,
+            4 to 4,
+        ).forEach { (first, second) ->
+            val failure = runCatching {
+                CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(first, second)
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+        }
+    }
+
+    @Test
     fun initialGallerySearchRequestsEveryStillAndMovieFormat() {
         assertEquals(
             CameraVendorSearchMode.ALL_FORMATS,
