@@ -1,18 +1,18 @@
 # CamTransfer Android Runtime 迁移实施计划
 
-> 适用于 `codex/android-runtime-hardening`。按 `superpowers:executing-plans` 逐项执行，勾选表示已核实该项，设备结果单独记录。
+> 适用于 `codex/android-runtime-hardening`。勾选只代表对应代码或检查已完成。见[实现、取证与发布门槛](../../verification/2026-12-23-android-runtime-closure.md)。
 
 **目标**　复用当前 Android 会话，消除可能误删注册、混用连接、错误发布目录和错误标记下载完成的路径。保留用户已有数据。
 
 **架构**　服务持有一个 Runtime，由 Runtime 决定会话与媒体访问。继续使用单 `:app`、Kotlin、Compose、协程、Room 和 MediaStore。按步骤收集能力证据，用当前响应决定下一步。XApp 用于核实官方行为，Fujirama 机制逐个实验，末尾才做 iOS 对照。
 
-**基线**　2026-12-23，`main@95c9befc` → `306ae482`。以下描述针对该提交。不合并其他工作区的未提交内容。`M` 表示 `app/src/main/java/com/camtransfer`，`T` 表示 `app/src/test/java/com/camtransfer`。所有批次编号只用于跟踪交付，无需新增同名类或模块。
+**基线**　2026-12-23，`main@95c9befc` → `306ae482`。第 1 节记录起点，第 2 至 5 节反映集成进度。不合并其他工作区的未提交内容。`M` 表示 `app/src/main/java/com/camtransfer`，`T` 表示 `app/src/test/java/com/camtransfer`。所有批次编号只用于跟踪交付，无需新增同名类或模块。
 
 ## 1. 先对账，避免重复迁移
 
 | 范围 | 分支上已经具备 | 尚需交付 |
 |---|---|---|
-| 旧方案 Phase 0 和 6 的入口切换 | [服务装配](../../../app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt#L66) 持有 Runtime。[架构测试](../../../app/src/test/java/com/camtransfer/runtime/CameraRuntimeOwnerGraphTest.kt) 约束单入口。旧 ConnectionViewModel、TransferViewModel、TransferService、CameraSessionKeepAliveService、旧连接协调器已退出 | 保留 CameraService 的配对和连接适配职责。清理其跨相机重置副作用，审查旧列表读取路径 |
+| 旧方案 Phase 0 和 6 的入口切换 | [服务装配](../../../app/src/main/java/com/camtransfer/runtime/service/CameraRuntimeService.kt) 持有 Runtime。[架构测试](../../../app/src/test/java/com/camtransfer/runtime/CameraRuntimeOwnerGraphTest.kt) 约束单入口。旧 ConnectionViewModel、TransferViewModel、TransferService、CameraSessionKeepAliveService、旧连接协调器已退出 | 保留 CameraService 的配对和连接适配职责。清理其跨相机重置副作用，审查旧列表读取路径 |
 | Phase 1–3 能力和连接 | 已有 Registry、Resolver、Orchestrator、ProtocolEngine、各阶段证据与媒体调度器。生产注册表中 5 条规则标为 EXPERIMENTAL | 分开验证事务、注册、路由和业务版本。未核实的能力禁止据此新增写操作 |
 | Phase 3–4 目录和下载 | [目录首批记录](../../android-gallery-directory-validation-20261223.md) 已完成整表校验。已有 Catalog 安装与撤销、手动和快速下载、暂存及 MediaStore 读回 | 复核运行中切换、格式和卡槽、文件内容、断线和升级恢复。延迟读回与相机字节续传单独验收 |
 | Phase 5 单独功能 | 当前 `CameraRuntimeCommand` 未提供快门或监看命令，服务装配 MediaStore | 单独放行拍摄、监看、本地编辑、SAF 或有线入口。类存在不能证明生产已接入 |
@@ -23,86 +23,37 @@
 ## 2. 提交顺序和退出条件
 
 - [x] **M0 继承已验证的目录改动**。`306ae482` 仅完成 9053、D620、D621 整表一致性、原目录成员保护和读取入口约束。保留合法零项、相机顺序和当前首包解码。分页、无卡、筛选为空分别记录。
-- [x] **M1a** 已隔离应用 PTP session number 与响应 transaction ID，提交为 `f5a90016`。**M1b** 仍待处理错误事务和迟到响应。具体步骤见第 3 节。
-- [x] **M2** 双相机防误删与 BLE 广播身份校验已提交 `742a935e`、`9f19eccf`。通过前禁止安排带真实用户注册的重置测试。
+- [x] **M1a** 已隔离应用 PTP session number 与响应 transaction ID，提交为 `f5a90016`。**M1b** 由 `ed90ccc1`、`aaa4210b`、`ae7c8ebe` 完成响应归属和失步隔离。具体步骤见第 3 节。
+- [x] **M2** 双相机防误删与 BLE 广播身份校验已提交 `742a935e`、`9f19eccf`、`4f163d50`。重置演练限定测试注册。
 - [x] **M3 → M4** 目标网络、IPv4 路由、PTP session/TID 与 DF28 版本协商已提交 `89b3eb62`、`ed90ccc1`、`aaa4210b`。两者都依赖 M1 的会话证据。M2、M3、M4 都通过后再验主链。
-- [x] **M5、M6、M7** 图库快照隔离、下载证据、权限/前台服务/Room 升级已提交 `a8a03fa5`、`64f60398`、`582e2fa8`、`00d482b2`、`4d990a7a`、`76db920c`。独立回放可先做，联合验收必须取同一个 APK。
-- [x] **M8** 旧 Wi-Fi 猜测枚举、隐藏句柄旁路和跨存储错配已清理 `58bb33f0`、`dd1451c6`。远程拍摄、监看和 Darkroom 仍保持关闭。可选功能单独放行，未支持的功能保持不可用，不给主链新增探测。
+- [x] **M5、M6、M7** 图库快照隔离、下载证据、权限/前台服务/Room 升级已提交 `a8a03fa5`、`64f60398`、`582e2fa8`、`00d482b2`、`4d990a7a`、`76db920c`。补充 `d7e08e7c`、`abfb38a4`、`fb6b3205`、`bc7c58c3`，覆盖发布后摘要、待发布行归属、恢复选择、服务销毁和锁。独立回放可先做，联合验收必须取同一个 APK。
+- [x] **M8 代码清理** 基于 `ae7c8ebe` 取消无条件 9051 写入。旧 Wi-Fi 猜测枚举、隐藏句柄旁路和跨存储错配已清理 `58bb33f0`、`dd1451c6`。远程拍摄、监看和 Darkroom 仍保持关闭。可选功能单独放行，未支持的功能保持不可用，不给主链新增探测。
 
 ### M1b 至 M7 的迁移清单
 
-每行是一组可独立回退的变更。M2a 与 M2b 共享接口，放在同一个可编译提交。先把反例写入右列测试，再验证修复。已经通过的保护项保留回归，不重复造实现。
+每行是开发范围，回退需按提交依赖逆序处理。M2a 与 M2b 共享接口，放在同一个可编译提交。先把反例写入右列测试，再验证修复。已经通过的保护项保留回归，不重复造实现。
 
 | 批次及生产文件，均相对 M | 迁移操作与删除条件 | 反例和通过条件，测试类名用于第 5 节命令 |
 |---|---|---|
 | M1b · `protocol/PtpConnection.kt`、`protocol/PtpPacket.kt`、`media/CameraMediaScheduler.kt`、`media/CameraTransportOperations.kt` | 从 sendCommand、sendCommandWithData、sendCommandGetData 传递本次 TID 到终包校验。核对不同 legacy 封包定义，保留解包前的数据头用于验证。响应不属于当前事务时丢弃累计字节，禁止发下一条命令，关闭对应旧流，通知同一代会话一次。已发命令取消需读到匹配终包或关流。验证后删无期望 TID 的调用 | `PtpConnectionInitFallbackTest`、`PtpGalleryDirectoryTest`、`CameraMediaSchedulerTest`。注入上次成功终包、数据错号、截断、取消后迟到终包。不得进入 Ready、发布文件或误关新会话。未知封包先保留原始脱敏样例，禁止凭偏移推断 |
 | M2a · `ui/ConnectScreen.kt`、`viewmodel/CameraRuntimeViewModel.kt`、`runtime/CameraRuntimeCommand.kt`、`runtime/DefaultCameraSessionRuntime.kt` | 把清理未完成、过期代次与普通重试从 ResetConnection 分离。显式确认忘记一台时捕获 cameraID，传入命令、幂等键和 payloadFingerprint。空 ID、未知 ID 和过期确认均拒绝。迁完调用后删除无参 ResetPairing，旧日志同类型无目标禁止重放 | `CameraRuntimeViewModelTest`、`CameraRuntimeCommandReplayPolicyTest`、`DefaultCameraSessionRuntimeTest`。选 A 确认前切 B、重复点击、旧请求迟到，均不能误删 B。普通断网、目录坏包、用户取消的删除调用次数为零 |
 | M2b · `runtime/service/CameraRuntimeService.kt`、`service/CameraService.kt`、`service/CameraVendorPairedCameraStore.kt` | 将 resetPairingAction 从无参贯通至指定相机。使用已有 remove(cameraId)，移除遍历全系统相机 bond 和整库 clear 的路径。只处理明确属于目标的唯一地址，权限不足或归属不明时引导系统设置。剩余记录仍需终端名时保留。删除最后一条才清空旧键。M2a 与 M2b 原子切换接口，合并前一并编译 | `CameraVendorPairedCameraStorePolicyTest`、`CameraVendorPairingForgetPolicyTest`、`CameraRuntimeOwnerGraphTest`。构造 A、B、第三台未注册 bond。忘记 A 后重启仍能选 B，旧单记录键不能复活 A。系统拒绝解绑须区分本地与系统状态 |
-| M2c · `ble/CameraVendorBleScanner.kt`、`ble/CameraVendorBleHandshake.kt`、`runtime/connection/CameraConnectionPlanResolver.kt` | 按厂商键、类型、长度解析，普通与 RED 各自验证身份。复连必须匹配已选对象。将 AP 等待与 GATT 失败分开。只有确认合法响应才发下一步，禁止由型号、RED 名称或 bit 4 单独授权 | `CameraVendorBlePairingPolicyTest`、`CameraVendorBleTransferActivationPolicyTest`、`CameraConnectionPlanResolverTest`。错厂商、短包、同名异机、缺可选特征、AP 未就绪。前四项分别拒绝错误身份或降级对应能力，最后一项不请求 Wi-Fi |
-| M3 · `wifi/WifiConnector.kt`、`runtime/connection/FujifilmProtocolEngine.kt` | 沿用目标 Network.socketFactory。核对同一请求的 Network、LinkProperties、IPv4 路由和实际本地地址，INIT 重开也复核。替换目前的 `socketBoundToTargetNetwork = true`。已有网络复用与新申请分别测丢失回调。保留一个重试预算，不自动移除已知 BSSID | `WifiConnectorLifecycleTest`、`WifiNetworkCallbackStateTest`、`ProductionFujifilmProtocolEngineAdapterTest`。双 Wi-Fi、默认移动网、身份隐藏、错路由、旧 onLost。证据不足停在网络确认，禁止默认 socket。每个请求只释放自己的资源 |
-| M4 · `protocol/CameraVendorOfficialGalleryStartupPolicy.kt`、`protocol/PtpConnection.kt`、`runtime/connection/CameraConnectionOrchestrator.kt`、`media/wifi/VendorWifiCameraSessionFactory.kt` | 将 DF28 固定 3 改为按已确认的业务版本协商。先保留现有两次读取。XApp 导入业务上限 3，已验证的较低版本按相机值选择，超限、短包、两读冲突、零语义未确认均不写。区分读到候选与写入成功，核对 bootstrap 后再放行业务。标准 DeviceInfo、D22B、StorageIDs 不新增为必经步骤 | `CameraVendorOfficialGalleryStartupPolicyTest`、`CameraConnectionOrchestratorTest`、`DynamicProductionStrategyClosureTest`。回放 1/1、2/2、3/3、4/4、0/0、1/2 和截断。断言实际写值或零写入、写拒绝不查目录。低版本上机前仅作候选 |
+| M2c · `ble/CameraVendorBleScanner.kt`、`ble/CameraVendorBleHandshake.kt`、`runtime/connection/CameraConnectionPlanResolver.kt` | 按厂商键、类型、长度解析，普通与 RED 各自验证身份。复连必须匹配已选对象。将 AP 等待与 GATT 失败分开。只有确认合法响应才发下一步，禁止由型号、RED 名称或 bit 4 单独授权 | `CameraVendorBlePairingPolicyTest`、`CameraVendorBleTransferActivationPolicyTest`、`CameraConnectionPlanResolverTest`。错厂商、短包、同名异机、缺可选特征、AP 未就绪。当前激活所需的五项特征缺失会阻断，其他特征不能单独授权，最后一项不请求 Wi-Fi |
+| M3 · `wifi/WifiConnector.kt`、`runtime/connection/FujifilmProtocolEngine.kt` | 沿用目标 Network.socketFactory。核对同一请求的 Network、LinkProperties、IPv4 路由和实际本地地址，INIT 重开也复核。已替换基线的 `socketBoundToTargetNetwork = true`。已有网络复用与新申请分别测丢失回调。保留一个重试预算，不自动移除已知 BSSID | `WifiConnectorLifecycleTest`、`WifiNetworkCallbackStateTest`、`ProductionFujifilmProtocolEngineAdapterTest`。双 Wi-Fi、默认移动网、身份隐藏、错路由、旧 onLost。证据不足停在网络确认，禁止默认 socket。每个请求只释放自己的资源 |
+| M4 · `protocol/CameraVendorOfficialGalleryStartupPolicy.kt`、`protocol/PtpConnection.kt`、`runtime/connection/CameraConnectionOrchestrator.kt`、`media/wifi/VendorWifiCameraSessionFactory.kt` | 将 DF28 固定 3 改为按已确认的业务版本协商。先保留现有两次读取。XApp 导入业务上限 3，较低版本按相机值选择并验证响应，超限、短包、两读冲突、零语义未确认均不写。区分读到候选与写入成功，核对 bootstrap 后再放行业务。标准 DeviceInfo、D22B、StorageIDs 不新增为必经步骤 | `CameraVendorOfficialGalleryStartupPolicyTest`、`CameraConnectionOrchestratorTest`、`DynamicProductionStrategyClosureTest`。回放 1/1、2/2、3/3、4/4、0/0、1/2 和截断。断言实际写值或零写入、写拒绝不查目录。低版本上机前仅作候选 |
 | M5 · `catalog/CameraCatalogRuntime.kt`、`catalog/CameraMediaFilterEngine.kt`、`gallery/CameraGallerySession.kt`、`service/gallery/PtpCameraGallerySource.kt` | 保留 query 与已安装快照身份分离。日期、排序、下载状态用本地投影。远端筛选和卡槽先证实描述符、原条件和槽位映射，再在独占操作内写、读回、重查、安装。失败恢复并读回，未知时禁止用旧句柄下载。未证实时隐藏远端操作 | `CameraCatalogRuntimeTest`、`CameraMediaFilterEngineTest`、`CameraGallerySessionTest`、`PtpGalleryDirectoryTest`。两个查询反序完成、两卡同 handle、零项、合法空筛选、缩略图迟到。不得闪空、错片或触发第二次首读。无映射时不假设槽 1 |
 | M6 · `protocol/PtpCommands.kt`、`download/CameraDownloadRuntime.kt`、`download/MediaStoreDownloadSink.kt`、`quickdownload/QuickDownloadUseCase.kt` | 保留手动和快速共用下载路径。先准备模式再取 fresh ObjectInfo，禁止失败后拿未经核实的旧变体长度判成功。接收、校验、提交、读回、历史逐步记账。区分取消和本地待提交，原图与压缩独立校验。SAF 单独验证 provider 权限与读回 | `CameraDownloadRuntimeTest`、`MediaStoreDownloadSinkTest`、`DownloadSinkReconciliationTest`、`QuickDownloadUseCaseTest`。短读、超长、同长度坏数据、更新零行、提交后崩溃、同任务重放。不得残片 DONE、重复 URI 或重复历史。不启用无依据的 D235 窗口或字节续传 |
 | M7 · `AppPermissionPolicy.kt`、`runtime/service/CameraRuntimeServicePolicy.kt`、`runtime/service/CameraRuntimeService.kt`、`runtime/service/CameraRuntimeDatabaseFactory.kt`、`persistence/RoomRuntimeJournal.kt` | 基线连接中已要求前台服务，TransportReady 才申请锁。分别验证服务启动资格与持锁时机，不提前持锁。旋转复用会话，进程重建只对账持久化状态。升级步骤见第 4 节 | `AppPermissionPolicyTest`、`CameraRuntimeServiceLifecycleTest`、`CameraRuntimeServicePolicyTest`、`CameraRuntimeDatabaseFactoryTest`、`RoomRuntimeJournalTest`。权限撤销、后台启动被拒、重复绑定、锁屏、强杀、恢复确认。旧回调不得解绑新网络，不自动重放写入 |
 
-## 3. 下一笔可独立提交的改动 M1a
+## 3. 迁移后复核
 
-范围仅限 OpenSession 证据归属。请求参数仍默认 1，不改请求顺序、重试次数或版本。当前 [PTP 打开](../../../app/src/main/java/com/camtransfer/protocol/PtpConnection.kt#L165) 返回操作响应，[生产适配器](../../../app/src/main/java/com/camtransfer/runtime/connection/FujifilmProtocolEngine.kt#L965) 取其 transactionId 填 sessionID。两者恰好相等时常规测试发现不了。应用 UUID 和 INIT ACK 的 connectionNumber 保持独立。
-
-- [x] 在 `T/runtime/connection/ProductionFujifilmProtocolEngineAdapterTest.kt` 中加入 session number 与 transaction ID 的分离断言。
-
-```kotlin
-assertTrue(!productionSource.contains("sessionID = response.transactionId"))
-assertTrue(productionSource.contains("sessionID = response.sessionNumber.toUInt().toString()"))
-```
-
-- [x] 在 `T/protocol/PtpConnectionInitFallbackTest.kt` 中用 INIT connection number 42、OpenSession number 7、响应 TID 1 的回放验证分离。
-
-```kotlin
-val opened = connection.openSessionOnce(sessionNumber = 7)
-assertEquals(42, init.connectionNumber)
-assertEquals(7, opened.sessionNumber)
-assertEquals(1, opened.response.transactionId)
-assertEquals(bytesAfterInit + 16, socket.output.size())
-val request = java.nio.ByteBuffer.wrap(socket.output.toByteArray())
-    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-assertEquals(1, request.getInt(bytesAfterInit + 8))
-assertEquals(7, request.getInt(bytesAfterInit + 12))
-```
-
-- [x] 在 `M/protocol/PtpConnection.kt` 增加 `PtpOpenSessionResult`，保留 session number 和响应事务号。
-
-```kotlin
-data class PtpOpenSessionResult(val sessionNumber: Int, val response: PtpOperationResponse)
-```
-
-```kotlin
-suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOpenSessionResult {
-    val response = sendCommand(PtpOpCode.OPEN_SESSION, listOf(sessionNumber))
-    sessionOpen = true
-    return PtpOpenSessionResult(sessionNumber, response)
-}
-```
-
-- [x] 在 `M/runtime/connection/FujifilmProtocolEngine.kt` 使用 session number 作为连接证据，保留资源先登记。
-
-```kotlin
-val response = connection.openSessionOnce()
-FujifilmOpenCameraSessionResult(
-    sessionID = response.sessionNumber.toUInt().toString(),
-    handle = OpenPtpSessionHandle(connection),
-    resource = resource,
-)
-```
-
-- [x] 定向测试通过并提交为 `f5a90016`。这不证明响应与请求已逐包核对，M1b 仍待实施。
-
-```bash
-./gradlew --offline :app:testDebugUnitTest \
-  --tests '*PtpConnectionInitFallbackTest' \
-  --tests '*ProductionFujifilmProtocolEngineAdapterTest'
-git diff --check
-```
+| 关口 | 代码证据及复测 |
+|---|---|
+| 会话与事务 | [生产实现](../../../app/src/main/java/com/camtransfer/protocol/PtpConnection.kt) 中 OpenSession 默认请求 1。`PtpConnectionInitFallbackTest` 分离 INIT 42、OpenSession 7、事务 1。`PtpReadLimitsTest` 拒绝过长包与错操作码，不把事务号当会话号 |
+| 首目录 | [回放](../../../app/src/test/java/com/camtransfer/protocol/PtpGalleryDirectoryTest.kt) 连续两轮主查询均不提供 9051 响应，目录必须保持相机顺序，空项不得触发重查。M0 历史的格式扩展已删除，混合格式完整性列入设备必测 |
+| 恢复 | `DefaultCameraSessionRuntimeTest` 覆盖前台重入、失效确认、放弃后重新准入、关闭时等待者取消。`CameraDownloadRuntimeTest` 覆盖已完成项跳过与未完成项二次核验。`MediaStoreDownloadSinkTest` 验证写入前归属、发布时条件变更和无摘要旧记录 |
+| 生命周期 | `CameraRuntimeServiceLifecycleTest` 验证旧服务异步清理时不允许第二个服务接管。实际销毁时延、锁续期和系统强杀仍需设备取证 |
+| 日志 | `57f9c37d` 只读核对脚本提供阶段、行号、个数和逐项字节数。汇总不参与运行时控制 |
 
 ## 4. 从旧安装升级与回退
 
@@ -117,8 +68,8 @@ git diff --check
 
 ## 5. 每批核验和 M8 删除门槛
 
-- [ ] 先用第 2 节对应测试类做回归。以下为 M2 的可运行示例。Gradle 缓存不完整时首次去掉 `--offline`。Git 未跟踪 wrapper JAR 的新工作树可用已验证的本地 Gradle 8.9。
-- [ ] 每批先执行定向测试再执行全量测试，单独留存两次 XML。检查实际测试数大于零，失败、错误为零，跳过项逐条解释。构建和 lint 分开记录。
+- [x] 已对关键批次做定向回归。以下为 M2 的可运行示例。Gradle 缓存不完整时首次去掉 `--offline`。Git 未跟踪 wrapper JAR 的新工作树可用已验证的本地 Gradle 8.9。
+- [x] 集成后执行全量、Debug、lint 和未签名 Release。XML 目录由 Gradle 覆盖，未按每个提交分别归档。检查实际测试数大于零，失败、错误为零，跳过项逐条解释。构建和 lint 分开记录。
 
 ```bash
 git status --short --branch
@@ -134,16 +85,16 @@ shasum -a 256 app/build/outputs/apk/debug/app-debug.apk
 adb devices -l
 ```
 
-- [ ] 在 `M` 检查以下生产引用。只允许服务创建 Runtime、Wi-Fi 媒体端口启动协议目录。ViewModel 当前经显式用户意图发送 LoadGallery，页面重组、空列表不得触发。旧路径删除前先证明没有用户功能、恢复或测试依赖。
+- [x] 在 `M` 检查以下生产引用。只允许服务创建 Runtime、Wi-Fi 媒体端口启动协议目录。ViewModel 经用户意图发送 LoadGallery，Runtime 可在快速下载结束后按返回策略重新加载，页面重组、空列表不得触发。旧路径删除前先证明没有用户功能、恢复或测试依赖。
 
 ```bash
 rg -n 'DefaultCameraSessionRuntime\(|loadCameraVendorGalleryObjectHandles\(|CameraRuntimeCommand.LoadGallery\(' app/src/main/java
 rg -n 'CameraGalleryConnectionCoordinator|CameraSessionKeepAliveService|class TransferService|class ConnectionViewModel' app/src/main/java app/src/main/AndroidManifest.xml
 ```
 
-- [ ] 第二条应零匹配。第一条区分类声明、调用和测试替身。保留已有 Runtime 和媒体调度器，不新增并列 Coordinator、独立重试注册中心或第二份目录。`CameraService` 的必要适配能力迁完才可删除。禁止按旧文件清单直接删除。
+- [x] 第二条零匹配。第一条区分类声明、调用和测试替身。保留已有 Runtime 和媒体调度器，不新增并列 Coordinator、独立重试注册中心或第二份目录。`CameraService` 的必要适配能力迁完才可删除。禁止按旧文件清单直接删除。
 - [ ] 同签名覆盖升级后先复连原相机，保留配对。另测首次配对。按协议族、固件、Android 29–30、31–32、33、34–35、OEM、单卡及多卡记录覆盖。分别记录 BLE 授权、AP ready、目标 Network 与 IPv4、PTP INIT 与 OpenSession、业务协商、目录完整、GalleryReady、首缩略图及文件提交。取消、拒绝和不支持单列。
 - [ ] 回归历史问题。滚动超过 60 张后回滚，切高清，至少下载 3 张逐项检查 DONE，返回时分别继续与暂停，测试断网、锁屏、强杀恢复。原图对比源摘要，压缩检查格式、尺寸和解码。记录每组成功数/尝试数、失败阶段、耗时分布、恢复结果。无同条件数据不做稳定性排名。
 - [ ] 远程拍摄需独立触发证据、事件和新对象确认，结果未知不重发。监看需有界帧队列及停止回收证明。Darkroom 仅消费读回通过的本地资产。未获证据维持关闭。最后只横向检查 iOS 的用户可见结果，差异回到 Android 与官方行为核查。
 
-**本次计划复审结论**　主链代码迁移和本地证据闭环已完成，当前分支可以进入真机验收。Android 终态仍不是“全机型已证明”的终态。未完成的是物理设备、不同 Android OEM、普通与 RED 跨固件、双卡真实切换、系统权限撤销、锁屏/强杀恢复以及同签名覆盖升级。没有新增未被 XApp 或现有 Android 证据确认的协议动作。远程拍摄、实时监看和 Darkroom 只保留边界与关闭态。
+**本次计划复审结论**　当前主链已通过本地自动化，允许进入设备验收。全功能终态仍有发布阻塞。未完成的是物理设备、不同 Android OEM、普通与 RED 跨固件、双卡真实切换、系统权限撤销、锁屏/强杀恢复以及同签名覆盖升级。没有新增未被 XApp 或现有 Android 证据确认的协议动作。远程拍摄、实时监看和 Darkroom 只保留边界与关闭态。

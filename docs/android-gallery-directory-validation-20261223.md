@@ -2,6 +2,8 @@
 
 2026-12-23，基线为本地 main 的 `95c9befc`。此提交已合入 `f3e5c847`，两个提交的 app 目录树均为 `f8f27b17`。旧工作区 `e3d90d16` 的历史问题须在此基线上逐项复核。未合入其他工作区的本地修改。
 
+> 以下为 M0 历史记录。`ae7c8ebe` 已删除启动时无条件写入格式条件和扩大目录的路径。当前采用相机实际返回的整表，ObjectInfo 确认格式。事务校验已经落地，详见[集成复审](verification/2026-12-23-android-runtime-closure.md)。
+
 ## 生产路径
 
 `DefaultCameraSessionRuntime.loadGallery` 通过 Catalog 与媒体调度器进入 `VendorWifiTransportOperations.queryCatalog`。只有 `PtpVendorWifiMediaPort.loadCatalog` 调用 `PtpConnection.loadCameraVendorGalleryObjectHandles`。协议层完成校验并交付目录，Runtime 安装后发布 Gallery。目录完成、GalleryReady 和下载成功分别验收。
