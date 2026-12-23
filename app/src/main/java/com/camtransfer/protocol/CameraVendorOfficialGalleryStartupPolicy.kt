@@ -13,6 +13,8 @@ enum class CameraVendorOfficialGalleryStartupOperation {
     GetSpecifiedObjectHandles,
 }
 
+internal class InvalidGalleryVersion(message: String) : IllegalArgumentException(message)
+
 object CameraVendorOfficialGalleryStartupPolicy {
     /** Highest function version supported by this app, according to the XApp flow. */
     const val MAX_SUPPORTED_FUNCTION_VERSION = 3
@@ -45,16 +47,16 @@ object CameraVendorOfficialGalleryStartupPolicy {
         )
 
     fun functionVersion(data: ByteArray): Int {
-        require(data.size >= 4) { "Function version response too short: ${data.size}" }
+        if (data.size != 4) throw InvalidGalleryVersion("Invalid function version width: ${data.size}")
         return ByteBuffer.wrap(data, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
     }
 
     fun selectFunctionVersion(firstRead: Int, secondRead: Int): Int {
-        require(firstRead == secondRead) {
-            "Function version reads disagree: first=$firstRead second=$secondRead"
+        if (firstRead != secondRead) {
+            throw InvalidGalleryVersion("Function version reads disagree: first=$firstRead second=$secondRead")
         }
-        require(firstRead in 1..MAX_SUPPORTED_FUNCTION_VERSION) {
-            "Unsupported camera function version: $firstRead"
+        if (firstRead !in 1..MAX_SUPPORTED_FUNCTION_VERSION) {
+            throw InvalidGalleryVersion("Unsupported camera function version: $firstRead")
         }
         return firstRead
     }

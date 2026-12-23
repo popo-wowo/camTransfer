@@ -60,6 +60,14 @@ class WifiConnectorLifecycleTest {
     }
 
     @Test
+    fun lostNetworkBeforeSessionRegistrationCannotPublishMediaPort() {
+        val service = com.camtransfer.service.CameraService(context)
+        val identity = CameraSessionIdentity(UUID.randomUUID(), "camera-a", CameraTransportKind.WIFI_PTP, 7)
+        val result = runCatching { service.bindTransportSession(identity) }
+        assertTrue(result.exceptionOrNull() is IllegalStateException)
+    }
+
+    @Test
     fun currentLossKeepsTheInstalledSessionIdentity() = runBlocking {
         val (network, capabilities) = setupNetwork("CAMERA")
         val events = mutableListOf<WifiTransportEvent>()

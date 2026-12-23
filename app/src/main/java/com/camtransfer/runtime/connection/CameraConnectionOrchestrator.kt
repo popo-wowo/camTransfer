@@ -22,6 +22,9 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import com.camtransfer.protocol.CameraVendorPtpInitPolicy
+import com.camtransfer.protocol.InvalidGalleryVersion
+import com.camtransfer.protocol.PtpOperationRejectedException
+import com.camtransfer.protocol.PtpResponseCode
 
 data class CameraConnectionTimeoutPolicy(
     val attemptTimeoutMillis: Long,
@@ -35,6 +38,13 @@ class CameraConnectionException(
     val failure: CameraConnectionFailure,
     cause: Throwable? = null,
 ) : RuntimeException(failure.detail, cause)
+
+private fun CameraConnectionException.hasPermanentNegotiationFailure(): Boolean =
+    generateSequence(cause) { it.cause }.any {
+        it is InvalidGalleryVersion || (it is PtpOperationRejectedException &&
+            (it.responseCode == PtpResponseCode.OPERATION_NOT_SUPPORTED ||
+                it.responseCode == PtpResponseCode.PARAMETER_NOT_SUPPORTED))
+    }
 
 private class AttemptCleanupException(
     val primary: Throwable,
@@ -524,7 +534,8 @@ class CameraConnectionOrchestrator(
                     failure.failure.kind == CameraConnectionFailureKind.SESSION_NEGOTIATION_FAILED ||
                     failure.failure.kind == CameraConnectionFailureKind.GALLERY_BOOTSTRAP_FAILED ||
                     failure.isFallbackEligiblePtpInitRejection()
-                val willRetry = failure.cause !is AttemptCleanupException &&
+                val willRetry = !failure.hasPermanentNegotiationFailure() &&
+                    failure.cause !is AttemptCleanupException &&
                     failure.cause?.suppressedExceptions?.isEmpty() != false &&
                     failure.failure.kind != CameraConnectionFailureKind.STALE_GENERATION &&
                     failure.failure.kind != CameraConnectionFailureKind.IDENTITY_MISMATCH &&
@@ -634,7 +645,8 @@ class CameraConnectionOrchestrator(
                 )
                 lastFailure = failure(failureKind(barrier), barrier, cause.message ?: "camera-open stage failed", cause)
             }
-            if (lastFailure.cause?.suppressedExceptions?.isEmpty() == false) throw lastFailure
+            if (lastFailure.hasPermanentNegotiationFailure() ||
+                lastFailure.cause?.suppressedExceptions?.isEmpty() == false) throw lastFailure
             if (attemptIndex + 1 < maxAttempts && plan.retryPolicy.backoffMillis > 0) {
                 kotlinx.coroutines.delay(plan.retryPolicy.backoffMillis)
             }

@@ -191,7 +191,7 @@ object CameraVendorLegacyPacketDecoder {
             )
             12 -> PtpPacket(
                 PtpPacketType.OPERATION_RESPONSE,
-                byteArrayOf(0x01, 0x20) + body.copyOfRange(2, minOf(body.size, 6)),
+                byteArrayOf(0x01, 0x20) + (if (body.size >= 6) body.copyOfRange(2, 6) else byteArrayOf()),
                 transactionId = body.takeIf { it.size >= 6 }?.let { leInt(it, 2) },
             )
             else -> PtpPacket(kind, body)
@@ -224,7 +224,12 @@ internal object CameraVendorLegacyPacketNormalizer {
         return 0
     }
 
-    fun normalizeDataPayload(opCode: Int, packetIndex: Int, payload: ByteArray): ByteArray {
+    fun normalizeDataPayload(
+        opCode: Int,
+        packetIndex: Int,
+        payload: ByteArray,
+        expectedTransactionId: Int? = null,
+    ): ByteArray {
         if (opCode != PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE) return payload
         if (packetIndex != 0) return payload
         if (payload.size < 20) return payload
@@ -234,6 +239,14 @@ internal object CameraVendorLegacyPacketNormalizer {
         val nestedOpCode = uint16(payload, 10)
         val firstCount = uint32(payload, 0)
         val secondCount = uint32(payload, 16)
+        if (expectedTransactionId != null && nestedKind == 2 && nestedOpCode == opCode &&
+            firstCount == secondCount && (nestedLength == payload.size - 4 || nestedLength > payload.size)
+        ) {
+            val innerId = uint32(payload, 12)
+            if (innerId != expectedTransactionId) {
+                throw PtpTransactionMismatchException(expectedTransactionId, innerId, opCode)
+            }
+        }
         if (
             nestedLength == payload.size - 4 &&
             nestedKind == 2 &&

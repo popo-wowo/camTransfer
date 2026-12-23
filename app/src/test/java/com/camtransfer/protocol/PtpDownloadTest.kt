@@ -62,6 +62,19 @@ class PtpDownloadTest {
         val error = runCatching { session.getObject(9) }.exceptionOrNull()
         assertTrue(error is CancellationException)
         assertEquals(1, interruptions)
+        // An exception during the packet read leaves the stream unsynchronized.
+        assertEquals(false, resetRead)
+    }
+
+    @Test
+    fun cancellationBetweenPacketsResetsTheAcceptedMode() = runBlocking {
+        var resetRead = false
+        val session = session(info(jpeg.size), listOf(jpeg), reset = { resetRead = true })
+        val sink = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray) { throw CancellationException("sink stopped") }
+        }
+        val error = runCatching { session.writeObjectToStream(9, output = sink) }.exceptionOrNull()
+        assertTrue(error is CancellationException)
         assertTrue(resetRead)
     }
 
@@ -89,8 +102,8 @@ class PtpDownloadTest {
         val socket = FakeSocket(object : ByteArrayInputStream(stream.toByteArray()) {
             private var didInterrupt = false
             override fun read(bytes: ByteArray, off: Int, len: Int): Int {
-                if (pos == beforeReset && interrupted != null) {
-                    if (!didInterrupt) {
+                if (pos == beforeReset) {
+                    if (interrupted != null && !didInterrupt) {
                         didInterrupt = true
                         interrupted()
                     }

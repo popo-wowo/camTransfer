@@ -55,7 +55,7 @@ internal class PtpVendorWifiMediaPort(
         // PtpConnection performs blocking packet I/O inside its command mutex. Cancellation is
         // observed only after that I/O returns to a coroutine boundary, so the packet transaction
         // has already reached a safe boundary when Scheduler asks for drain confirmation.
-        return PhysicalCleanupOutcome.DRAINED
+        return if (connection.isConnected) PhysicalCleanupOutcome.DRAINED else PhysicalCleanupOutcome.CLOSED
     }
 
     override suspend fun close(reason: String): PhysicalCleanupOutcome {

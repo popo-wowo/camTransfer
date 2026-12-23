@@ -271,6 +271,29 @@ class CameraMediaSchedulerTest {
     }
 
     @Test
+    fun cancelledCommandWithClosedSocketTerminatesAdmissionOnce() = runBlocking {
+        val script = FakeTransportScript()
+            .enqueueSuspending("thumbnail:7")
+            .enqueue("drain:READ_THUMBNAIL", PhysicalCleanupOutcome.CLOSED)
+        val identity = sessionIdentity()
+        val losses = mutableListOf<CameraMediaTransportLoss>()
+        val session = ActiveCameraSession.create(
+            identity = identity,
+            capabilities = CameraMediaCapabilities.wifiPtpDefaults(),
+            operations = ScriptedTransportOperations(script, identity),
+            onTransportLost = { losses += it },
+        )
+        val gallery = session.acquireGalleryAccess("cancelled").gateway
+        val thumbnail = async { gallery.readThumbnail(mediaReference(7, identity.sessionID)) }
+        script.awaitCallStarted("thumbnail:7")
+        thumbnail.cancelAndJoin()
+        val result = runCatching { gallery.readThumbnail(mediaReference(8, identity.sessionID)) }
+        assertTrue(result.exceptionOrNull() is IllegalStateException)
+        assertEquals(identity, losses.single().identity)
+        assertEquals(listOf("thumbnail:7", "drain:READ_THUMBNAIL"), script.calls)
+    }
+
+    @Test
     fun downloadExclusiveCancelsAndDrainsAdmittedGalleryWorkBeforeStarting() = runBlocking {
         val script = FakeTransportScript()
             .enqueueSuspending("thumbnail:7")

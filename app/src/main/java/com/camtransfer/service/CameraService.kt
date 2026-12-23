@@ -181,7 +181,10 @@ class CameraService(private val context: Context) {
     }
 
     internal fun bindTransportSession(identity: CameraSessionIdentity) {
-        wifiConnector.bindTransportSession(identity)?.let(onTransportBinding)
+        val binding = checkNotNull(wifiConnector.bindTransportSession(identity)) {
+            "Camera Wi-Fi route lost before media session registration"
+        }
+        onTransportBinding(binding)
     }
 
     internal fun productionConnectionPrimitives(): VendorWifiProductionConnectionPrimitives =

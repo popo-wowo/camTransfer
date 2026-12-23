@@ -202,6 +202,37 @@ internal class CameraMediaScheduler(
             operation = operation,
         )
         val startedAt = System.nanoTime()
+        suspend fun reportTransportLoss(error: Throwable, causeKind: CameraMediaTransportCauseKind) {
+            transportTerminal = true
+            emitCommandEvent(
+                event = CameraRuntimeEvent.TRANSPORT_LOST,
+                command = context,
+                handle = handle,
+                outcome = CameraRuntimeOutcome.FAILED,
+                elapsedMs = elapsedMillis(startedAt),
+                transport = CameraRuntimeDiagnosticCode.of(identity.transport.name),
+                errorType = CameraRuntimeDiagnosticCode.of(causeKind.name),
+                retryDisposition = CameraRuntimeDiagnosticCode.of("TERMINAL"),
+            )
+            if (transportLossReported.compareAndSet(false, true)) {
+                try {
+                    withContext(NonCancellable) {
+                        onTransportLost(
+                            CameraMediaTransportLoss(
+                                identity = identity,
+                                operation = operation,
+                                causeKind = causeKind,
+                                commandID = context.commandID,
+                                cause = error,
+                            ),
+                        )
+                    }
+                } catch (notificationFailure: Throwable) {
+                    error.addSuppressed(notificationFailure)
+                }
+            }
+        }
+
         var registered = false
         var granted = false
         var terminalError: Throwable? = null
@@ -242,39 +273,14 @@ internal class CameraMediaScheduler(
                         errorType = CameraRuntimeDiagnosticCode.of("CANCELLED"),
                         cleanupOutcome = CameraRuntimeDiagnosticCode.of(cleanup.name),
                     )
-                    check(cleanup == PhysicalCleanupOutcome.DRAINED || cleanup == PhysicalCleanupOutcome.CLOSED)
+                    if (cleanup == PhysicalCleanupOutcome.CLOSED && !closed) {
+                        reportTransportLoss(error, CameraMediaTransportCauseKind.CLOSED_CHANNEL)
+                    }
                     throw error
                 } catch (error: Throwable) {
                     val causeKind = CameraMediaTransportFailurePolicy.causeKind(error)
                     if (causeKind != null) {
-                        transportTerminal = true
-                        emitCommandEvent(
-                            event = CameraRuntimeEvent.TRANSPORT_LOST,
-                            command = context,
-                            handle = handle,
-                            outcome = CameraRuntimeOutcome.FAILED,
-                            elapsedMs = elapsedMillis(startedAt),
-                            transport = CameraRuntimeDiagnosticCode.of(identity.transport.name),
-                            errorType = CameraRuntimeDiagnosticCode.of(causeKind.name),
-                            retryDisposition = CameraRuntimeDiagnosticCode.of("TERMINAL"),
-                        )
-                        if (transportLossReported.compareAndSet(false, true)) {
-                            try {
-                                withContext(NonCancellable) {
-                                    onTransportLost(
-                                        CameraMediaTransportLoss(
-                                            identity = identity,
-                                            operation = operation,
-                                            causeKind = causeKind,
-                                            commandID = context.commandID,
-                                            cause = error,
-                                        ),
-                                    )
-                                }
-                            } catch (notificationFailure: Throwable) {
-                                error.addSuppressed(notificationFailure)
-                            }
-                        }
+                        reportTransportLoss(error, causeKind)
                     }
                     throw error
                 }

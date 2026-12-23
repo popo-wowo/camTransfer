@@ -441,6 +441,19 @@ class CameraConnectionOrchestratorTest {
     }
 
     @Test
+    fun invalidFunctionEvidenceStopsAtFirstRoundWithoutBootstrap() = runTest {
+        val engine = ScriptedEngine(afterCall = { stage ->
+            if (stage == "inspectGalleryFunction") {
+                com.camtransfer.protocol.CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(1, 2)
+            }
+        })
+        val result = runCatching { orchestrator(engine, useBaselineRetryPolicy = true).connect() }
+        assertTrue(result.exceptionOrNull() is CameraConnectionException)
+        assertEquals(1, engine.calls.count { it == "openPtpTransport" })
+        assertFalse(engine.calls.contains("prepareGallerySession"))
+    }
+
+    @Test
     fun completeRoundsRetryRequiredFunctionInspectAndBootstrapFromFreshTransport() = runTest {
         listOf("inspectGalleryFunction", "prepareGallerySession").forEach { failedStage ->
             val engine = ScriptedEngine(failOnceAt = failedStage)

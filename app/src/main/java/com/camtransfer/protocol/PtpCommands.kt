@@ -9,11 +9,11 @@ import com.camtransfer.media.CameraEncodedValidation
 import com.camtransfer.media.CameraPreviewPayloadValidator
 import com.camtransfer.media.CameraMediaTransportFailurePolicy
 import com.camtransfer.service.DiagnosticLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flow
 import java.io.OutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -148,6 +148,7 @@ class PtpCommands(
             val primeStartedMs = SystemClock.elapsedRealtime()
             runCatching { getCameraVendorObjectInfo(handle) }
                 .recoverCatching { vendorError ->
+                    vendorError.rethrowTransportOrCancellation()
                     diagnostic(
                         "Thumbnail vendor context prime failed handle=$handle " +
                             "elapsedMs=${SystemClock.elapsedRealtime() - primeStartedMs} " +
@@ -166,6 +167,7 @@ class PtpCommands(
                     )
                 }
                 .onFailure { error ->
+                    error.rethrowTransportOrCancellation()
                     diagnostic(
                         "Thumbnail context prime failed handle=$handle " +
                             "elapsedMs=${SystemClock.elapsedRealtime() - primeStartedMs} error=${error.message}",
@@ -186,6 +188,7 @@ class PtpCommands(
                     )
                 }
                 .onFailure { error ->
+                    error.rethrowTransportOrCancellation()
                     diagnostic(
                         "Thumbnail standard object info failed handle=$handle " +
                             "elapsedMs=${SystemClock.elapsedRealtime() - infoStartedMs} error=${error.message}",
@@ -200,6 +203,7 @@ class PtpCommands(
                 readTimeoutMs = CameraVendorThumbnailReadPolicy.STANDARD_THUMB_TIMEOUT_MS,
             )
         }.onFailure { error ->
+            error.rethrowTransportOrCancellation()
             diagnostic(
                 "Thumbnail standard failed handle=$handle " +
                     "elapsedMs=${SystemClock.elapsedRealtime() - standardStartedMs} " +
@@ -255,8 +259,9 @@ class PtpCommands(
         val startedMs = SystemClock.elapsedRealtime()
         val prepareProperty = CameraVendorPreviewImageReadPolicy.prepareProperty()
         val resetProperty = CameraVendorPreviewImageReadPolicy.resetProperty(prepareProperty)
+        currentCoroutineContext().ensureActive()
+        val prepareResponse = withContext(NonCancellable) { setDeviceProperty(prepareProperty) }
         try {
-            val prepareResponse = setDeviceProperty(prepareProperty)
             diagnostic(
                 "Preview mode prepare handle=$handle prop=0x${prepareProperty.code.toString(16)} " +
                     "value=${prepareProperty.value} response=0x${prepareResponse.responseCode.toString(16)}",
@@ -292,17 +297,21 @@ class PtpCommands(
             diagnostic(message)
             return image
         } finally {
-            runCatching {
-                val response = setDeviceProperty(resetProperty)
-                diagnostic(
-                    "Preview mode reset handle=$handle prop=0x${resetProperty.code.toString(16)} " +
-                        "value=${resetProperty.value} response=0x${response.responseCode.toString(16)}",
-                )
-            }.onFailure {
-                Log.d(TAG, "Preview mode reset failed: ${it.message}")
-                diagnostic("Preview mode reset failed handle=$handle error=${it.message}")
-                if (CameraMediaTransportFailurePolicy.isFatal(it)) throw it
-            }
+            if (connection.hasTransport) resetMode(resetProperty)
+        }
+    }
+
+    private fun Throwable.rethrowTransportOrCancellation() {
+        if (this is CancellationException || CameraMediaTransportFailurePolicy.isFatal(this)) throw this
+    }
+
+    private suspend fun resetMode(property: CameraVendorDevicePropertyValue) = withContext(NonCancellable) {
+        try {
+            setDeviceProperty(property)
+        } catch (rejection: PtpOperationRejectedException) {
+            // A completed write with an unconfirmed reset must not leak into the next read.
+            connection.disconnect()
+            throw java.net.SocketException("Camera mode reset rejected").apply { initCause(rejection) }
         }
     }
 
@@ -316,8 +325,8 @@ class PtpCommands(
             val requestSize = minOf(readSize, maxBytes - offset)
             val chunk = try {
                 getPartialObject(handle, offset, requestSize)
-            } catch (e: Throwable) {
-                if (readSize > CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE) {
+            } catch (e: PtpOperationRejectedException) {
+                if (e.responseCode == PtpResponseCode.PARAMETER_NOT_SUPPORTED && readSize > CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE) {
                     readSize = CameraVendorReferenceApp.PARTIAL_INITIAL_READ_SIZE
                     continue
                 }
@@ -362,7 +371,6 @@ class PtpCommands(
         output: OutputStream,
     ): Long {
         val resetProperties = mutableListOf<CameraVendorDevicePropertyValue>()
-        var canReset = true
         try {
             Log.d(TAG, "Download stream prepare handle=$handle expectedSize=$expectedSize mode=$downloadMode")
             for (code in listOf(
@@ -371,8 +379,7 @@ class PtpCommands(
             )) {
                 try {
                     connection.readDeviceProperty(code)
-                } catch (error: IllegalStateException) {
-                    if (error is CancellationException || error is PtpTransactionMismatchException) throw error
+                } catch (error: PtpOperationRejectedException) {
                     Log.d(TAG, "Optional download property unavailable code=$code")
                 }
             }
@@ -405,14 +412,8 @@ class PtpCommands(
                 throw IOException("Download requires streaming output")
             }
             return readObjectByPartialObjectsToStream(freshInfo, size, output)
-        } catch (error: Throwable) {
-            canReset = error !is PtpTransactionMismatchException &&
-                !CameraMediaTransportFailurePolicy.isFatal(error)
-            throw error
         } finally {
-            if (canReset && resetProperties.isNotEmpty()) withContext(NonCancellable) {
-                resetProperties.asReversed().forEach { setDeviceProperty(it) }
-            }
+            if (connection.hasTransport) resetProperties.asReversed().forEach { resetMode(it) }
         }
     }
 

@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -14,6 +15,7 @@ import java.io.EOFException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.net.SocketFactory
@@ -44,7 +46,7 @@ data class PtpInitAcknowledgement(
     val connectionNumber: Int,
 )
 
-private class PtpOperationRejectedException(opCode: Int, val responseCode: Int) : IllegalStateException(
+internal class PtpOperationRejectedException(opCode: Int, val responseCode: Int) : IllegalStateException(
     "PTP operation 0x${opCode.toString(16)} returned 0x${responseCode.toString(16)}",
 )
 
@@ -52,7 +54,7 @@ class PtpTransactionMismatchException(
     val expectedTransactionId: Int,
     val actualTransactionId: Int?,
     val opCode: Int,
-) : IllegalStateException(
+) : SocketException(
     "PTP operation 0x${opCode.toString(16)} transaction mismatch " +
         "expected=$expectedTransactionId actual=${actualTransactionId ?: "missing"}",
 )
@@ -67,16 +69,16 @@ data class CameraVendorFunctionInspection(
 )
 
 class PtpConnection {
-    private var cmdSocket: Socket? = null
+    @Volatile private var cmdSocket: Socket? = null
     private var transactionId = 0
-    private var sessionOpen = false
+    @Volatile private var sessionOpen = false
     private val commandMutex = Mutex()
     @Volatile
     internal var directory: SpecifiedHandleSnapshot? = null
         private set
 
     val isConnected: Boolean get() = sessionOpen
-    val nextTransactionId: Int get() = ++transactionId
+    internal val hasTransport: Boolean get() = cmdSocket != null
 
     suspend fun connect(
         host: String = CameraVendorConst.DEFAULT_CAMERA_IP,
@@ -89,7 +91,6 @@ class PtpConnection {
         onInitPacket: (label: String, socketLocalIp: String?, clientIp: String?, packet: ByteArray) -> Unit = { _, _, _, _ -> },
     ) {
         disconnect()
-        resetProtocolState()
         var lastError: Throwable? = null
         for (variant in CameraVendorPtpInitPolicy.legacyInitVariants()) {
             try {
@@ -98,19 +99,22 @@ class PtpConnection {
                 lastError = null
                 break
             } catch (error: Throwable) {
+                closeTransportSocket()
                 if (error is CancellationException) throw error
                 lastError = error
-                Log.w(TAG, "PTP INIT variant failed: ${variant.label}: $error")
-                closeTransportSocket()
+                Log.w(TAG, "PTP INIT variant failed: ${variant.label}: ${error.javaClass.simpleName}")
             }
         }
         if (lastError != null || cmdSocket == null) {
             throw lastError ?: IllegalStateException("PTP INIT failed")
         }
 
-        openSessionOnce()
-        if (confirmGalleryMode) {
-            confirmCameraVendorGalleryMode()
+        try {
+            openSessionOnce()
+            if (confirmGalleryMode) confirmCameraVendorGalleryMode()
+        } catch (error: Throwable) {
+            closeTransportSocket()
+            throw error
         }
     }
 
@@ -178,101 +182,80 @@ class PtpConnection {
 
     suspend fun openSessionOnce(sessionNumber: Int = 1): PtpOpenSessionResult {
         val response = sendCommand(PtpOpCode.OPEN_SESSION, listOf(sessionNumber))
-        sessionOpen = true
         return PtpOpenSessionResult(sessionNumber, response)
     }
 
     suspend fun confirmCameraVendorGalleryMode() {
         val inspection = inspectCameraVendorGalleryFunctionOnce()
         bootstrapCameraVendorGallerySessionOnce(inspection)
-        sessionOpen = true
     }
 
-    suspend fun sendCommand(opCode: Int, params: List<Int> = emptyList()): PtpOperationResponse {
-        val socket = cmdSocket ?: throw IllegalStateException("Not connected to camera")
-        return commandMutex.withLock {
-            withContext(Dispatchers.IO) {
-                val tid = nextTransactionId
-                val packet = PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params)
-                socket.getOutputStream().write(packet)
-                socket.getOutputStream().flush()
-                try {
-                    readOperationResponse(socket.getInputStream(), opCode, tid)
-                } catch (error: PtpTransactionMismatchException) {
-                    closeTransportSocket(socket)
-                    throw error
-                }
-            }
-        }
-    }
+    suspend fun sendCommand(opCode: Int, params: List<Int> = emptyList()): PtpOperationResponse =
+        commandTransaction(opCode, params) { input, tid -> readOperationResponse(input, opCode, tid) }
 
     suspend fun sendCommandWithData(
         opCode: Int,
         params: List<Int> = emptyList(),
         data: ByteArray,
-    ): PtpOperationResponse {
-        val socket = cmdSocket ?: throw IllegalStateException("Not connected to camera")
-        return commandMutex.withLock {
-            withContext(Dispatchers.IO) {
-                val tid = nextTransactionId
-                socket.getOutputStream().write(
-                    PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params)
-                )
-                socket.getOutputStream().write(
-                    PtpPacketBuilder.buildCameraVendorLegacyDataOutRequest(opCode, tid, data)
-                )
-                socket.getOutputStream().flush()
-                try {
-                    readOperationResponse(socket.getInputStream(), opCode, tid)
-                } catch (error: PtpTransactionMismatchException) {
-                    closeTransportSocket(socket)
-                    throw error
-                }
-            }
-        }
+    ): PtpOperationResponse = commandTransaction(opCode, params, data = data) { input, tid ->
+        readOperationResponse(input, opCode, tid)
     }
 
     suspend fun sendCommandGetData(
         opCode: Int,
         params: List<Int> = emptyList(),
         readTimeoutMs: Int? = null,
-    ): ByteArray {
-        val socket = cmdSocket ?: throw IllegalStateException("Not connected to camera")
-        return commandMutex.withLock {
-            withContext(Dispatchers.IO) {
-                val originalTimeout = socket.soTimeout
+    ): ByteArray = commandTransaction(opCode, params, readTimeoutMs = readTimeoutMs) { input, tid ->
+        readDataPhase(input, opCode, legacyPacketTraceLabel(opCode, params), tid)
+    }
+
+    // A single reader owns the stream from the first write through the matching terminal
+    // response. Never continue on a socket after a partial write, framing error or timeout.
+    private suspend fun <T> commandTransaction(
+        opCode: Int,
+        params: List<Int>,
+        data: ByteArray? = null,
+        readTimeoutMs: Int? = null,
+        socket: Socket = cmdSocket ?: throw SocketException("PTP transport is closed"),
+        read: (InputStream, Int) -> T,
+    ): T = commandMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (socket !== cmdSocket) throw SocketException("PTP transport changed before admission")
+            try {
+                val previousTimeout = socket.soTimeout
                 if (readTimeoutMs != null) socket.soTimeout = readTimeoutMs
-                val tid = nextTransactionId
-                val traceLabel = legacyPacketTraceLabel(opCode, params)
-                try {
-                    if (traceLabel != null) {
-                        Log.d(
-                            TAG,
-                            "Legacy command start label=$traceLabel op=0x${opCode.toString(16)} " +
-                                "tid=$tid timeoutMs=${readTimeoutMs ?: originalTimeout} params=$params",
-                        )
-                    }
-                    socket.getOutputStream().write(
-                        PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params)
-                    )
-                    socket.getOutputStream().flush()
-                    try {
-                        readDataPhase(socket.getInputStream(), opCode, traceLabel, tid)
-                    } catch (error: PtpTransactionMismatchException) {
-                        closeTransportSocket(socket)
-                        throw error
-                    }
-                } catch (error: Throwable) {
-                    if (traceLabel != null) {
-                        Log.d(
-                            TAG,
-                            "Legacy command failed label=$traceLabel op=0x${opCode.toString(16)} " +
-                                "tid=$tid timeoutMs=${readTimeoutMs ?: originalTimeout} error=${error.message}",
-                        )
-                    }
-                    throw error
+                val tid = ++transactionId
+                val output = socket.getOutputStream()
+                output.write(PtpPacketBuilder.buildCameraVendorLegacyOperationRequest(opCode, tid, params))
+                if (data != null) {
+                    output.write(PtpPacketBuilder.buildCameraVendorLegacyDataOutRequest(opCode, tid, data))
+                }
+                output.flush()
+                val result = try {
+                    read(socket.getInputStream(), tid)
                 } finally {
-                    if (readTimeoutMs != null) socket.soTimeout = originalTimeout
+                    if (readTimeoutMs != null && !socket.isClosed) {
+                        runCatching { socket.soTimeout = previousTimeout }
+                    }
+                }
+                if (opCode == PtpOpCode.OPEN_SESSION) sessionOpen = true
+                if (opCode == PtpOpCode.CLOSE_SESSION) sessionOpen = false
+                result
+            } catch (rejection: PtpOperationRejectedException) {
+                // Fully consumed, synchronized response. Optional operations can be unavailable.
+                throw rejection
+            } catch (failure: Throwable) {
+                invalidateTransport(socket)
+                when (failure) {
+                    is IllegalArgumentException -> throw IllegalArgumentException(
+                        failure.message, SocketException("Invalid PTP frame").apply { initCause(failure) },
+                    )
+                    is IllegalStateException, is java.io.IOException -> {
+                        if (failure is CancellationException || failure is SocketException ||
+                            failure is java.net.SocketTimeoutException || failure is EOFException) throw failure
+                        throw SocketException("PTP transaction failed").apply { initCause(failure) }
+                    }
+                    else -> throw failure
                 }
             }
         }
@@ -283,24 +266,32 @@ class PtpConnection {
     }
 
     suspend fun disconnect() {
-        val socket = cmdSocket
-        if (sessionOpen && socket != null) {
-            runCatching { sendCommand(PtpOpCode.CLOSE_SESSION) }
+        val socket = cmdSocket ?: return
+        try {
+            if (sessionOpen) runCatching {
+                commandTransaction(PtpOpCode.CLOSE_SESSION, emptyList(), socket = socket) { input, tid ->
+                    readOperationResponse(input, PtpOpCode.CLOSE_SESSION, tid)
+                }
+            }
+        } finally {
+            closeTransportSocket(socket)
         }
-        sessionOpen = false
-        closeTransportSocket(socket)
-        resetProtocolState()
     }
 
     private suspend fun closeTransportSocket(socket: Socket? = cmdSocket) {
-        withContext(Dispatchers.IO) { runCatching { socket?.close() } }
-        if (cmdSocket === socket) cmdSocket = null
-        sessionOpen = false
+        if (socket == null) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            commandMutex.withLock { invalidateTransport(socket) }
+        }
     }
 
-    private fun resetProtocolState() {
+    private fun invalidateTransport(socket: Socket) {
+        runCatching { socket.close() }
+        if (cmdSocket !== socket) return
+        sessionOpen = false
         transactionId = 0
         directory = null
+        cmdSocket = null
     }
 
     suspend fun inspectCameraVendorGalleryFunctionOnce(): CameraVendorFunctionInspection {
@@ -346,6 +337,11 @@ class PtpConnection {
     suspend fun bootstrapCameraVendorGallerySessionOnce(
         inspection: CameraVendorFunctionInspection,
     ): CameraVendorFunctionInspection {
+        val selected = CameraVendorOfficialGalleryStartupPolicy.selectFunctionVersion(
+            inspection.firstFunctionVersion?.toInt() ?: 0,
+            inspection.cameraFunctionVersion?.toInt() ?: 0,
+        )
+        require(inspection.selectedFunctionVersion == selected.toUInt()) { "Inconsistent function selection" }
         Log.d(
             TAG,
             "Gallery setup DF28 writing official function version " +
@@ -457,7 +453,7 @@ class PtpConnection {
                 return
             } catch (e: Throwable) {
                 lastError = e
-                if (index == 2 || !e.message.orEmpty().contains("0x2019")) throw e
+                if (index == 2 || e !is PtpOperationRejectedException || e.responseCode != 0x2019) throw e
                 val delayMs = 500L * (index + 1)
                 Log.d(
                     TAG,
@@ -498,35 +494,15 @@ class PtpConnection {
     }
 
     private suspend fun resetOfficialCompressionModeForGalleryStartup() {
-        val d226Ms = SystemClock.elapsedRealtime()
-        runCatching {
-            setDevicePropertyUInt16(CameraVendorDevicePropCode.IMAGE_FORCE_COMPRESSION, 0)
-        }.onSuccess {
-            Log.d(
-                TAG,
-                "Gallery setup D226 compression reset elapsedMs=${SystemClock.elapsedRealtime() - d226Ms} " +
-                    "response=0x${it.responseCode.toString(16)}",
-            )
-        }.onFailure {
-            Log.d(
-                TAG,
-                "Gallery setup D226 compression reset failed elapsedMs=${SystemClock.elapsedRealtime() - d226Ms}: ${it.message}",
-            )
-        }
-        val d227Ms = SystemClock.elapsedRealtime()
-        runCatching {
-            setDevicePropertyUInt16(CameraVendorDevicePropCode.IMAGE_COMPRESSION_REAL_INFO, 0)
-        }.onSuccess {
-            Log.d(
-                TAG,
-                "Gallery setup D227 compression reset elapsedMs=${SystemClock.elapsedRealtime() - d227Ms} " +
-                    "response=0x${it.responseCode.toString(16)}",
-            )
-        }.onFailure {
-            Log.d(
-                TAG,
-                "Gallery setup D227 compression reset failed elapsedMs=${SystemClock.elapsedRealtime() - d227Ms}: ${it.message}",
-            )
+        for (code in listOf(
+            CameraVendorDevicePropCode.IMAGE_FORCE_COMPRESSION,
+            CameraVendorDevicePropCode.IMAGE_COMPRESSION_REAL_INFO,
+        )) {
+            try {
+                setDevicePropertyUInt16(code, 0)
+            } catch (rejection: PtpOperationRejectedException) {
+                Log.d(TAG, "Optional gallery reset rejected: ${rejection.message}")
+            }
         }
     }
 
@@ -544,12 +520,6 @@ class PtpConnection {
             val snapshot = try {
                 traceGalleryStartupStep("D604-format-$label") { readSpecifiedHandlesForFormatMask(label, mask) }
             } catch (error: PtpOperationRejectedException) {
-                when (error.responseCode) {
-                    PtpResponseCode.SESSION_NOT_OPEN,
-                    PtpResponseCode.INVALID_TRANSACTION_ID,
-                    PtpResponseCode.INCOMPLETE_TRANSFER,
-                    -> throw error
-                }
                 Log.d(TAG, "FormatSpecifiedHandles $label unavailable: ${error.message}")
                 continue
             } ?: continue
@@ -677,6 +647,7 @@ class PtpConnection {
                         opCode = opCode,
                         packetIndex = packetIndex - 1,
                         payload = packet.payload,
+                        expectedTransactionId = expectedTransactionId,
                     )
                     chunks.add(normalizedPayload)
                     if (traceLabel != null) {
@@ -733,6 +704,12 @@ class PtpConnection {
         while (offset + 4 <= payload.size) {
             params.add(ByteBuffer.wrap(payload, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int)
             offset += 4
+        }
+        if (responseCode == PtpResponseCode.SESSION_NOT_OPEN ||
+            responseCode == PtpResponseCode.INVALID_TRANSACTION_ID ||
+            responseCode == PtpResponseCode.INCOMPLETE_TRANSFER
+        ) {
+            throw SocketException("PTP operation 0x${opCode.toString(16)} invalidated session: 0x${responseCode.toString(16)}")
         }
         if (responseCode != PtpResponseCode.OK) {
             throw PtpOperationRejectedException(opCode, responseCode)
@@ -815,7 +792,7 @@ class PtpConnection {
                             "head=${tail.headHex(32)}",
                     )
                 }
-                return PtpPacket(packet.type, packet.payload + tail)
+                return packet.copy(payload = packet.payload + tail)
             }
         }
         return packet

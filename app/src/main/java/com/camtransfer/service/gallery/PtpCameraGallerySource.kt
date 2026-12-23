@@ -1,6 +1,8 @@
 package com.camtransfer.service.gallery
 
 import android.content.Context
+import com.camtransfer.media.CameraMediaTransportFailurePolicy
+import kotlinx.coroutines.CancellationException
 import com.camtransfer.model.CameraFile
 import com.camtransfer.model.CameraFileFormatHint
 import com.camtransfer.model.ObjectInfo
@@ -95,6 +97,7 @@ class PtpCameraGallerySource(
                 )
             }
             .onFailure { error ->
+                if (error is CancellationException || CameraMediaTransportFailurePolicy.isFatal(error)) throw error
                 DiagnosticLog.append(context, TAG, "Resolve file metadata failed handle=$handle", error)
             }
             .getOrNull()
