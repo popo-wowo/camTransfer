@@ -335,7 +335,7 @@ class MediaStoreDownloadSink internal constructor(
         }
 
         override fun openInput(uri: String): InputStream = requireNotNull(resolver.openInputStream(Uri.parse(uri)))
-        override fun openOutput(uri: String): OutputStream = requireNotNull(resolver.openOutputStream(Uri.parse(uri), "w"))
+        override fun openOutput(uri: String): OutputStream = requireNotNull(resolver.openOutputStream(Uri.parse(uri), "wt"))
 
         override fun publish(uri: String, displayName: String): Int = resolver.update(
             Uri.parse(uri), ContentValues().apply {
