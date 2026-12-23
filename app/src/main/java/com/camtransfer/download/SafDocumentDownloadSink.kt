@@ -2,6 +2,7 @@ package com.camtransfer.download
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import java.io.OutputStream
 
@@ -23,6 +24,7 @@ private class SafDownloadDocumentProvider(
         allocationKey: String,
         stagingDescriptor: String?,
     ): ProviderDownloadObject? {
+        requirePersistedAccess()
         if (stagingDescriptor != null) {
             val document = DocumentFile.fromSingleUri(context, Uri.parse(stagingDescriptor))
             if (document?.exists() == true) return objectFor(document, allocationKey)
@@ -34,7 +36,7 @@ private class SafDownloadDocumentProvider(
     }
 
     override suspend fun allocate(intent: DownloadSinkIntent): ProviderDownloadObject {
-        requirePersistedWritePermission()
+        requirePersistedAccess()
         val stagingName = "${stagingNamePrefix(intent.externalAllocationKey)}${intent.displayName}.part"
         val document = requireNotNull(requireTree().createFile(intent.mimeType, stagingName)) {
             "SAF provider failed to allocate staging document"
@@ -52,6 +54,7 @@ private class SafDownloadDocumentProvider(
         objectRef: ProviderDownloadObject,
         block: suspend (OutputStream) -> T,
     ): T {
+        requirePersistedAccess()
         val output = requireNotNull(resolver.openOutputStream(Uri.parse(objectRef.stagingDescriptor), "w")) {
             "SAF provider failed to open staging document"
         }
@@ -62,8 +65,14 @@ private class SafDownloadDocumentProvider(
         objectRef: ProviderDownloadObject,
         expectedBytes: Long,
     ): DownloadCommitResult {
-        val document = requireNotNull(DocumentFile.fromSingleUri(context, Uri.parse(objectRef.stagingDescriptor)))
-        check(document.renameTo(objectRef.finalDisplayName)) { "SAF provider failed to commit staging document" }
+        requirePersistedAccess()
+        val stagingUri = Uri.parse(objectRef.stagingDescriptor)
+        val staging = requireNotNull(DocumentFile.fromSingleUri(context, stagingUri))
+        check(expectedBytes > 0 && staging.length() == expectedBytes) { "SAF staging size mismatch" }
+        // SingleDocumentFile.renameTo is unsupported. The provider may return a different URI.
+        val uri = requireNotNull(DocumentsContract.renameDocument(resolver, stagingUri, objectRef.finalDisplayName))
+        val document = requireNotNull(DocumentFile.fromSingleUri(context, uri))
+        check(document.name == objectRef.finalDisplayName) { "SAF committed name mismatch" }
         val verifiedSize = document.length()
         check(verifiedSize == expectedBytes) {
             "SAF committed size mismatch: expected=$expectedBytes actual=$verifiedSize"
@@ -83,6 +92,7 @@ private class SafDownloadDocumentProvider(
             stagingDescriptor = document.uri.toString(),
             finalUri = if (isStaging) null else document.uri.toString(),
             committed = !isStaging,
+            observedSize = document.length(),
             finalDisplayName = name.removePrefix(stagingNamePrefix(allocationKey)).removeSuffix(".part"),
         )
     }
@@ -91,10 +101,10 @@ private class SafDownloadDocumentProvider(
         "invalid SAF tree URI"
     }
 
-    private fun requirePersistedWritePermission() {
-        check(context.contentResolver.persistedUriPermissions.any {
-            it.uri == treeUri && it.isWritePermission
-        }) { "SAF tree URI does not have persisted write permission" }
+    private fun requirePersistedAccess() {
+        if (resolver.persistedUriPermissions.none { it.uri == treeUri && it.isReadPermission && it.isWritePermission }) {
+            throw SecurityException("SAF tree requires persisted read and write permissions")
+        }
     }
 
     private fun stagingNamePrefix(allocationKey: String): String = ".camtransfer-$allocationKey-"

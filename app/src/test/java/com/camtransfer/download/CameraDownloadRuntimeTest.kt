@@ -679,6 +679,29 @@ class CameraDownloadRuntimeTest {
         assertEquals(DownloadCommitJournalPhase.COMPLETED, journal.downloadCommit(journal.downloadItems(batchID).single().itemID)?.commitStage)
     }
 
+    @Test
+    fun compressedRecoveryUsesTransferredLengthEvenWhenOriginalIsLarger() = runBlocking {
+        val identity = sessionIdentity()
+        val sink = CrashAfterPublishSink(journal)
+        val runtime = CameraDownloadRuntime(journal)
+        val original = media(identity, 1)
+        val selected = original.copy(identity = original.identity.copy(size = 120))
+        val request = DownloadBatchRequest(
+            origin = DownloadBatchOrigin.GALLERY_MANUAL,
+            completionPolicy = DownloadCompletionPolicy.KEEP_SESSION_AND_RETURN_GALLERY,
+            entitlementLeaseID = "compressed",
+            items = listOf(DownloadItemRequest(selected, DownloadTransferMode.COMPRESSED)),
+        )
+        assertTrue(runCatching {
+            runtime.execute(RecordingDownloadGateway(identity, mutableListOf()), request, sink)
+        }.isFailure)
+        val batch = requireNotNull(journal.findRecoverableBatch())
+        assertEquals(LocalDownloadReconcileResult.Completed, runtime.reconcileLocal(batch.batchID, sink))
+        assertEquals(3L, sink.lastIntent?.expectedBytes)
+        assertEquals(3L, journal.downloadItems(batch.batchID).single().bytesTransferred)
+        assertEquals(1, sink.publishCalls)
+    }
+
     private class RecordingDownloadGateway(
         override val identity: CameraSessionIdentity,
         private val events: MutableList<String>,

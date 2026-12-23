@@ -59,6 +59,7 @@ class DownloadSinkReconciliationTest {
             finalUri = "content://final/existing",
             committed = true,
             finalDisplayName = intent.displayName,
+            observedSize = 3,
         )
 
         val reconciliation = sink.reconcile(
@@ -73,7 +74,7 @@ class DownloadSinkReconciliationTest {
     }
 
     @Test
-    fun committedProviderObjectWithWrongSizeIsDeletedAndReallocated() = runBlocking {
+    fun committedProviderObjectWithWrongSizeIsPreservedAndBlocksReplay() = runBlocking {
         val provider = FakeProvider()
         val sink = ProviderBackedDownloadSink(DownloadSinkType.MEDIA_STORE, provider)
         val intent = intent().copy(expectedBytes = 10)
@@ -86,15 +87,17 @@ class DownloadSinkReconciliationTest {
             observedSize = 3,
         )
 
-        val reconciliation = sink.reconcile(
-            intent,
-            DownloadCommitJournalPhase.COMMIT_STARTED,
-            stagingDescriptor = "content://staging/truncated",
-            finalUri = null,
-        )
-
-        assertEquals(DownloadReconciliation.Allocate, reconciliation)
-        assertEquals(1, provider.deleteCalls)
+        val result = runCatching {
+            sink.reconcile(
+                intent,
+                DownloadCommitJournalPhase.COMMIT_STARTED,
+                stagingDescriptor = "content://staging/truncated",
+                finalUri = null,
+            )
+        }
+        assertTrue(result.isFailure)
+        assertEquals(0, provider.deleteCalls)
+        assertEquals(0, provider.allocateCalls)
     }
 
     private fun intent() = DownloadSinkIntent(
@@ -104,6 +107,7 @@ class DownloadSinkReconciliationTest {
         displayName = "DSCF0001.JPG",
         mimeType = "image/jpeg",
         relativePath = "Pictures/CamTransfer",
+        expectedBytes = 3,
     )
 
     private class FakeProvider : DownloadDocumentProvider {
