@@ -13,6 +13,7 @@ import com.camtransfer.download.DownloadCompletionPolicy
 import com.camtransfer.download.DownloadRecoveryPolicy
 import com.camtransfer.download.DownloadRuntimeState
 import com.camtransfer.download.DownloadSink
+import com.camtransfer.download.DownloadSinkFactory
 import com.camtransfer.download.DownloadStopDisposition
 import com.camtransfer.download.DownloadSubmissionAdmission
 import com.camtransfer.download.DownloadSubmissionAdmissionException
@@ -192,7 +193,19 @@ class DefaultCameraSessionRuntime(
     private val quickDownload: QuickDownloadUseCase = QuickDownloadUseCase(journal, telemetry = telemetry),
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val sinkFactory: DownloadSinkFactory? = null,
 ) : CameraSessionRuntime, ActiveSessionChildren {
+    private fun sinkForNewBatch(): DownloadSink = sinkFactory?.forNew() ?: sink
+
+    private suspend fun sinkForRecoveryBatch(batchID: UUID): DownloadSink {
+        var persistedType: String? = null
+        val items = journal.downloadItems(batchID)
+        for (item in items) {
+            persistedType = journal.downloadCommit(item.itemID)?.sinkType
+            if (persistedType != null) break
+        }
+        return sinkFactory?.forRecovery(persistedType) ?: sink
+    }
     private var galleryAccessPreparer: GalleryAccessPreparer? = null
     private var catalogReplacementAccessPreparer: CatalogReplacementAccessPreparer? = null
     private var metadataExpansionPreparer: MetadataExpansionPreparer? = null
@@ -582,7 +595,8 @@ class DefaultCameraSessionRuntime(
         publish(CameraRuntimeEvent.RecoveryChanged(CameraRecoveryState.LocalCommitRecovering(batch.batchID)))
         publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Recovering(batch.batchID)))
         localRecoveryJob = scope.launch {
-            val outcome = runCatching { downloadRuntime.reconcileLocal(batch.batchID, sink) }
+            val recoverySink = sinkForRecoveryBatch(batch.batchID)
+            val outcome = runCatching { downloadRuntime.reconcileLocal(batch.batchID, recoverySink) }
             mailbox.send(
                 Message.LocalRecoveryFinished(
                     attemptID,
@@ -1145,7 +1159,7 @@ class DefaultCameraSessionRuntime(
                 previousGallery = gallery.identity,
                 onFinished = { releaseDownloadAccess(session, access) },
             ) { onAccepted ->
-                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+                downloadRuntime.submit(access.gateway, submission, hydrated, sinkForNewBatch(), onAccepted)
             }.toString()
         } finally {
             if (!handedOff) withContext(NonCancellable) {
@@ -1259,7 +1273,7 @@ class DefaultCameraSessionRuntime(
                     }
                 },
             ) { onAccepted ->
-                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+                downloadRuntime.submit(access.gateway, submission, hydrated, sinkForNewBatch(), onAccepted)
             }.toString()
         } finally {
             if (!handedOff) withContext(NonCancellable) {
@@ -1375,7 +1389,7 @@ class DefaultCameraSessionRuntime(
                 previousGallery = null,
                 onFinished = { access.release() },
             ) { onAccepted ->
-                downloadRuntime.submit(access.gateway, submission, hydrated, sink, onAccepted)
+                downloadRuntime.submit(access.gateway, submission, hydrated, sinkForRecoveryBatch(batchID), onAccepted)
             }
         } finally {
             if (!handedOff) withContext(NonCancellable) {
@@ -1743,7 +1757,7 @@ class DefaultCameraSessionRuntime(
         localRecoveryJob?.cancelAndJoin()
         localRecoveryJob = null
         try {
-            check(downloadRuntime.discard(batchID, sink)) { "recovery batch changed" }
+            check(downloadRuntime.discard(batchID, sinkForRecoveryBatch(batchID))) { "recovery batch changed" }
         } catch (error: Throwable) {
             if (journal.findRecoverableBatch()?.batchID == batchID) {
                 publish(CameraRuntimeEvent.DownloadChanged(CameraDownloadState.Failed(batchID, recoverable = true)))

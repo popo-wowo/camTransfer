@@ -1,9 +1,15 @@
 package com.camtransfer.download
 
+import android.content.Context
+import android.net.Uri
 import com.camtransfer.media.CameraDownloadSink
 import com.camtransfer.persistence.DownloadCommitJournalPhase
+import com.camtransfer.service.DownloadFolderSaveMode
+import com.camtransfer.service.DownloadFolderSettingsStore
 import com.camtransfer.runtime.telemetry.CameraRuntimeCorrelationIDs
 import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetryContext
+import com.camtransfer.runtime.telemetry.CameraRuntimeTelemetrySink
+import com.camtransfer.media.CameraMediaReference
 import java.io.OutputStream
 import java.util.UUID
 
@@ -19,6 +25,8 @@ data class DownloadSinkIntent(
     val displayName: String,
     val mimeType: String,
     val relativePath: String,
+    /** The selected SAF tree, when the folder setting uses a custom tree. */
+    val customTreeUri: String? = null,
     val expectedBytes: Long = 0L,
     val telemetryContext: CameraRuntimeTelemetryContext? = null,
     val telemetryCorrelations: CameraRuntimeCorrelationIDs = CameraRuntimeCorrelationIDs(),
@@ -46,6 +54,88 @@ sealed interface DownloadReconciliation {
     data class AlreadyCommitted(
         val finalUri: String,
     ) : DownloadReconciliation
+}
+
+data class DownloadTargetResolution(
+    val relativePath: String,
+    val customTreeUri: String? = null,
+)
+
+/** Resolves the provider for a new batch and for a persisted recovery attempt. */
+interface DownloadSinkFactory {
+    fun forNew(): DownloadSink
+    fun forRecovery(persistedSinkType: String?): DownloadSink
+    fun targetForNew(media: CameraMediaReference): DownloadTargetResolution =
+        DownloadTargetResolution(MediaStoreCollectionPolicy.target(
+            media.identity.filename,
+            MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename),
+        ).relativePath)
+}
+
+class StaticDownloadSinkFactory(private val sink: DownloadSink) : DownloadSinkFactory {
+    override fun forNew(): DownloadSink = sink
+
+    override fun forRecovery(persistedSinkType: String?): DownloadSink = sink
+}
+
+/**
+ * Reads the user's folder setting at the operation boundary. Recovery keeps the
+ * persisted provider type so changing the default folder cannot replay a
+ * MediaStore commit through SAF or vice versa.
+ */
+class ConfiguredDownloadSinkFactory(
+    private val context: Context,
+    private val settingsStore: DownloadFolderSettingsStore = DownloadFolderSettingsStore(context),
+    private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+) : DownloadSinkFactory {
+    override fun forNew(): DownloadSink = sinkFor(settingsStore.load())
+
+    override fun forRecovery(persistedSinkType: String?): DownloadSink {
+        val settings = settingsStore.load()
+        return when (persistedSinkType) {
+            DownloadSinkType.SAF_DOCUMENT.name -> {
+                val uri = settings.customTreeUri?.let(Uri::parse)
+                    ?: throw SecurityException("recovery requires the previously selected SAF tree")
+                SafDocumentDownloadSink(context, uri)
+            }
+            DownloadSinkType.MEDIA_STORE.name -> MediaStoreDownloadSink(context, telemetry)
+            null -> sinkFor(settings)
+            else -> throw IllegalStateException("unknown persisted download sink: $persistedSinkType")
+        }
+    }
+
+    override fun targetForNew(media: CameraMediaReference): DownloadTargetResolution {
+        val settings = settingsStore.load()
+        val mimeType = MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename)
+        val mediaRoot = MediaStoreCollectionPolicy.target(media.identity.filename, mimeType)
+            .relativePath.substringBeforeLast('/')
+        val relativePath = if (settings.saveMode == DownloadFolderSaveMode.CUSTOM_TREE && !settings.customTreeUri.isNullOrBlank()) {
+            com.camtransfer.service.DownloadFolderPathPolicy.relativePath(
+                mediaRootDirectory = "",
+                settings = settings,
+                cameraDisplayName = media.identity.cameraID,
+                captureDate = media.identity.captureDate,
+            ).trim('/')
+        } else {
+            com.camtransfer.service.DownloadFolderPathPolicy.relativePath(
+                mediaRootDirectory = mediaRoot,
+                settings = settings,
+                cameraDisplayName = media.identity.cameraID,
+                captureDate = media.identity.captureDate,
+            )
+        }
+        return DownloadTargetResolution(
+            relativePath = relativePath,
+            customTreeUri = settings.customTreeUri,
+        )
+    }
+
+    private fun sinkFor(settings: com.camtransfer.service.DownloadFolderSettings): DownloadSink =
+        if (settings.saveMode == DownloadFolderSaveMode.CUSTOM_TREE && !settings.customTreeUri.isNullOrBlank()) {
+            SafDocumentDownloadSink(context, Uri.parse(settings.customTreeUri))
+        } else {
+            MediaStoreDownloadSink(context, telemetry)
+        }
 }
 
 interface DownloadAllocation : CameraDownloadSink {
@@ -102,6 +192,12 @@ interface DownloadDocumentProvider {
         allocationKey: String,
         stagingDescriptor: String? = null,
     ): ProviderDownloadObject?
+
+    suspend fun findInPath(
+        allocationKey: String,
+        stagingDescriptor: String? = null,
+        relativePath: String? = null,
+    ): ProviderDownloadObject? = find(allocationKey, stagingDescriptor)
     suspend fun allocate(intent: DownloadSinkIntent): ProviderDownloadObject
     suspend fun <T> write(
         objectRef: ProviderDownloadObject,
@@ -121,7 +217,8 @@ open class ProviderBackedDownloadSink(
     private val provider: DownloadDocumentProvider,
 ) : DownloadSink {
     override suspend fun acquire(intent: DownloadSinkIntent): DownloadAllocation {
-        val objectRef = provider.find(intent.externalAllocationKey) ?: provider.allocate(intent)
+        val objectRef = provider.findInPath(intent.externalAllocationKey, relativePath = intent.relativePath)
+            ?: provider.allocate(intent)
         check(!objectRef.committed) { "Refusing to overwrite a committed document" }
         return object : DownloadAllocation {
             override val stagingDescriptor: String = objectRef.stagingDescriptor
@@ -146,7 +243,11 @@ open class ProviderBackedDownloadSink(
         stagingDescriptor: String?,
         finalUri: String?,
     ): DownloadReconciliation {
-        val objectRef = provider.find(intent.externalAllocationKey, finalUri ?: stagingDescriptor)
+        val objectRef = provider.findInPath(
+            intent.externalAllocationKey,
+            finalUri ?: stagingDescriptor,
+            intent.relativePath,
+        )
         if (objectRef == null) {
             check(persistedPhase < DownloadCommitJournalPhase.PROVIDER_URI_PERSISTED) {
                 "Document publication outcome unknown, refusing duplicate allocation"
@@ -176,7 +277,7 @@ open class ProviderBackedDownloadSink(
         providerUri: String?,
     ) {
         if (stagingDescriptor == null) return
-        val objectRef = provider.find(intent.externalAllocationKey, stagingDescriptor) ?: return
+        val objectRef = provider.findInPath(intent.externalAllocationKey, stagingDescriptor, intent.relativePath) ?: return
         if (!objectRef.committed && objectRef.allocationKey == intent.externalAllocationKey &&
             objectRef.stagingDescriptor == stagingDescriptor && objectRef.finalDisplayName == intent.displayName
         ) provider.delete(objectRef)

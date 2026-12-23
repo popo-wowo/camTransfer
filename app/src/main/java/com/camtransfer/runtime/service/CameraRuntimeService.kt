@@ -18,6 +18,9 @@ import com.camtransfer.AppPermissionPolicy
 import com.camtransfer.R
 import com.camtransfer.service.DiagnosticLog
 import com.camtransfer.download.MediaStoreDownloadSink
+import com.camtransfer.download.ConfiguredDownloadSinkFactory
+import com.camtransfer.download.CameraDownloadRuntime
+import com.camtransfer.service.DownloadFolderSettingsStore
 import com.camtransfer.persistence.CamTransferDatabase
 import com.camtransfer.persistence.RoomRuntimeJournal
 import com.camtransfer.runtime.CameraSessionRuntime
@@ -83,12 +86,20 @@ class CameraRuntimeService : LifecycleService() {
         )
         database = CameraRuntimeDatabaseFactory.open(applicationContext, DATABASE_NAME)
         val journal = RoomRuntimeJournal(database)
-        val mediaStoreSink = MediaStoreDownloadSink(applicationContext, telemetry)
+        val folderSettingsStore = DownloadFolderSettingsStore(applicationContext)
+        val sinkFactory = ConfiguredDownloadSinkFactory(applicationContext, folderSettingsStore, telemetry)
+        val mediaStoreSink = sinkFactory.forNew()
         runtime = DefaultCameraSessionRuntime(
             scope = CoroutineScope(runtimeJob + Dispatchers.Default),
             journal = journal,
             mutation = SessionMutationCoordinator(sessionFactory),
             sink = mediaStoreSink,
+            sinkFactory = sinkFactory,
+            downloadRuntime = CameraDownloadRuntime(
+                journal = journal,
+                telemetry = telemetry,
+                sinkFactory = sinkFactory,
+            ),
             telemetry = telemetry,
             pairNewCamera = cameraService::pairNewCameraForRuntime,
             confirmPairing = cameraService::confirmPairingForRuntime,

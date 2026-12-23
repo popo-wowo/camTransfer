@@ -24,13 +24,22 @@ private class SafDownloadDocumentProvider(
         allocationKey: String,
         stagingDescriptor: String?,
     ): ProviderDownloadObject? {
+        return findInPath(allocationKey, stagingDescriptor, null)
+    }
+
+    override suspend fun findInPath(
+        allocationKey: String,
+        stagingDescriptor: String?,
+        relativePath: String?,
+    ): ProviderDownloadObject? {
         requirePersistedAccess()
         if (stagingDescriptor != null) {
             val document = DocumentFile.fromSingleUri(context, Uri.parse(stagingDescriptor))
             if (document?.exists() == true) return objectFor(document, allocationKey)
         }
         val prefix = stagingNamePrefix(allocationKey)
-        val document = requireTree().listFiles().firstOrNull { it.name?.startsWith(prefix) == true }
+        val document = locateDirectory(stagingDescriptor = null, relativePath = relativePath)
+            .listFiles().firstOrNull { it.name?.startsWith(prefix) == true }
             ?: return null
         return objectFor(document, allocationKey)
     }
@@ -38,7 +47,7 @@ private class SafDownloadDocumentProvider(
     override suspend fun allocate(intent: DownloadSinkIntent): ProviderDownloadObject {
         requirePersistedAccess()
         val stagingName = "${stagingNamePrefix(intent.externalAllocationKey)}${intent.displayName}.part"
-        val document = requireNotNull(requireTree().createFile(intent.mimeType, stagingName)) {
+        val document = requireNotNull(directoryFor(intent.relativePath).createFile(intent.mimeType, stagingName)) {
             "SAF provider failed to allocate staging document"
         }
         return ProviderDownloadObject(
@@ -100,6 +109,22 @@ private class SafDownloadDocumentProvider(
     private fun requireTree(): DocumentFile = requireNotNull(DocumentFile.fromTreeUri(context, treeUri)) {
         "invalid SAF tree URI"
     }
+
+    private fun directoryFor(relativePath: String): DocumentFile {
+        val root = requireTree()
+        val segments = relativePath.split('/').map(String::trim).filter(String::isNotEmpty)
+        return segments.fold(root) { parent, segment ->
+            parent.findFile(segment)?.takeIf { it.isDirectory }
+                ?: requireNotNull(parent.createDirectory(segment)) {
+                    "SAF provider failed to create directory: $segment"
+                }
+        }
+    }
+
+    /** Recovery lookup is intentionally conservative. The journal's target path is
+     * validated by the runtime and the provider URI remains the authoritative handle. */
+    private fun locateDirectory(stagingDescriptor: String?, relativePath: String?): DocumentFile =
+        if (!relativePath.isNullOrBlank()) directoryFor(relativePath) else requireTree()
 
     private fun requirePersistedAccess() {
         if (resolver.persistedUriPermissions.none { it.uri == treeUri && it.isReadPermission && it.isWritePermission }) {

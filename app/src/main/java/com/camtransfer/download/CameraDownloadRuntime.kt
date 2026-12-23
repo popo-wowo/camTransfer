@@ -40,6 +40,7 @@ class CameraDownloadRuntime(
     private val clock: () -> Long = System::currentTimeMillis,
     private val uuidFactory: () -> UUID = UUID::randomUUID,
     private val telemetry: CameraRuntimeTelemetrySink = CameraRuntimeTelemetrySink.NONE,
+    private val sinkFactory: DownloadSinkFactory? = null,
 ) {
     private val executionMutex = Mutex()
     private val stopRequests = ConcurrentHashMap<UUID, DownloadStopDisposition>()
@@ -891,24 +892,28 @@ class CameraDownloadRuntime(
         gateway: DownloadMediaGateway,
         record: DownloadItemJournalRecord,
         media: CameraMediaReference,
-    ) = DownloadSinkIntent(
-        itemID = record.itemID,
-        ordinal = record.ordinal,
-        externalAllocationKey = "${record.batchID}:${record.ordinal}",
-        displayName = media.identity.filename,
-        mimeType = MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename),
-        relativePath = MediaStoreCollectionPolicy.target(
-            media.identity.filename,
-            MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename),
-        ).relativePath,
-        expectedBytes = record.expectedBytes,
-        telemetryContext = telemetryContext(gateway.identity, CameraRuntimeExecutionState.DOWNLOADING),
-        telemetryCorrelations = CameraRuntimeCorrelationIDs(
-            batchID = CameraRuntimeCorrelationID.of(record.batchID.toString()),
-            submissionID = CameraRuntimeCorrelationID.of(record.batchID.toString()),
-            transferID = CameraRuntimeCorrelationID.of(record.itemID.toString()),
-        ),
-    )
+    ): DownloadSinkIntent {
+        val target = sinkFactory?.targetForNew(media)
+        return DownloadSinkIntent(
+            itemID = record.itemID,
+            ordinal = record.ordinal,
+            externalAllocationKey = "${record.batchID}:${record.ordinal}",
+            displayName = media.identity.filename,
+            mimeType = MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename),
+            relativePath = target?.relativePath ?: MediaStoreCollectionPolicy.target(
+                media.identity.filename,
+                MediaStoreCollectionPolicy.inferredMimeType(media.identity.filename),
+            ).relativePath,
+            customTreeUri = target?.customTreeUri,
+            expectedBytes = record.expectedBytes,
+            telemetryContext = telemetryContext(gateway.identity, CameraRuntimeExecutionState.DOWNLOADING),
+            telemetryCorrelations = CameraRuntimeCorrelationIDs(
+                batchID = CameraRuntimeCorrelationID.of(record.batchID.toString()),
+                submissionID = CameraRuntimeCorrelationID.of(record.batchID.toString()),
+                transferID = CameraRuntimeCorrelationID.of(record.itemID.toString()),
+            ),
+        )
+    }
 
     private fun emitSubmissionAccepted(
         gateway: DownloadMediaGateway,

@@ -329,10 +329,14 @@ class MediaStoreDownloadSink internal constructor(
 
         override fun insert(intent: DownloadSinkIntent): Uri {
             val target = MediaStoreCollectionPolicy.target(intent.displayName, intent.mimeType)
+            val configuredRelativePath = intent.relativePath.trim().trimEnd('/')
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, MediaStorePending.name(intent))
                 put(MediaStore.MediaColumns.MIME_TYPE, intent.mimeType.trim().lowercase())
-                put(MediaStore.MediaColumns.RELATIVE_PATH, target.relativePath)
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    configuredRelativePath.ifBlank { target.relativePath },
+                )
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             return requireNotNull(resolver.insert(MediaStorePending.collection(intent), values))
