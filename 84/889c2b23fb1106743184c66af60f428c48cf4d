@@ -1,0 +1,24 @@
+app/src/main/java/com/camtransfer/ble/CameraVendorBleHandshake.kt
+  d334a57e5c9ea1f9 43,122,140,162,178-188,261,274,282-286,294-295,301-306,319-324,335-337,349-354,443,538,567-568,1028-1052,1256,1259,1268,1272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "84889c2b23fb1106743184c66af60f428c48cf4d",
+  "prompts": {
+    "d334a57e5c9ea1f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29de3-bd24-7ce1-845e-5df81b7465cf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 1656,
+      "total_deletions": 0,
+      "accepted_lines": 7481,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/0e9047eee6941a2c387bebc7e7b4723b24c02657d9aa4a49310eeae6354124aa"
+    }
+  }
+}
