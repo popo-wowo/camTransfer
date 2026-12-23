@@ -618,11 +618,11 @@ class DefaultCameraSessionRuntime(
                 is GalleryIntentOperation.ActivateHd -> activateHd(message.state, operation)
                 GalleryIntentOperation.ExitHd -> exitHd(message.state)
             }
+            val published = accepted && awaitGalleryIntentPublication(message.state, message.operation)
             if (countsTowardDownloadSummary) {
-                if (accepted) downloadGalleryAcceptedCount += 1 else downloadGalleryRejectedCount += 1
+                if (published) downloadGalleryAcceptedCount += 1 else downloadGalleryRejectedCount += 1
             }
-            if (accepted) awaitGalleryIntentPublication(message.state, message.operation)
-            message.result.complete(accepted)
+            message.result.complete(published)
         } catch (error: Throwable) {
             if (countsTowardDownloadSummary) downloadGalleryRejectedCount += 1
             message.result.completeExceptionally(error)
@@ -695,21 +695,46 @@ class DefaultCameraSessionRuntime(
     private suspend fun awaitGalleryIntentPublication(
         state: GalleryIntentState,
         operation: GalleryIntentOperation,
-    ) {
+    ): Boolean {
         val targetMode = when (operation) {
             is GalleryIntentOperation.ActivateHd -> CameraGalleryMode.HIGH_DEFINITION_PREVIEW
             GalleryIntentOperation.ExitHd -> CameraGalleryMode.THUMBNAILS
-            is GalleryIntentOperation.SubmitViewport -> return
+            is GalleryIntentOperation.SubmitViewport -> return true
         }
+        return awaitGalleryModePublication(state.gallery, targetMode)
+    }
+
+    // Navigation must not expose the suspended worker from a preceding download.
+    // Only wait for the combined flow after the same owner has actually resumed.
+    private suspend fun awaitGalleryModePublication(
+        gallery: CameraGallerySession,
+        targetMode: CameraGalleryMode,
+    ): Boolean {
+        val catalog = gallery.snapshot.identity
+        fun resumed(): Boolean {
+            if (_gallerySession.value !== gallery || gallery.currentMode != targetMode ||
+                !catalogRuntime.isCurrentPublished(catalog)
+            ) return false
+            val thumbnails = gallery.thumbnailPipelineState.value
+            val hd = gallery.hdPreviewPipelineState.value
+            return when (targetMode) {
+                CameraGalleryMode.HIGH_DEFINITION_PREVIEW ->
+                    thumbnails.isSuspended && hd.focus != null && !hd.suspended && !hd.terminal
+                CameraGalleryMode.THUMBNAILS ->
+                    !thumbnails.isSuspended && !thumbnails.isCancelled && thumbnails.terminalFailure == null
+            }
+        }
+        if (!resumed()) return false
         galleryPresentation.first { presentation ->
-            presentation.catalog?.identity == state.catalog &&
-                presentation.mode == targetMode &&
+            !resumed() || (presentation.catalog?.identity == catalog && presentation.mode == targetMode &&
                 when (targetMode) {
                     CameraGalleryMode.HIGH_DEFINITION_PREVIEW ->
-                        presentation.thumbnails.isSuspended && presentation.hd?.focus != null
+                        presentation.thumbnails.isSuspended && presentation.hd?.suspended == false &&
+                            presentation.hd.focus == gallery.hdPreviewPipelineState.value.focus
                     CameraGalleryMode.THUMBNAILS -> !presentation.thumbnails.isSuspended
-                }
+                })
         }
+        return resumed()
     }
 
     private suspend fun handleTransportLost(message: Message.TransportLost) {
@@ -1499,9 +1524,12 @@ class DefaultCameraSessionRuntime(
         ) {
             DownloadTerminalRoute.ReturnToGallery -> {
                 val session = mutation.currentSession()?.identity
+                val gallery = _gallerySession.value
                 val canReuse = session != null && previousGallery != null &&
+                    gallery != null && gallery.snapshot.identity == previousGallery &&
                     catalogRuntime.isCurrentPublished(previousGallery) && galleryAccess != null && !reloadGallery
                 if (canReuse) {
+                    if (!awaitGalleryModePublication(gallery, gallery.currentMode)) return
                     publish(CameraRuntimeEvent.GalleryPublished(previousGallery, session.generation))
                     galleryAccess?.gateway?.let { startMetadataExpansion(it) }
                     publishNavigation(CameraRuntimeNavigationDestination.Gallery)

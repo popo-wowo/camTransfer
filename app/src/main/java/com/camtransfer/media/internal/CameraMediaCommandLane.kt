@@ -5,14 +5,16 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-internal class CameraMediaCommandLane {
-    private val stateMutex = Mutex()
+internal class CameraMediaCommandLane(
+    private val stateMutex: Mutex = Mutex(),
+) {
     private val waiters = mutableListOf<QueuedCommand>()
     private var active = false
     private var nextSequence = 0L
@@ -28,7 +30,8 @@ internal class CameraMediaCommandLane {
         try {
             return withContext(LaneExecution) { block() }
         } finally {
-            releaseNext()
+            // A cancelled owner still has to pass the lane on, even when the mutex is busy.
+            withContext(NonCancellable) { releaseNext() }
         }
     }
 
@@ -52,7 +55,7 @@ internal class CameraMediaCommandLane {
             try {
                 currentCoroutineContext().ensureActive()
             } catch (error: CancellationException) {
-                releaseNext()
+                withContext(NonCancellable) { releaseNext() }
                 throw error
             }
             return
@@ -61,10 +64,13 @@ internal class CameraMediaCommandLane {
         try {
             request.gate.await()
         } catch (error: CancellationException) {
-            val ownedLane = stateMutex.withLock {
-                if (waiters.remove(request)) false else request.granted
+            // The previous owner may already have handed this waiter the grant.
+            withContext(NonCancellable) {
+                val ownedLane = stateMutex.withLock {
+                    if (waiters.remove(request)) false else request.granted
+                }
+                if (ownedLane) releaseNext()
             }
-            if (ownedLane) releaseNext()
             throw error
         }
     }

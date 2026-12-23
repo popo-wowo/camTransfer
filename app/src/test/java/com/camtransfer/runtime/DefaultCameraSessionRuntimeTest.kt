@@ -117,6 +117,7 @@ class DefaultCameraSessionRuntimeTest {
         )
         runtime.send(envelope(CameraRuntimeCommand.Connect("camera-a"), "telemetry-connect", "camera-a"))
         runtime.send(envelope(CameraRuntimeCommand.LoadGallery("all"), "telemetry-gallery", "all"))
+        val previousNavigationID = requireNotNull(runtime.navigationEffect.value).effectID
         val batchID = UUID.randomUUID()
         runtime.send(
             envelope(
@@ -132,6 +133,8 @@ class DefaultCameraSessionRuntimeTest {
         downloadGate.complete(Unit)
         awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
 
+        // The reducer publishes Completed before finishDownload emits the request summary.
+        withTimeout(2_000) { runtime.navigationEffect.first { it != null && it.effectID > previousNavigationID } }
         val transitions = telemetry.events(DiagnosticRuntimeEvent.RUNTIME_EXECUTION_TRANSITION)
         val connecting = transitions.first { it.context.executionState == DiagnosticExecutionState.CONNECTING }
         val prepared = transitions.first { it.context.executionState == DiagnosticExecutionState.SESSION_PREPARED }
@@ -1274,6 +1277,7 @@ class DefaultCameraSessionRuntimeTest {
 
     @Test
     fun manualDownloadFromHdResumesHdOwnerWithoutStartingThumbnailWorker() = runBlocking {
+        val holdDownload = CompletableDeferred<Unit>()
         val metadataStarted = CompletableDeferred<Unit>()
         val operations = FakeOperations().apply {
             catalogMedia = listOf(
@@ -1285,6 +1289,7 @@ class DefaultCameraSessionRuntimeTest {
             )
             objectInfoGate = CompletableDeferred()
             objectInfoStarted = metadataStarted
+            downloadGate = holdDownload
         }
         val runtime = DefaultCameraSessionRuntime(
             journal,
@@ -1304,21 +1309,36 @@ class DefaultCameraSessionRuntimeTest {
             val previousNavigationID = requireNotNull(runtime.navigationEffect.value).effectID
             val catalog = requireNotNull(runtime.galleryPresentation.value.catalog)
             val batchID = UUID.randomUUID()
-            val result = runtime.send(envelope(
-                CameraRuntimeCommand.StartManualDownload(batchID, listOf(CameraRuntimeMediaKey.forMedia(catalog.media.first())), DownloadTransferMode.ORIGINAL),
-                "hd-download", batchID.toString(),
-            ))
+            val result = withTimeout(2_000) {
+                runtime.send(envelope(
+                    CameraRuntimeCommand.StartManualDownload(
+                        batchID,
+                        listOf(CameraRuntimeMediaKey.forMedia(catalog.media.first())),
+                        DownloadTransferMode.ORIGINAL,
+                    ),
+                    "hd-download", batchID.toString(),
+                ))
+            }
             assertTrue(result is CameraRuntimeCommandResult.Completed)
+            val suspended = withTimeout(2_000) {
+                runtime.galleryPresentation.first { it.hd?.suspended == true }
+            }
+            assertTrue(suspended.thumbnails.isSuspended)
+            assertEquals(previousNavigationID, runtime.navigationEffect.value?.effectID)
+            holdDownload.complete(Unit)
             awaitDownloadState(runtime) { it is CameraDownloadState.Completed }
             withTimeout(2_000) { runtime.navigationEffect.first { it != null && it.effectID > previousNavigationID } }
             val presentation = runtime.galleryPresentation.value
+            assertEquals(catalog.identity, presentation.catalog?.identity)
             assertEquals(CameraGalleryMode.HIGH_DEFINITION_PREVIEW, presentation.mode)
             assertTrue("HD presentation must retain thumbnail suspension", presentation.thumbnails.isSuspended)
             assertFalse(requireNotNull(presentation.hd).suspended)
             assertEquals("only selected download hydration may read ObjectInfo in HD", readsBeforeDownload + 1, operations.objectInfoReads)
             operations.objectInfoGate?.complete(Unit)
-            assertTrue(intents.exitHd())
+            assertTrue(withTimeout(2_000) { intents.exitHd() })
         } finally {
+            holdDownload.complete(Unit)
+            operations.objectInfoGate?.complete(Unit)
             runtime.close()
         }
     }
