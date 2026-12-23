@@ -20,21 +20,6 @@ object CameraVendorOfficialGalleryStartupPolicy {
     const val MAX_SUPPORTED_FUNCTION_VERSION = 3
     const val OPTIONAL_CONTEXT_PRIME_TIMEOUT_MS = 7_000
 
-    fun initialObjectFormatMask(): Int = CameraVendorSearchMode.ALL_FORMATS
-
-    fun expandedStillFormatMasks(): List<Int> =
-        listOf(
-            CameraVendorSearchMode.FORMAT_HEIF,
-            CameraVendorSearchMode.FORMAT_RAW,
-        )
-
-    fun formatHintMasks(): List<Int> =
-        listOf(
-            CameraVendorSearchMode.FORMAT_JPEG,
-            CameraVendorSearchMode.FORMAT_HEIF,
-            CameraVendorSearchMode.FORMAT_RAW,
-        )
-
     fun shouldReadCurrentObjectHandleSnapshotDuringBlockingStartup(): Boolean = false
 
     fun connectionStageOperations(): List<CameraVendorOfficialGalleryStartupOperation> =

@@ -420,10 +420,9 @@ class PtpConnection {
             expectedHandleCount = specifiedObjectCount,
             countsByDate = specifiedObjectCountsByDate,
         )
-        val base = SpecifiedHandleSnapshot(specifiedObjectCountsByDate, validatedHandles)
-        val complete = traceGalleryStartupStep("D604-format-hints-JPG-HEIF-RAW") {
-            readFormatHintSpecifiedHandlesForOfficialStartup(base)
-        }
+        // 9051 mutates camera-side search state. A 9050 descriptor alone does not
+        // prove the original selection, supported masks, or how to restore it.
+        val complete = SpecifiedHandleSnapshot(specifiedObjectCountsByDate, validatedHandles)
         directory = complete
         Log.d(
             TAG,
@@ -500,35 +499,6 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readFormatHintSpecifiedHandlesForOfficialStartup(
-        base: SpecifiedHandleSnapshot,
-    ): SpecifiedHandleSnapshot {
-        val byFormat = mutableMapOf(CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask() to base.handles)
-        for (mask in CameraVendorOfficialGalleryStartupPolicy.formatHintMasks()) {
-            val label = when (mask) {
-                CameraVendorSearchMode.FORMAT_JPEG -> "JPG"
-                CameraVendorSearchMode.FORMAT_HEIF -> "HEIF"
-                CameraVendorSearchMode.FORMAT_RAW -> "RAW"
-                else -> "0x${mask.toString(16)}"
-            }
-            val snapshot = try {
-                traceGalleryStartupStep("D604-format-$label") { readSpecifiedHandlesForFormatMask(label, mask) }
-            } catch (error: PtpOperationRejectedException) {
-                Log.d(TAG, "FormatSpecifiedHandles $label unavailable: ${error.message}")
-                continue
-            } ?: continue
-            byFormat[mask] = snapshot.handles
-            if (snapshot.handles.size <= base.handles.size) continue
-            if (!snapshot.handles.toHashSet().containsAll(base.handles)) {
-                Log.w(TAG, "FormatSpecifiedHandles $label missing base handles, retaining original catalog")
-                continue
-            }
-            Log.d(TAG, "FormatSpecifiedHandles $label promotedToInitial count=${snapshot.handles.size} previous=${base.handles.size}")
-            return snapshot.copy(byFormat = byFormat.toMap())
-        }
-        return base.copy(byFormat = byFormat.toMap())
-    }
-
     private suspend fun <T> traceGalleryStartupStep(label: String, block: suspend () -> T): T {
         val startedMs = SystemClock.elapsedRealtime()
         Log.d(TAG, "GalleryStartup step=$label start")
@@ -552,44 +522,9 @@ class PtpConnection {
         }
     }
 
-    private suspend fun readSpecifiedHandlesForFormatMask(label: String, mask: Int): SpecifiedHandleSnapshot? {
-        val payload = CameraVendorPtpDataParser.officialObjectFormatSearchModeAllPayload(mask)
-        val response = sendCommandWithData(PtpOpCode.CAMERA_VENDOR_SET_SEARCH_MODE_ALL, data = payload)
-        Log.d(
-            TAG,
-            "FormatSpecifiedHandles $label setSearchMode response=0x${response.responseCode.toString(16)} " +
-                "mask=$mask",
-        )
-        val groupsData = sendCommandGetData(
-            PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE,
-            listOf(0, CameraVendorReferenceApp.SPECIFIED_OBJECT_COUNT_LIMIT),
-        )
-        val countData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_COUNT)
-        val handlesData = readDeviceProperty(CameraVendorDevicePropCode.SPECIFIED_OBJECT_HANDLES)
-        // Only ignore bad optional evidence after all responses have been consumed.
-        // Framing errors, cancellation and transport loss must escape to the scheduler.
-        return try {
-            val groups = CameraVendorPtpDataParser.objectCountsByDate(groupsData)
-            val count = CameraVendorPtpDataParser.parseSpecifiedObjectCount(countData)
-            val handles = CameraVendorPtpDataParser.parseSpecifiedObjectHandles(handlesData, count)
-            CameraVendorGalleryDiscoveryPolicy.requireCompleteAuthoritativeEvidence(handles, count, groups)
-            Log.d(
-                TAG,
-                "FormatSpecifiedHandles $label " +
-                    "${CameraVendorGalleryDiagnosticPolicy.dateGroupSummary(groups)} " +
-                    CameraVendorGalleryDiagnosticPolicy.handleSummary(handles, count),
-            )
-            SpecifiedHandleSnapshot(groups, handles)
-        } catch (error: IllegalArgumentException) {
-            Log.w(TAG, "FormatSpecifiedHandles $label invalid evidence: ${error.message}")
-            null
-        }
-    }
-
     internal data class SpecifiedHandleSnapshot(
         val groups: List<CameraVendorObjectCountByDate>,
         val handles: List<Int>,
-        val byFormat: Map<Int, List<Int>> = emptyMap(),
     )
 
     suspend fun readDeviceProperty(code: Int, readTimeoutMs: Int? = null): ByteArray =
@@ -606,7 +541,7 @@ class PtpConnection {
         opCode: Int,
         expectedTransactionId: Int,
     ): PtpOperationResponse {
-        val packet = readLegacyPacket(input, traceLabel = null, packetIndex = 0, opCode = opCode)
+        val packet = readLegacyPacket(input, traceLabel = null, packetIndex = 0, opCode = opCode, remainingData = 0)
         if (packet.type != PtpPacketType.OPERATION_RESPONSE) {
             throw IllegalStateException("Expected OperationResponse, got 0x${packet.type.toString(16)}")
         }
@@ -621,9 +556,12 @@ class PtpConnection {
         expectedTransactionId: Int,
     ): ByteArray {
         val chunks = mutableListOf<ByteArray>()
+        var total = 0
         var packetIndex = 0
         while (true) {
-            val packet = readLegacyPacket(input, traceLabel, packetIndex++, opCode)
+            require(packetIndex < PtpReadLimits.TRANSACTION_PACKETS) { "Too many PTP packets in transaction" }
+            val remaining = PtpReadLimits.TRANSACTION_DATA_BYTES - total
+            val packet = readLegacyPacket(input, traceLabel, packetIndex++, opCode, remaining)
             checkTransaction(packet.transactionId, expectedTransactionId, opCode)
             when (packet.type) {
                 PtpPacketType.START_DATA_PACKET -> {
@@ -638,7 +576,9 @@ class PtpConnection {
                         payload = packet.payload,
                         expectedTransactionId = expectedTransactionId,
                     )
-                    chunks.add(normalizedPayload)
+                    require(normalizedPayload.size <= remaining) { "PTP transaction data budget exceeded" }
+                    total += normalizedPayload.size
+                    if (normalizedPayload.isNotEmpty()) chunks.add(normalizedPayload)
                     if (traceLabel != null) {
                         Log.d(
                             TAG,
@@ -650,7 +590,7 @@ class PtpConnection {
                 }
                 PtpPacketType.OPERATION_RESPONSE -> {
                     parseOperationResponse(packet.payload, opCode)
-                    val total = chunks.sumOf { it.size }
+                    if (chunks.size == 1) return chunks.single()
                     val data = ByteArray(total)
                     var offset = 0
                     for (chunk in chunks) {
@@ -708,12 +648,18 @@ class PtpConnection {
         val header = input.readExactly(8)
         val length = ByteBuffer.wrap(header, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
         val type = ByteBuffer.wrap(header, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        require(length >= 8) { "Invalid PTP packet length: $length" }
+        require(length in 8..PtpReadLimits.CONTROL_PACKET_BYTES) { "Invalid PTP packet length: $length" }
         val payload = input.readExactly(length - 8)
         return PtpPacket(type, payload)
     }
 
-    private fun readLegacyPacket(input: InputStream, traceLabel: String?, packetIndex: Int, opCode: Int): PtpPacket {
+    private fun readLegacyPacket(
+        input: InputStream,
+        traceLabel: String?,
+        packetIndex: Int,
+        opCode: Int,
+        remainingData: Int,
+    ): PtpPacket {
         val header = try {
             input.readExactly(4)
         } catch (error: Throwable) {
@@ -729,10 +675,20 @@ class PtpConnection {
                 "Legacy packet header label=$traceLabel index=$packetIndex length=$length",
             )
         }
-        require(length >= 6) { "Invalid legacy PTP packet length: $length" }
-        val remainingLength = length - 4
-        val rest = try {
-            input.readExactly(remainingLength)
+        require(length in 6..PtpReadLimits.LEGACY_PACKET_BYTES) { "Invalid legacy PTP packet length: $length" }
+        val kindBytes = input.readExactly(2)
+        val kind = ByteBuffer.wrap(kindBytes).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xffff
+        if (kind == 2 || kind == 21) {
+            require(length - 12 <= remainingData) { "PTP transaction data budget exceeded" }
+        } else {
+            require(length <= PtpReadLimits.CONTROL_PACKET_BYTES) { "Oversized legacy control packet: $length" }
+        }
+        val raw = ByteArray(length)
+        header.copyInto(raw)
+        kindBytes.copyInto(raw, 4)
+        val remainingLength = length - 6
+        try {
+            input.fillExactly(raw, 6)
         } catch (error: Throwable) {
             if (traceLabel != null) {
                 Log.d(
@@ -743,15 +699,13 @@ class PtpConnection {
             }
             throw error
         }
-        val raw = header + rest
         if (traceLabel != null) {
-            val kind = ByteBuffer.wrap(raw, 4, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
             Log.d(
                 TAG,
                 "Legacy packet raw label=$traceLabel index=$packetIndex length=$length kind=0x${kind.toString(16)}",
             )
         }
-        val packet = CameraVendorLegacyPacketDecoder.decode(raw)
+        val packet = CameraVendorLegacyPacketDecoder.decode(raw, expectedOpCode = opCode)
         if (packet.type == PtpPacketType.DATA_PACKET) {
             val additionalTailBytes = CameraVendorLegacyPacketNormalizer.additionalTailBytesForDataPayload(
                 opCode = opCode,
@@ -759,6 +713,9 @@ class PtpConnection {
                 payload = packet.payload,
             )
             if (additionalTailBytes > 0) {
+                require(additionalTailBytes <= remainingData - packet.payload.size) {
+                    "PTP transaction tail exceeds data budget"
+                }
                 val tail = try {
                     input.readExactly(additionalTailBytes)
                 } catch (error: Throwable) {
@@ -798,15 +755,17 @@ class PtpConnection {
             else -> null
         }
 
-    private fun InputStream.readExactly(length: Int): ByteArray {
-        val data = ByteArray(length)
-        var offset = 0
+    private fun InputStream.readExactly(length: Int): ByteArray =
+        ByteArray(length).also { fillExactly(it, 0) }
+
+    private fun InputStream.fillExactly(data: ByteArray, start: Int) {
+        val length = data.size
+        var offset = start
         while (offset < length) {
             val read = read(data, offset, length - offset)
-            if (read < 0) throw EOFException("Socket closed after $offset/$length bytes")
+            if (read <= 0) throw EOFException("Socket closed after $offset/$length bytes")
             offset += read
         }
-        return data
     }
 
     private fun littleEndianUInt16(value: Int): ByteArray =

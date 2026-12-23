@@ -48,26 +48,6 @@ class CameraVendorOfficialGalleryStartupPolicyTest {
     }
 
     @Test
-    fun initialGallerySearchRequestsEveryStillAndMovieFormat() {
-        assertEquals(
-            CameraVendorSearchMode.ALL_FORMATS,
-            CameraVendorOfficialGalleryStartupPolicy.initialObjectFormatMask(),
-        )
-    }
-
-    @Test
-    fun formatHintStartupPassIncludesJpgAndExtendedStillFormats() {
-        assertEquals(
-            listOf(
-                CameraVendorSearchMode.FORMAT_JPEG,
-                CameraVendorSearchMode.FORMAT_HEIF,
-                CameraVendorSearchMode.FORMAT_RAW,
-            ),
-            CameraVendorOfficialGalleryStartupPolicy.formatHintMasks(),
-        )
-    }
-
-    @Test
     fun blockingGalleryStartupDoesNotReadCurrentObjectHandleSnapshot() {
         assertFalse(CameraVendorOfficialGalleryStartupPolicy.shouldReadCurrentObjectHandleSnapshotDuringBlockingStartup())
     }

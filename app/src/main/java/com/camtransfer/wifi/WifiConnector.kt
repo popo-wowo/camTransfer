@@ -229,14 +229,6 @@ class WifiConnector(
             }
         }
 
-        runCatching {
-            wifiManager?.startScan() == true
-        }.onSuccess { started ->
-            DiagnosticLog.append(context, TAG, "WiFi active scan requested started=$started")
-        }.onFailure { error ->
-            DiagnosticLog.append(context, TAG, "WiFi active scan request failed", error)
-        }
-
         synchronized(connectionLock) {
             check(owner === token) { "WiFi request retired" }
             callback = cb

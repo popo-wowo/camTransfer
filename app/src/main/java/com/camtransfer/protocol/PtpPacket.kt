@@ -3,6 +3,15 @@ package com.camtransfer.protocol
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+// Client memory budgets, not camera capabilities. Each partial-object request
+// (currently 4 MiB) owns its own data budget, independent of original file size.
+internal object PtpReadLimits {
+    const val CONTROL_PACKET_BYTES = 64 * 1024
+    const val TRANSACTION_DATA_BYTES = 8 * 1024 * 1024
+    const val LEGACY_PACKET_BYTES = TRANSACTION_DATA_BYTES + 12
+    const val TRANSACTION_PACKETS = 8192
+}
+
 data class PtpPacket(
     val type: Int,
     val payload: ByteArray,
@@ -25,6 +34,9 @@ data class PtpPacket(
             val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             val length = buf.getInt()
             val type = buf.getInt()
+            require(length in 8..raw.size && length - 8 <= PtpReadLimits.TRANSACTION_DATA_BYTES) {
+                "Invalid PTP packet length: $length"
+            }
             val payload = raw.copyOfRange(8, length)
             return PtpPacket(type, payload)
         }
@@ -169,21 +181,27 @@ object PtpPacketBuilder {
 }
 
 object CameraVendorLegacyPacketDecoder {
-    fun decode(raw: ByteArray, packetLength: Int? = null): PtpPacket {
+    fun decode(raw: ByteArray, packetLength: Int? = null, expectedOpCode: Int? = null): PtpPacket {
         require(raw.size >= 6) { "Legacy packet too short: ${raw.size} bytes" }
         val length = packetLength ?: ByteBuffer.wrap(raw, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        require(length >= 6 && raw.size >= length) { "Invalid legacy packet length: $length" }
+        require(length in 6..PtpReadLimits.LEGACY_PACKET_BYTES && raw.size >= length) {
+            "Invalid legacy packet length: $length"
+        }
         val kind = ByteBuffer.wrap(raw, 4, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+        if (kind == 2 || kind == 21) {
+            require(length >= 12) { "Legacy data packet too short: $length bytes" }
+            // Kind 2 has an operation code at offset 6. Kind 21's prefix is opaque.
+            if (kind == 2 && expectedOpCode != null) {
+                val actual = ByteBuffer.wrap(raw, 6, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xffff
+                require(actual == expectedOpCode) {
+                    "Legacy data opcode mismatch: expected=$expectedOpCode actual=$actual"
+                }
+            }
+            return PtpPacket(PtpPacketType.DATA_PACKET, raw.copyOfRange(12, length), transactionId = leInt(raw, 8))
+        }
+        require(length <= PtpReadLimits.CONTROL_PACKET_BYTES) { "Oversized legacy control packet: $length" }
         val body = raw.copyOfRange(6, length)
         return when (kind) {
-            2, 21 -> {
-                require(body.size >= 6) { "Legacy data packet too short: ${body.size} bytes" }
-                PtpPacket(
-                    PtpPacketType.DATA_PACKET,
-                    body.copyOfRange(6, body.size),
-                    transactionId = leInt(body, 2),
-                )
-            }
             3 -> PtpPacket(
                 PtpPacketType.OPERATION_RESPONSE,
                 body,

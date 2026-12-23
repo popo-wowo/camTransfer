@@ -60,7 +60,7 @@ class PtpCommands(
     suspend fun getThumb(handle: Int): ByteArray =
         getThumbWithInfo(handle).data
 
-    suspend fun getThumbWithInfo(handle: Int, validate: (ObjectInfo) -> Unit = {}): PtpThumbnailData {
+    suspend fun getThumbWithInfo(handle: Int, validate: ((ObjectInfo) -> Unit)? = null): PtpThumbnailData {
         val startedMs = SystemClock.elapsedRealtime()
         var objectInfo: ObjectInfo? = null
         if (CameraVendorThumbnailReadPolicy.shouldPrimeObjectContextBeforeStandardThumbnail()) {
@@ -112,9 +112,11 @@ class PtpCommands(
                         "Thumbnail standard object info failed handle=$handle " +
                             "elapsedMs=${SystemClock.elapsedRealtime() - infoStartedMs} error=${error.message}",
                     )
+                    if (validate != null) throw error
                 }
         }
-        objectInfo?.let(validate)
+        // A checked read must never fall through to a handle-only GET_THUMB.
+        validate?.invoke(checkNotNull(objectInfo) { "Thumbnail ObjectInfo unavailable" })
         val standardStartedMs = SystemClock.elapsedRealtime()
         val standard = runCatching {
             connection.sendCommandGetData(

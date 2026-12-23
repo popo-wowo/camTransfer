@@ -88,16 +88,8 @@ object CameraVendorPtpDataParser {
                 it.layout,
             )
         }
-        val d604Offsets = mutableListOf<String>()
-        for (offset in 0..data.size - 2) {
-            if (uint16(data, offset) == CameraVendorSearchMode.OBJECT_FORMAT_PROPERTY) {
-                val nearby = data.copyOfRange(offset, (offset + 20).coerceAtMost(data.size)).joinToString("") {
-                    "%02x".format(it)
-                }
-                d604Offsets += "$offset:$nearby"
-            }
-        }
-        return if (d604Offsets.isEmpty()) "[]" else "d604Offsets=${d604Offsets.joinToString("|")}"
+        // Unrecognized descriptors must not include raw camera bytes in diagnostics.
+        return "[]"
     }
 
     fun searchModeWithObjectFormat(data: ByteArray, formatMask: Int): ByteArray? {

@@ -51,46 +51,32 @@ class PtpGalleryDirectoryTest {
     }
 
     @Test
-    fun longerUnrelatedFormatQueryCannotReplaceBaseCatalog() = runBlocking {
-        val connection = openCatalog(groups(2), listOf(7, 3), listOf(9, 7, 5))
-        connection.loadCameraVendorGalleryObjectHandles()
-        assertEquals(listOf(7, 3), connection.directory?.handles)
-    }
-
-    @Test
-    fun completeSupersetRetainsCameraOrder() = runBlocking {
-        val connection = openCatalog(groups(2), listOf(7, 3), listOf(3, 9, 7))
-        connection.loadCameraVendorGalleryObjectHandles()
-        assertEquals(listOf(3, 9, 7), connection.directory?.handles)
-        assertEquals(3, connection.directory?.handles?.size)
+    fun consecutiveCatalogQueriesKeepCameraOrderWithoutWritingAnySearchConditions() = runBlocking {
+        // No 9051 replies are staged. Any filter write will desynchronize the next read.
+        val connection = openCatalog(groups(2), listOf(7, 3), repeatQuery = true)
         repeat(2) {
-            assertEquals(listOf(3, 9, 7), source(connection).fastInitialFiles().map { it.info.handle })
+            connection.loadCameraVendorGalleryObjectHandles()
+            val files = source(connection).fastInitialFiles()
+            assertEquals(listOf(7, 3), files.map { it.info.handle })
+            assertTrue(files.all { it.formatHints.isEmpty() })
             assertTrue(connection.hasTransport)
         }
     }
 
     @Test
-    fun brokenPacketDuringOptionalProbeCannotPublishACatalog() = runBlocking {
-        val connection = openCatalog(groups(1), listOf(7), probePacket = word(3))
+    fun brokenPacketDuringHandleReadCannotPublishACatalog() = runBlocking {
+        val connection = openCatalog(groups(1), listOf(7), handlePacket = word(3))
         val failure = runCatching { connection.loadCameraVendorGalleryObjectHandles() }.exceptionOrNull()
         assertTrue("Expected invalid packet length, got $failure", failure is IllegalArgumentException)
         assertEquals(null, connection.directory)
     }
 
     @Test
-    fun disconnectedOptionalProbeCannotPublishACatalog() = runBlocking {
-        val connection = openCatalog(groups(1), listOf(7), probePacket = byteArrayOf())
+    fun disconnectedHandleReadCannotPublishACatalog() = runBlocking {
+        val connection = openCatalog(groups(1), listOf(7), handlePacket = byteArrayOf())
         val failure = runCatching { connection.loadCameraVendorGalleryObjectHandles() }.exceptionOrNull()
         assertTrue(failure is java.io.EOFException)
         assertEquals(null, connection.directory)
-    }
-
-    @Test
-    fun invalidOptionalEvidenceDoesNotReplaceOrAnnotateTheBase() = runBlocking {
-        val connection = openCatalog(groups(1), listOf(7), listOf(7, 8), extensionGroups = groups(1))
-        connection.loadCameraVendorGalleryObjectHandles()
-        assertEquals(listOf(7), connection.directory?.handles)
-        assertTrue(CameraVendorSearchMode.FORMAT_HEIF !in requireNotNull(connection.directory).byFormat)
     }
 
     @Test
@@ -103,9 +89,9 @@ class PtpGalleryDirectoryTest {
     }
 
     @Test
-    fun optionalProbeCannotHideLostSessionOrInvalidTransaction() = runBlocking {
+    fun handleReadCannotHideLostSessionOrInvalidTransaction() = runBlocking {
         for (code in listOf(PtpResponseCode.SESSION_NOT_OPEN, PtpResponseCode.INVALID_TRANSACTION_ID)) {
-            val connection = openCatalog(groups(1), listOf(7), probeResponse = code)
+            val connection = openCatalog(groups(1), listOf(7), handleResponse = code)
             val failure = runCatching { connection.loadCameraVendorGalleryObjectHandles() }.exceptionOrNull()
             assertTrue(failure?.message.orEmpty().contains("0x${code.toString(16)}"))
             assertEquals(null, connection.directory)
@@ -113,15 +99,8 @@ class PtpGalleryDirectoryTest {
     }
 
     @Test
-    fun unsupportedFormatQueriesDoNotBlockBaseCatalog() = runBlocking {
-        val connection = openCatalog(groups(1), listOf(7), probeResponse = PtpResponseCode.OPERATION_NOT_SUPPORTED)
-        connection.loadCameraVendorGalleryObjectHandles()
-        assertEquals(listOf(7), connection.directory?.handles)
-    }
-
-    @Test
-    fun cancellationDuringOptionalProbeEscapesInsteadOfPublishing() = runBlocking {
-        val connection = openCatalog(groups(1), listOf(7), probePacket = byteArrayOf(), cancelAtEnd = true)
+    fun cancellationDuringHandleReadEscapesInsteadOfPublishing() = runBlocking {
+        val connection = openCatalog(groups(1), listOf(7), handlePacket = byteArrayOf(), cancelAtEnd = true)
         val failure = runCatching { connection.loadCameraVendorGalleryObjectHandles() }.exceptionOrNull()
         assertTrue(failure is CancellationException)
         assertEquals(null, connection.directory)
@@ -130,10 +109,9 @@ class PtpGalleryDirectoryTest {
     private suspend fun openCatalog(
         dates: ByteArray,
         handles: List<Int>,
-        extension: List<Int> = emptyList(),
-        extensionGroups: ByteArray = groups(extension.size),
-        probePacket: ByteArray? = null,
-        probeResponse: Int = PtpResponseCode.OK,
+        repeatQuery: Boolean = false,
+        handlePacket: ByteArray? = null,
+        handleResponse: Int = PtpResponseCode.OK,
         cancelAtEnd: Boolean = false,
     ): PtpConnection {
         val stream = ByteArrayOutputStream()
@@ -146,27 +124,19 @@ class PtpGalleryDirectoryTest {
             stream.write(word(12) + word(3 or (response shl 16)) + word(tid))
         }
         fun property(data: ByteArray) = reply(PtpOpCode.GET_DEVICE_PROP_VALUE, data)
-        fun directory(datesPayload: ByteArray, items: List<Int>, initial: Boolean) {
-            reply(PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE, datesPayload)
-            if (initial) property(word(0))
-            property(word(items.size))
-            property(items.fold(word(items.size)) { bytes, handle -> bytes + word(handle) })
-        }
-
-        repeat(2) { property(word(0)) }
-        repeat(2) { reply(PtpOpCode.SET_DEVICE_PROP_VALUE) }
-        reply(PtpOpCode.CAMERA_VENDOR_GET_SEARCH_MODE_DESC_ALL, word(0))
-        directory(dates, handles, initial = true)
-        if (probePacket != null) {
-            stream.write(probePacket)
-        } else {
-            for (mask in CameraVendorOfficialGalleryStartupPolicy.formatHintMasks()) {
-                reply(PtpOpCode.CAMERA_VENDOR_SET_SEARCH_MODE_ALL, response = probeResponse)
-                if (probeResponse != PtpResponseCode.OK) continue
-                val items = if (mask == CameraVendorSearchMode.FORMAT_HEIF) extension else emptyList()
-                val evidence = if (mask == CameraVendorSearchMode.FORMAT_HEIF) extensionGroups else groups(0)
-                directory(evidence, items, initial = false)
-            }
+        repeat(if (repeatQuery) 2 else 1) {
+            repeat(2) { property(word(0)) }
+            repeat(2) { reply(PtpOpCode.SET_DEVICE_PROP_VALUE) }
+            reply(PtpOpCode.CAMERA_VENDOR_GET_SEARCH_MODE_DESC_ALL, word(0))
+            reply(PtpOpCode.CAMERA_VENDOR_GET_SPECIFIED_OBJECT_COUNT_GROUP_BY_DATE, dates)
+            property(word(0))
+            property(word(handles.size))
+            if (handlePacket != null) stream.write(handlePacket)
+            else reply(
+                PtpOpCode.GET_DEVICE_PROP_VALUE,
+                handles.fold(word(handles.size)) { bytes, handle -> bytes + word(handle) },
+                handleResponse,
+            )
         }
         val socket = FakeSocket(object : ByteArrayInputStream(stream.toByteArray()) {
             override fun read(bytes: ByteArray, off: Int, len: Int): Int {

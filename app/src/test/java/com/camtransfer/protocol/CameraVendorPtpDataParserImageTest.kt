@@ -105,6 +105,13 @@ class CameraVendorPtpDataParserImageTest {
     }
 
     @Test
+    fun malformedSearchDescriptorNeverLogsBytesSurroundingD604() {
+        val payload = uint32(99) + uint16(CameraVendorSearchMode.OBJECT_FORMAT_PROPERTY) +
+            "private-data".toByteArray()
+        assertEquals("[]", CameraVendorPtpDataParser.searchModeSnapshot(payload))
+    }
+
+    @Test
     fun describesLegacySearchModeSnapshotEntriesForFormatResearch() {
         val payload = uint32(1) +
             uint16(CameraVendorSearchMode.OBJECT_FORMAT_PROPERTY) +
