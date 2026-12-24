@@ -77,6 +77,27 @@ class CameraVendorBleHandshakeCoordinatorTest {
     }
 
     @Test
+    fun writeOnlyProtocolProbeFallsBackToSingleDiscoveredPairingService() {
+        assertEquals(
+            CameraVendorBleProtocolSelection.MODERN,
+            selectPairingProtocol(
+                serviceUuids = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
+                observed = CameraVendorBleProtocolSelection.UNKNOWN,
+            ),
+        )
+        assertEquals(
+            CameraVendorBleProtocolSelection.UNKNOWN,
+            selectPairingProtocol(
+                serviceUuids = setOf(
+                    CameraVendorBleProfile.MODERN_PAIR_SERVICE,
+                    CameraVendorBleProfile.LEGACY_PAIR_SERVICE,
+                ),
+                observed = CameraVendorBleProtocolSelection.UNKNOWN,
+            ),
+        )
+    }
+
+    @Test
     fun handshakeWaitsForMetadataReadToFinish() {
         val coordinator = CameraVendorBleHandshakeCoordinator()
         coordinator.registerServiceForCharacteristicDiscovery("91F1")

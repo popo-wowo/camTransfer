@@ -60,6 +60,29 @@ enum class CameraVendorBleProtocolSelection {
     UNKNOWN,
 }
 
+/**
+ * Chooses the pairing-service route from observed protocol evidence.
+ *
+ * A readable protocol probe wins. If no probe can be read, a single discovered
+ * pairing service remains usable transport evidence. The result stays UNKNOWN
+ * when both routes are present or neither route is present.
+ */
+internal fun selectPairingProtocol(
+    serviceUuids: Set<UUID>,
+    observed: CameraVendorBleProtocolSelection,
+): CameraVendorBleProtocolSelection {
+    if (observed != CameraVendorBleProtocolSelection.UNKNOWN) return observed
+    return when {
+        CameraVendorBleProfile.MODERN_PAIR_SERVICE in serviceUuids &&
+            CameraVendorBleProfile.LEGACY_PAIR_SERVICE !in serviceUuids ->
+            CameraVendorBleProtocolSelection.MODERN
+        CameraVendorBleProfile.LEGACY_PAIR_SERVICE in serviceUuids &&
+            CameraVendorBleProfile.MODERN_PAIR_SERVICE !in serviceUuids ->
+            CameraVendorBleProtocolSelection.LEGACY
+        else -> CameraVendorBleProtocolSelection.UNKNOWN
+    }
+}
+
 data class CameraVendorBleGattFacts(
     val services: Set<UUID>,
     val characteristics: Set<UUID>,

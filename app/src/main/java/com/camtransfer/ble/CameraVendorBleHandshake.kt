@@ -285,7 +285,10 @@ class CameraVendorBleHandshake(private val context: Context) {
         // In that case use the mutually exclusive discovered pairing service as
         // the transport fact and keep the probe observation unknown. Do not
         // fabricate a flag value or force the handshake to fail.
-        val pairService = when (pairingProtocolSelectionForServices(services)) {
+        val pairService = when (selectPairingProtocol(
+            serviceUuids = serviceUuids,
+            observed = protocolSelectionForServices(services),
+        )) {
             CameraVendorBleProtocolSelection.MODERN -> CameraVendorBleProfile.MODERN_PAIR_SERVICE
             CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfile.LEGACY_PAIR_SERVICE
             CameraVendorBleProtocolSelection.UNKNOWN -> throw Exception("无法根据协议标志选择配对服务")
@@ -309,7 +312,10 @@ class CameraVendorBleHandshake(private val context: Context) {
             Log.d(TAG, "No token/flags register found, continuing with discovered identifier/secure flow")
         }
 
-        val protocolSelection = pairingProtocolSelectionForServices(services)
+        val protocolSelection = selectPairingProtocol(
+            serviceUuids = serviceUuids,
+            observed = protocolSelectionForServices(services),
+        )
 
         val profile: CameraVendorBleProfileType
 
@@ -1079,24 +1085,6 @@ class CameraVendorBleHandshake(private val context: Context) {
             },
             protocolProbeValues = protocolProbeValues,
         ).protocolSelection
-
-    private fun pairingProtocolSelectionForServices(
-        services: List<BluetoothGattService>,
-    ): CameraVendorBleProtocolSelection {
-        val observed = protocolSelectionForServices(services)
-        if (observed != CameraVendorBleProtocolSelection.UNKNOWN) return observed
-
-        val serviceUuids = services.map { it.uuid }.toSet()
-        return when {
-            CameraVendorBleProfile.MODERN_PAIR_SERVICE in serviceUuids &&
-                CameraVendorBleProfile.LEGACY_PAIR_SERVICE !in serviceUuids ->
-                CameraVendorBleProtocolSelection.MODERN
-            CameraVendorBleProfile.LEGACY_PAIR_SERVICE in serviceUuids &&
-                CameraVendorBleProfile.MODERN_PAIR_SERVICE !in serviceUuids ->
-                CameraVendorBleProtocolSelection.LEGACY
-            else -> CameraVendorBleProtocolSelection.UNKNOWN
-        }
-    }
 
     private suspend fun subscribeToNotifiableCharacteristics(
         services: List<BluetoothGattService>,
