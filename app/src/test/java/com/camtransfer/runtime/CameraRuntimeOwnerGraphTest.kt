@@ -95,6 +95,37 @@ class CameraRuntimeOwnerGraphTest {
     }
 
     @Test
+    fun physicalCameraAdaptersHaveOnlyTheRuntimeServiceProductionEntry() {
+        val productionRoot = File("src/main/java/com/camtransfer")
+        val sources = productionRoot.walkTopDown()
+            .filter { it.extension == "kt" }
+            .toList()
+        val cameraServiceConsumers = sources
+            .filter { it.path != "src/main/java/com/camtransfer/service/CameraService.kt" }
+            .filter { Regex("\\bCameraService\\s*\\(").containsMatchIn(it.readText()) }
+            .map { it.path.removePrefix("src/main/java/com/camtransfer/") }
+        assertEquals(
+            listOf("runtime/service/CameraRuntimeService.kt"),
+            cameraServiceConsumers,
+        )
+
+        val galleryServiceConsumers = sources
+            .filter { it.path != "src/main/java/com/camtransfer/service/GalleryService.kt" }
+            .filter { Regex("\\bGalleryService\\s*\\(").containsMatchIn(it.readText()) }
+        assertTrue("GalleryService must not have a production consumer", galleryServiceConsumers.isEmpty())
+
+        val uiAndViewModelSources = listOf(
+            File("src/main/java/com/camtransfer/ui"),
+            File("src/main/java/com/camtransfer/viewmodel"),
+        ).flatMap { root -> root.walkTopDown().filter { it.extension == "kt" }.toList() }
+        uiAndViewModelSources.forEach { file ->
+            assertFalse("${file.path} constructs CameraRuntimeService", file.readText().contains("CameraRuntimeService("))
+            assertFalse("${file.path} constructs CameraService", file.readText().contains("CameraService("))
+            assertFalse("${file.path} constructs GalleryService", file.readText().contains("GalleryService("))
+        }
+    }
+
+    @Test
     fun pairingConfirmationHandsOffTheServiceOwnedBleHandshakeToRuntime() {
         val cameraService = source("src/main/java/com/camtransfer/service/CameraService.kt")
         val factory = source("src/main/java/com/camtransfer/media/wifi/VendorWifiCameraSessionFactory.kt")
