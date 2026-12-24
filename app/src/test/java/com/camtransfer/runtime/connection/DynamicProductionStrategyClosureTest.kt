@@ -46,6 +46,31 @@ class DynamicProductionStrategyClosureTest {
     }
 
     @Test
+    fun uniqueGattServiceCanSelectActivationWhenProtocolFamilyProbeIsUnreadable() {
+        val registry = productionCompatibilityRegistry(wifiAttemptTimeoutMillis = 45_000L)
+        val requiredActivationCharacteristics = setOf(
+            CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_CHAR,
+            CameraVendorBleProfile.IMAGE_TRANSFER_SETTING_EX_CHAR,
+            CameraVendorBleProfile.IMAGE_RESIZE_SETTING_CHAR,
+            CameraVendorBleProfile.LAUNCH_REQUEST_CHAR,
+            CameraVendorBleProfile.AP_STATE_CHAR,
+        )
+
+        val decision = CameraConnectionPlanResolver.resolve(
+            CameraCompatibilityFacts(
+                pairingAuthorization = CameraPairingAuthorizationFact.SATISFIED,
+                compatibilityFamily = null,
+                discoveredServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
+                discoveredCharacteristics = requiredActivationCharacteristics,
+            ),
+            registry,
+        )
+
+        assertEquals(ActivationStrategyID.MODERN_IMAGE_TRANSFER, decision.plan.activationStrategy)
+        assertEquals(CameraSupportStatus.EXPERIMENTAL, decision.plan.supportStatus)
+    }
+
+    @Test
     fun productionRegistrySelectsDistinctDeclaredCatalogStrategiesFromLiveWireFacts() {
         val registry = productionCompatibilityRegistry(wifiAttemptTimeoutMillis = 45_000L)
         val requiredActivationCharacteristics = setOf(

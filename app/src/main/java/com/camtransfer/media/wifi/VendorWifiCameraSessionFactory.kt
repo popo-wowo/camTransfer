@@ -11,7 +11,6 @@ import com.camtransfer.runtime.CameraSessionFactory
 import com.camtransfer.runtime.CameraSessionIdentity
 import com.camtransfer.runtime.CameraSessionOpenContext
 import com.camtransfer.runtime.connection.CameraCompatibilityEvidenceTier
-import com.camtransfer.runtime.connection.CameraCompatibilityFamily
 import com.camtransfer.runtime.connection.CameraCompatibilityFacts
 import com.camtransfer.runtime.connection.CameraCompatibilityRegistry
 import com.camtransfer.runtime.connection.CameraCompatibilityRule
@@ -194,7 +193,6 @@ internal fun productionCompatibilityRegistry(
     val gattStrategies = bootstrapStrategies.copy(
         requiredFacts = setOf(
             CameraRequiredCompatibilityFact.PAIRING_WRITE_AUTHORIZATION,
-            CameraRequiredCompatibilityFact.COMPATIBILITY_FAMILY,
             CameraRequiredCompatibilityFact.GATT_CAPABILITIES,
         ),
     )
@@ -225,7 +223,6 @@ internal fun productionCompatibilityRegistry(
             CameraCompatibilityRule(
                 id = "android-legacy-gatt-baseline",
                 evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
-                family = CameraCompatibilityFamily.LEGACY,
                 requiredDiscoveredServices = setOf(CameraVendorBleProfile.LEGACY_PAIR_SERVICE),
                 requiredDiscoveredCharacteristics = legacyActivationCharacteristics,
                 supportStatus = CameraSupportStatus.EXPERIMENTAL,
@@ -240,7 +237,6 @@ internal fun productionCompatibilityRegistry(
             CameraCompatibilityRule(
                 id = "android-modern-gatt-baseline",
                 evidenceTier = CameraCompatibilityEvidenceTier.GATT_CAPABILITIES,
-                family = CameraCompatibilityFamily.RED,
                 requiredDiscoveredServices = setOf(CameraVendorBleProfile.MODERN_PAIR_SERVICE),
                 requiredDiscoveredCharacteristics = modernActivationCharacteristics,
                 supportStatus = CameraSupportStatus.EXPERIMENTAL,
