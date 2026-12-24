@@ -21,6 +21,7 @@ class CameraVendorBleHandshakeCoordinatorTest {
         assertEquals(setOf(service), facts.services)
         assertEquals(setOf(characteristic), facts.characteristics)
         assertEquals(CameraVendorBleProfileType.MODERN_TOKEN, facts.profile)
+        assertEquals(null, facts.protocolProbeCharacteristic)
     }
 
     @Test

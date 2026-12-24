@@ -150,7 +150,7 @@ data class CameraVendorBleGattFacts(
                 advertisedServices = advertisedServices.toSet(),
                 modelName = metadata.modelName,
                 firmwareVersion = metadata.firmwareVersion,
-                protocolProbeCharacteristic = CameraVendorBleProfile.IDENTIFIER_CHAR,
+                protocolProbeCharacteristic = primaryProbe?.let { CameraVendorBleProfile.IDENTIFIER_CHAR },
                 protocolProbeValue = primaryProbe?.copyOf(),
                 protocolProbeValues = observedProbeValues.mapValues { (_, value) -> value.copyOf() },
                 protocolSelection = protocolSelection,
