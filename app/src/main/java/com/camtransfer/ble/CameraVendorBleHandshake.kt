@@ -279,7 +279,13 @@ class CameraVendorBleHandshake(private val context: Context) {
         val hasLegacyPair = CameraVendorBleProfile.LEGACY_PAIR_SERVICE in serviceUuids
         Log.d(TAG, "modern=$hasModernPair legacy=$hasLegacyPair token=${token != null}")
 
-        val pairService = when (protocolSelectionForServices(services)) {
+        // The protocol flag is authoritative when the camera exposes a readable
+        // probe. Some confirmed cameras expose 85b9163e as write-only, so there
+        // is no readable flag even though the GATT service is fully discoverable.
+        // In that case use the mutually exclusive discovered pairing service as
+        // the transport fact and keep the probe observation unknown. Do not
+        // fabricate a flag value or force the handshake to fail.
+        val pairService = when (pairingProtocolSelectionForServices(services)) {
             CameraVendorBleProtocolSelection.MODERN -> CameraVendorBleProfile.MODERN_PAIR_SERVICE
             CameraVendorBleProtocolSelection.LEGACY -> CameraVendorBleProfile.LEGACY_PAIR_SERVICE
             CameraVendorBleProtocolSelection.UNKNOWN -> throw Exception("无法根据协议标志选择配对服务")
@@ -303,7 +309,7 @@ class CameraVendorBleHandshake(private val context: Context) {
             Log.d(TAG, "No token/flags register found, continuing with discovered identifier/secure flow")
         }
 
-        val protocolSelection = protocolSelectionForServices(services)
+        val protocolSelection = pairingProtocolSelectionForServices(services)
 
         val profile: CameraVendorBleProfileType
 
@@ -1073,6 +1079,24 @@ class CameraVendorBleHandshake(private val context: Context) {
             },
             protocolProbeValues = protocolProbeValues,
         ).protocolSelection
+
+    private fun pairingProtocolSelectionForServices(
+        services: List<BluetoothGattService>,
+    ): CameraVendorBleProtocolSelection {
+        val observed = protocolSelectionForServices(services)
+        if (observed != CameraVendorBleProtocolSelection.UNKNOWN) return observed
+
+        val serviceUuids = services.map { it.uuid }.toSet()
+        return when {
+            CameraVendorBleProfile.MODERN_PAIR_SERVICE in serviceUuids &&
+                CameraVendorBleProfile.LEGACY_PAIR_SERVICE !in serviceUuids ->
+                CameraVendorBleProtocolSelection.MODERN
+            CameraVendorBleProfile.LEGACY_PAIR_SERVICE in serviceUuids &&
+                CameraVendorBleProfile.MODERN_PAIR_SERVICE !in serviceUuids ->
+                CameraVendorBleProtocolSelection.LEGACY
+            else -> CameraVendorBleProtocolSelection.UNKNOWN
+        }
+    }
 
     private suspend fun subscribeToNotifiableCharacteristics(
         services: List<BluetoothGattService>,
