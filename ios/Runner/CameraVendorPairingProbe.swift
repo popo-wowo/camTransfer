@@ -3,12 +3,16 @@ import CoreBluetooth
 
 /// Result of a silent BLE pairing validity probe performed on app launch.
 enum CameraVendorPairingProbeResult: Equatable {
-  /// BLE connected + encryption valid. Peripheral is kept connected for fast gallery entry.
+  /// Reachable over BLE. Registration is checked during the main connection.
   case online
   /// iOS explicitly reported that the peer removed its pairing information.
   case pairingInvalid(reason: String)
   /// Camera not discovered within timeout. May be powered off or out of range.
   case offline
+  /// The probe could not obtain the validation service/characteristic or an
+  /// otherwise conclusive encrypted-link result. This is not evidence of an
+  /// invalid saved pairing record.
+  case inconclusive(reason: String)
   /// iOS Bluetooth is not powered on.
   case bluetoothOff
 }
@@ -22,10 +26,8 @@ enum CameraVendorPairingProbePolicy {
   /// This is faster (no scan needed) but only works if iOS still has the peripheral cached.
   static let shouldTrySystemRetrieveFirst = true
 
-  /// The characteristic to read for encryption validation.
-  /// Reading any encrypted characteristic will trigger iOS to verify the encryption link.
-  /// We use the device name characteristic (0x2A00) from the Generic Access service (0x1800)
-  /// which is always present and readable.
+  /// Generic Access / Device Name is an optional reachability probe.
+  /// CoreBluetooth may omit it. A read does not prove a valid camera registration.
   static let validationServiceUUID = CBUUID(string: "1800")
   static let validationCharacteristicUUID = CBUUID(string: "2A00")
 

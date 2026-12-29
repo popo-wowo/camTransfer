@@ -4,6 +4,27 @@ struct CameraVendorGalleryMainlineLoadResult {
   let confirmedSteps: [IOSCameraConnectionStep]
   let connectionSummary: CameraVendorConnectionSummary
   let fujifilmSession: FujifilmCameraSession
+  let capabilities: CameraCapabilitySnapshot?
+  let runtimeFacts: CameraRuntimeFacts?
+  /// Shared with the runtime transport so connection-stage evidence and
+  /// operation evidence use one session-scoped store.
+  let runtimeStateStore: CameraRuntimeStateStore?
+
+  init(
+    confirmedSteps: [IOSCameraConnectionStep],
+    connectionSummary: CameraVendorConnectionSummary,
+    fujifilmSession: FujifilmCameraSession,
+    capabilities: CameraCapabilitySnapshot? = nil,
+    runtimeFacts: CameraRuntimeFacts? = nil,
+    runtimeStateStore: CameraRuntimeStateStore? = nil
+  ) {
+    self.confirmedSteps = confirmedSteps
+    self.connectionSummary = connectionSummary
+    self.fujifilmSession = fujifilmSession
+    self.capabilities = capabilities
+    self.runtimeFacts = runtimeFacts
+    self.runtimeStateStore = runtimeStateStore
+  }
 
   var ptpSessionID: String { fujifilmSession.sessionID }
 }
@@ -30,16 +51,19 @@ final class CameraVendorGalleryMainlineSessionLoader {
     CameraConnectionPlan
   ) async throws -> CameraVendorGalleryMainlineLoadResult
 
-  private let galleryService: CameraVendorRealtimeGalleryService
+  private let connectionEngine: CameraVendorConnectionSessionEngine
+  private let wifiEngine: CameraVendorGalleryWifiHandoverEngine
   private let compatibilityEnvironment: FujifilmCompatibilityEnvironment
   private let compatibilityLabCandidateProvider: CameraCompatibilityLabCandidateProvider
 
   init(
-    galleryService: CameraVendorRealtimeGalleryService,
+    connectionEngine: CameraVendorConnectionSessionEngine,
+    wifiEngine: CameraVendorGalleryWifiHandoverEngine,
     compatibilityEnvironment: FujifilmCompatibilityEnvironment = .production,
     compatibilityLabCandidateProvider: CameraCompatibilityLabCandidateProvider = .production
   ) {
-    self.galleryService = galleryService
+    self.connectionEngine = connectionEngine
+    self.wifiEngine = wifiEngine
     self.compatibilityEnvironment = compatibilityEnvironment
     self.compatibilityLabCandidateProvider = compatibilityLabCandidateProvider
   }
@@ -50,6 +74,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
     performBleConnection: @escaping (
       @escaping (CameraCompatibilityFacts) throws -> ActivationStrategyDefinition
     ) async throws -> CameraVendorConnectionSummary,
+    performTransferActivation: (@Sendable (CameraRuntimeSessionIdentity) async throws -> CameraTransferActivationResult)? = nil,
     compatibilityLabReset: @escaping CameraCompatibilityLab.ResetHandler
   ) async throws -> CameraVendorGalleryMainlineLoadResult {
     do {
@@ -57,6 +82,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
         context: context,
         publishStep: publishStep,
         performBleConnection: performBleConnection,
+        performTransferActivation: performTransferActivation,
         forcedLabCandidate: nil,
         allowCompatibilityLab: true
       )
@@ -66,6 +92,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
         context: context,
         publishStep: publishStep,
         performBleConnection: performBleConnection,
+        performTransferActivation: performTransferActivation,
         compatibilityLabReset: compatibilityLabReset
       )
     }
@@ -77,11 +104,13 @@ final class CameraVendorGalleryMainlineSessionLoader {
     performBleConnection: @escaping (
       @escaping (CameraCompatibilityFacts) throws -> ActivationStrategyDefinition
     ) async throws -> CameraVendorConnectionSummary,
+    performTransferActivation: (@Sendable (CameraRuntimeSessionIdentity) async throws -> CameraTransferActivationResult)?,
     forcedLabCandidate: CameraCompatibilityLabCandidate?,
     allowCompatibilityLab: Bool
   ) async throws -> CameraVendorGalleryMainlineLoadResult {
     let connectionSessionID = UUID()
-    try galleryService.beginConnectionPlanAttempt()
+    let runtimeStateStore = CameraRuntimeStateStore()
+    try connectionEngine.beginConnectionPlanAttempt()
     let attemptEnvironment: FujifilmCompatibilityEnvironment
     if let forcedLabCandidate {
       attemptEnvironment = try compatibilityEnvironment.addingCompatibilityLabCandidate(
@@ -91,11 +120,12 @@ final class CameraVendorGalleryMainlineSessionLoader {
       attemptEnvironment = compatibilityEnvironment
     }
     let protocolEngine = FujifilmProtocolEngine(
-      galleryService: galleryService,
+      connectionEngine: connectionEngine,
+      wifiEngine: wifiEngine,
       environment: attemptEnvironment
     )
     let compatibilityFacts = context.compatibilityFacts ?? .unknown
-    var observedIdentity = compatibilityFacts.observedIdentity
+    let observedIdentity = compatibilityFacts.observedIdentity
     let initialDecision = try Self.makeInitialDecision(
       connectionSessionID: connectionSessionID,
       compatibilityFacts: compatibilityFacts,
@@ -131,105 +161,236 @@ final class CameraVendorGalleryMainlineSessionLoader {
     var sessionContext = context
     sessionContext.connectionPlan = executionState.plan
 
-    var connectionSummary: CameraVendorConnectionSummary?
-    var fetchGeneration: UInt64?
+    // Reserve the communication generation before the coordinator starts.
+    // The same lineage must be used by RuntimeFacts, the PTP physical session,
+    // and every Gallery/Download operation. Reconnects may advance this value.
+    let reservedCommunicationGeneration = try protocolEngine.beginMainlineGalleryFetch()
+    var fetchGeneration: UInt64 = reservedCommunicationGeneration
     defer {
-      if let fetchGeneration {
-        protocolEngine.finishMainlineGalleryFetch(generation: fetchGeneration)
-      }
+      protocolEngine.finishMainlineGalleryFetch(generation: fetchGeneration)
     }
-    var didCompleteWifiHandoff = false
-    let orchestrator = CameraConnectionOrchestrator(
-      executionState: executionState,
-      onStepStarted: publishStep,
-      onStepCompleted: { step, _ in
-        guard step == .reconnectPairedBle else { return }
-        guard connectionSummary?.compatibilityFacts != nil else {
-          throw IOSCameraConnectionIssue(
-            step: .reconnectPairedBle,
-            reason: "BLE reconnect completed without typed GATT compatibility facts"
-          )
-        }
-      },
-      runners: [
-        IOSCameraConnectionStepRunner(step: .reconnectPairedBle) { stepContext in
-          let result = try await protocolEngine.executeReconnectPairedBleStep(
-            context: stepContext,
-            onGattFacts: { facts in
-              observedIdentity = facts.observedIdentity
-              let gattDecision = attemptEnvironment.resolve(
-                protocolFacts: facts.protocolFacts,
-                revising: executionState.plan.version
-              )
-              guard gattDecision.plan.supportStatus != .unsupported else {
-                protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(
-                  decision: gattDecision,
-                  connectionSessionID: connectionSessionID.uuidString,
-                  observedIdentity: observedIdentity,
-                  revisionReason: .gattDiscoveryCompleted
-                ))
-                throw IOSCameraConnectionIssue(
-                  step: .transferAuthorization,
-                  reason: "当前相机的 Service/Characteristic 事实未匹配安全连接 Plan"
-                )
-              }
-              let gattRevision = try executionState.applyRevision(
-                gattDecision.plan,
-                reason: .gattDiscoveryCompleted
-              )
-              protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(
-                decision: gattDecision,
-                connectionSessionID: connectionSessionID.uuidString,
-                observedIdentity: observedIdentity,
-                revisionReason: .gattDiscoveryCompleted,
-                revisionSummary: gattRevision
-              ))
-              return executionState.plan
-            },
-            performConnection: performBleConnection
-          )
-          connectionSummary = result.summary
-          return result.execution
-        },
-        IOSCameraConnectionStepRunner(step: .transferAuthorization) { stepContext in
-          try await protocolEngine.executeTransferAuthorizationStep(context: stepContext)
-        },
-        IOSCameraConnectionStepRunner(step: .activateCameraWifi) { stepContext in
-          try await protocolEngine.executeActivateCameraWifiStep(context: stepContext)
-        },
-        IOSCameraConnectionStepRunner(step: .waitCameraWifiReady) { stepContext in
-          try await protocolEngine.executeWaitCameraWifiReadyStep(context: stepContext)
-        },
-        IOSCameraConnectionStepRunner(step: .joinCameraWifi) { stepContext in
-          let generation = try protocolEngine.beginMainlineGalleryFetch()
-          fetchGeneration = generation
-          let result = try await protocolEngine.executeJoinCameraWifiStep(
-            context: stepContext,
-            communicationGeneration: generation
-          )
-          didCompleteWifiHandoff = result.didCompleteWifiHandoff
-          return result.execution
-        },
-      ]
+    var connectionSummary: CameraVendorConnectionSummary?
+    var wifiHandoff: FujifilmWifiHandoff?
+    var preparedFujifilmSession: FujifilmCameraSession?
+    var observedRuntimeIdentity = observedIdentity
+    var activationContext = sessionContext
+    let probeEngine = CameraProductionEngineAdapters(
+      probe: { facts, registry in
+        let decision = attemptEnvironment.resolve(
+          protocolFacts: facts.protocolFacts,
+          revising: executionState.plan.version
+        )
+        let evidenceKeys = facts.rawFacts.filter { $0.source == .gattDiscovery }.map(\.key)
+        let assessment = CameraCapabilityAssessment(
+          capability: .blePairing,
+          state: decision.plan.pairingStrategy == .unsupported ? .unsupported : .supported,
+          evidenceStatus: evidenceKeys.isEmpty ? .candidate : .verified,
+          evidenceKeys: evidenceKeys
+        )
+        return CameraProtocolProbeResult(
+          facts: facts,
+          capabilities: CameraCapabilitySnapshot(session: facts.session, assessments: [.blePairing: assessment]),
+          plan: decision
+        )
+      }
     )
+    let pairingEngine = FujifilmRememberedPairingEngine(handler: { _, session in
+        try executionState.begin(step: .reconnectPairedBle)
+        let result = try await protocolEngine.executeReconnectPairedBleStep(
+          context: sessionContext,
+          onGattFacts: { facts in
+            let decision = attemptEnvironment.resolve(protocolFacts: facts.protocolFacts, revising: executionState.plan.version)
+            let revision = try executionState.applyRevision(decision.plan, reason: .gattDiscoveryCompleted)
+            protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(
+              decision: decision, connectionSessionID: connectionSessionID.uuidString,
+              observedIdentity: facts.observedIdentity, revisionReason: .gattDiscoveryCompleted, revisionSummary: revision))
+            return executionState.plan
+          },
+          performConnection: performBleConnection
+        )
+        let summary = result.summary
+        // The BLE reconnect configures a fresh physical session and therefore
+        // advances the gallery engine generation. Rebind the active fetch
+        // before Wi-Fi/PTP stages validate lineage. Keeping the pre-BLE value
+        // here makes a valid Wi-Fi association look like a handoff failure.
+        fetchGeneration = try protocolEngine.restartMainlineGalleryFetchAfterConnectionReset()
+        guard let compatibilityFacts = summary.compatibilityFacts else {
+          throw CameraStageFailure(stage: .pairing, code: "ble-facts-missing", retryOwner: .pairing, session: session)
+        }
+        connectionSummary = summary
+        observedRuntimeIdentity = compatibilityFacts.observedIdentity
+        activationContext.connectionPlan = executionState.plan
+        _ = try executionState.record(step: .reconnectPairedBle, evidence: result.execution.evidence)
+        return CameraPairingResult(
+          session: session,
+          facts: CameraRuntimeFacts(
+            session: session,
+            observedIdentity: compatibilityFacts.observedIdentity,
+            protocolFacts: compatibilityFacts.protocolFacts,
+            rawFacts: [CameraRuntimeFact(
+              key: "ble.gatt.facts",
+              value: Data(compatibilityFacts.protocolFacts.discoveredCharacteristics.joined(separator: ",").utf8),
+              source: .gattDiscovery
+            )]
+          ),
+          evidence: [CameraStageEvidence(key: "ble-gatt-facts", source: .bleRead)]
+        )
+      })
+    let wifiAdapter = CameraVendorWifiPhaseAdapter(
+      configurationProvider: { _ in connectionSummary?.preferredWifiNetwork },
+      join: { _ in
+        guard let pairing = connectionSummary?.compatibilityFacts else {
+          throw IOSCameraConnectionIssue(step: .joinCameraWifi, reason: "缺少本次连接信息")
+        }
+        activationContext.compatibilityFacts = pairing
+        try executionState.begin(step: .joinCameraWifi)
+        let handoff = try await protocolEngine.executeJoinCameraWifiStep(
+          context: activationContext,
+          connectionSessionID: connectionSessionID,
+          communicationGeneration: fetchGeneration
+        )
+        wifiHandoff = handoff
+
+      },
+      currentSSID: {
+        guard let handoff = wifiHandoff,
+              case let .joinedCameraWifi(ssid) = handoff.execution.evidence else { return nil }
+        return ssid
+      }
+    )
+    let ptpAdapter = CameraVendorPtpPhaseAdapter(
+      openHandler: { handover, session in
+        guard let wifiHandoff else {
+          throw CameraStageFailure(stage: .ptpOpen, code: "wifi-handoff-missing", retryOwner: .ptpSession, session: session)
+        }
+        _ = try executionState.record(step: .joinCameraWifi, evidence: wifiHandoff.execution.evidence)
+        var diagnostics: [String] = []
+        let sessionResult = try await protocolEngine.connectGallerySession(
+          executionState: executionState,
+          cameraID: context.cameraID,
+          observedIdentity: observedRuntimeIdentity,
+          wifiHandoff: wifiHandoff,
+          networkInterface: handover.networkInterface,
+          expectedLocalIPv4: handover.cameraIPv4,
+          recorder: { message in
+            diagnostics.append(message)
+            protocolEngine.appendRuntimeMessage(message)
+          },
+          onBarrierProgress: { event in
+            _ = try executionState.record(event)
+            if case let .ptpInitAcknowledged(strategy, _, transport) = event.evidence {
+              let current = executionState.plan
+              let facts = current.protocolFacts.updating(successfulInitStrategy: strategy, operationTransport: transport)
+              if facts != current.protocolFacts {
+                let revised = attemptEnvironment.resolve(protocolFacts: facts, revising: current.version)
+                let summary = try executionState.applyRevision(revised.plan, reason: .ptpInitAcknowledged)
+                try protocolEngine.applyRevision(executionState.plan, reason: .ptpInitAcknowledged)
+                protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(decision: revised, connectionSessionID: connectionSessionID.uuidString, observedIdentity: observedRuntimeIdentity, revisionReason: .ptpInitAcknowledged, revisionSummary: summary))
+              }
+            }
+          },
+          onFunctionFactsInspected: { functionFacts in
+            let current = executionState.plan
+            let facts = current.protocolFacts.updating(functionFacts: functionFacts)
+            guard facts != current.protocolFacts else { return current }
+            let revised = attemptEnvironment.resolve(protocolFacts: facts, revising: current.version)
+            let summary = try executionState.applyRevision(revised.plan, reason: .functionFactsInspected)
+            try protocolEngine.applyRevision(executionState.plan, reason: .functionFactsInspected)
+            protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(decision: revised, connectionSessionID: connectionSessionID.uuidString, observedIdentity: observedRuntimeIdentity, revisionReason: .functionFactsInspected, revisionSummary: summary))
+            return executionState.plan
+          }
+        )
+        preparedFujifilmSession = sessionResult
+        return sessionResult
+      }
+    )
+    let activationAdapter = FujifilmActivationEngine(
+      handler: { _, session in
+        try executionState.begin(step: .transferAuthorization)
+        let authorization = try await protocolEngine.executeTransferAuthorizationStep(context: activationContext)
+        activationContext = authorization.context
+        _ = try executionState.record(step: .transferAuthorization, evidence: authorization.evidence)
+        try executionState.begin(step: .activateCameraWifi)
+        if let performTransferActivation {
+          // The remembered record may contain the previous CoreBluetooth
+          // endpoint. The BLE phase has already verified the camera identity
+          // and may have migrated that record to a new endpoint. Activation
+          // must bind to the runtime session returned by the current GATT
+          // handshake, not to the stale endpoint from the entry context.
+          guard let summary = connectionSummary, let physical = summary.runtimeFacts?.session else {
+            throw CameraStageFailure(stage: .wifiActivation, code: "ble-binding-missing", retryOwner: .wifiHandover, session: session)
+          }
+          let result: CameraTransferActivationResult
+          do {
+            result = try await performTransferActivation(physical)
+          } catch let failure as CameraStageFailure {
+            throw CameraStageFailure(stage: .wifiActivation,
+              code: failure.session == physical ? failure.code : "activation-session-mismatch",
+              retryOwner: .wifiHandover, session: session, isCancellation: failure.isCancellation)
+          } catch let issue as IOSCameraConnectionIssue {
+            throw CameraStageFailure(stage: .wifiActivation, code: issue.reason, retryOwner: .wifiHandover, session: session)
+          }
+          try Task.checkCancellation()
+          let keys = Set(result.evidence.filter { $0.source == .bleNotification || $0.source == .bleRead }.map(\.key))
+          guard result.session == physical, let ssid = result.wifiCredential?.ssid,
+                ssid == summary.preferredWifiNetwork?.ssid,
+                keys.contains("activation-acknowledged"), keys.contains("camera-wifi-ready") else {
+            throw CameraStageFailure(stage: .wifiActivation, code: "activation-evidence-invalid", retryOwner: .wifiHandover, session: session)
+          }
+          _ = try executionState.record(step: .activateCameraWifi, evidence: .cameraWifiActivationAcknowledged)
+          try executionState.begin(step: .waitCameraWifiReady)
+          _ = try executionState.record(step: .waitCameraWifiReady, evidence: .cameraWifiReady)
+          return CameraTransferActivationResult(session: session, wifiCredential: result.wifiCredential, evidence: result.evidence)
+        }
+        throw CameraStageFailure(stage: .wifiActivation, code: "activation-engine-missing", retryOwner: .wifiHandover, session: session)
+      }
+    )
+    let dependencies = CameraProductionConnectionDependencies(
+      registry: attemptEnvironment.compatibilityRegistry,
+      probeEngine: probeEngine,
+      pairingExecutor: pairingEngine,
+      wifiEngine: wifiAdapter,
+      ptpEngine: ptpAdapter,
+      activationEngine: activationAdapter,
+      runtimeStateStore: runtimeStateStore
+    )
+    let facade = dependencies.makeFacade()
+    let runtimeFacts = CameraRuntimeFacts(
+      session: CameraRuntimeSessionIdentity(id: connectionSessionID.uuidString, generation: reservedCommunicationGeneration),
+      observedIdentity: observedIdentity,
+      protocolFacts: initialDecision.plan.protocolFacts,
+      rawFacts: [CameraRuntimeFact(key: "gatt.initial", value: Data(initialDecision.plan.protocolFacts.discoveredCharacteristics.joined(separator: ",").utf8), source: .gattDiscovery)]
+    )
+    let connectionResult: CameraConnectionResult
     do {
-      _ = try await orchestrator.connect(context: sessionContext)
+      connectionResult = try await facade.connect(
+        intent: CameraConnectionIntent(session: runtimeFacts.session, rememberedEndpoint: true),
+        initialFacts: runtimeFacts
+      )
     } catch is CancellationError {
+      preparedFujifilmSession?.terminate(reason: "gallery-admission-cancelled")
       protocolEngine.appendRuntimeMessage(
         cancellationDiagnostic(
           connectionSessionID: connectionSessionID,
-          plan: orchestrator.currentPlan,
-          firstMissingBarrier: orchestrator.firstMissingBarrier
+          plan: executionState.plan,
+          firstMissingBarrier: executionState.firstMissingBarrier
         )
       )
       throw CancellationError()
     } catch {
-      let issue = orchestrator.recordFailure(error)
+      preparedFujifilmSession?.terminate(reason: "gallery-admission-failed")
+      let failure = error as? CameraStageFailure
+      if failure?.isCancellation == true { throw CancellationError() }
+      let issue = error as? IOSCameraConnectionIssue ?? IOSCameraConnectionIssue(
+        step: executionState.firstMissingBarrier ?? .reconnectPairedBle,
+        reason: failure?.code ?? error.localizedDescription
+      )
+      executionState.recordFailure(issue)
       protocolEngine.appendRuntimeMessage(
         terminalDiagnostic(
           connectionSessionID: connectionSessionID,
-          plan: orchestrator.currentPlan,
-          firstMissingBarrier: orchestrator.firstMissingBarrier,
+          plan: executionState.plan,
+          firstMissingBarrier: executionState.firstMissingBarrier,
           error: issue
         )
       )
@@ -237,8 +398,8 @@ final class CameraVendorGalleryMainlineSessionLoader {
         throw CameraVendorCompatibilityLabAttemptFailure(
           issue: issue,
           formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
-            firstMissingBarrier: orchestrator.firstMissingBarrier ?? issue.step,
-            failedPlan: orchestrator.currentPlan
+            firstMissingBarrier: executionState.firstMissingBarrier ?? issue.step,
+            failedPlan: executionState.plan
           ),
           diagnosticHandler: { message in
             protocolEngine.appendRuntimeMessage(message)
@@ -247,119 +408,26 @@ final class CameraVendorGalleryMainlineSessionLoader {
       }
       throw issue
     }
-    guard let connectionSummary, let fetchGeneration else {
+    var handedOff = false
+    defer {
+      if !handedOff { preparedFujifilmSession?.terminate(reason: "gallery-admission-rejected") }
+    }
+    try Task.checkCancellation()
+    guard let connectionSummary, let preparedFujifilmSession else {
       throw IOSCameraConnectionIssue(
-        step: orchestrator.firstMissingBarrier ?? .joinCameraWifi,
+        step: executionState.firstMissingBarrier ?? .joinCameraWifi,
         reason: "Fujifilm connection owner did not retain BLE summary or communication generation"
       )
     }
-    let confirmedConnectionSteps = orchestrator.confirmedSteps()
-    protocolEngine.appendRuntimeMessage(
-      "[OBS] IOS_OFFICIAL_GALLERY_PRE_PTP_CONFIRMED steps=" +
-      confirmedConnectionSteps.map(\.androidDisplayName).joined(separator: "->")
-    )
-
-    var diagnostics: [String] = []
-    let recorder: (String) -> Void = { message in
-      diagnostics.append(message)
-      protocolEngine.appendRuntimeMessage(message)
-    }
-    let preparedFujifilmSession: FujifilmCameraSession
-    do {
-      preparedFujifilmSession = try await protocolEngine.connectGallerySession(
-        executionState: executionState,
-        cameraID: context.cameraID,
-        observedIdentity: observedIdentity,
-        communicationGeneration: fetchGeneration,
-        didCompleteWifiHandoff: didCompleteWifiHandoff,
-        recorder: recorder,
-        onBarrierProgress: { event in
-          try orchestrator.recordProgress(event)
-          guard case let .ptpInitAcknowledged(strategy, _, transport) = event.evidence else {
-            return
-          }
-          let currentPlan = orchestrator.currentPlan
-          let revisedProtocolFacts = currentPlan.protocolFacts.updating(
-            successfulInitStrategy: strategy,
-            operationTransport: transport
-          )
-          guard revisedProtocolFacts != currentPlan.protocolFacts else { return }
-          let revisedDecision = attemptEnvironment.resolve(
-            protocolFacts: revisedProtocolFacts,
-            revising: currentPlan.version
-          )
-          let revisionSummary = try orchestrator.applyRevision(
-            revisedDecision.plan,
-            reason: .ptpInitAcknowledged
-          )
-          try protocolEngine.applyRevision(
-            orchestrator.currentPlan,
-            reason: .ptpInitAcknowledged
-          )
-          protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(
-            decision: revisedDecision,
-            connectionSessionID: connectionSessionID.uuidString,
-            observedIdentity: observedIdentity,
-            revisionReason: .ptpInitAcknowledged,
-            revisionSummary: revisionSummary
-          ))
-        },
-        onFunctionFactsInspected: { functionFacts in
-          let currentPlan = orchestrator.currentPlan
-          let revisedProtocolFacts = currentPlan.protocolFacts.updating(functionFacts: functionFacts)
-          guard revisedProtocolFacts != currentPlan.protocolFacts else { return currentPlan }
-          let revisedDecision = attemptEnvironment.resolve(
-            protocolFacts: revisedProtocolFacts,
-            revising: currentPlan.version
-          )
-          let revisionSummary = try orchestrator.applyRevision(
-            revisedDecision.plan,
-            reason: .functionFactsInspected
-          )
-          protocolEngine.appendRuntimeMessage(self.planResolutionDiagnostic(
-            decision: revisedDecision,
-            connectionSessionID: connectionSessionID.uuidString,
-            observedIdentity: observedIdentity,
-            revisionReason: .functionFactsInspected,
-            revisionSummary: revisionSummary
-          ))
-          return orchestrator.currentPlan
-        }
+    let preparedConfirmedSteps = executionState.completedSteps
+    guard connectionResult.session == preparedFujifilmSession.runtimeIdentity,
+          case let .ptpInitAcknowledged(_, number, _)? = preparedFujifilmSession.terminalBarrierEvidence[.ptpInitAcknowledged],
+          number == connectionResult.ptp.connectionNumber,
+          preparedConfirmedSteps == IOSCameraConnectionStep.officialGalleryOrder else {
+      throw IOSCameraConnectionIssue(
+        step: executionState.firstMissingBarrier ?? .gallerySessionPrepared,
+        reason: "图库会话与本次连接的确认记录不一致"
       )
-    } catch is CancellationError {
-      protocolEngine.appendRuntimeMessage(
-        "[OBS] GALLERY_CONNECTION_CANCELLED connectionSessionID=\(connectionSessionID.uuidString)"
-      )
-      throw CancellationError()
-    } catch {
-      let routeError = protocolEngine.buildGalleryRouteFailure(
-        didCompleteWifiHandoff: didCompleteWifiHandoff,
-        diagnostics: diagnostics,
-        error: error
-      )
-      protocolEngine.appendRuntimeMessage("[OBS] FUJIFILM_PROTOCOL_ENGINE_FAILED error=\(error.localizedDescription)")
-      let issue = orchestrator.recordFailure(routeError)
-      protocolEngine.appendRuntimeMessage(
-        terminalDiagnostic(
-          connectionSessionID: connectionSessionID,
-          plan: orchestrator.currentPlan,
-          firstMissingBarrier: orchestrator.firstMissingBarrier,
-          error: issue
-        )
-      )
-      if allowCompatibilityLab {
-        throw CameraVendorCompatibilityLabAttemptFailure(
-          issue: issue,
-          formalRouteFailure: CameraCompatibilityLabFormalRouteFailure(
-            firstMissingBarrier: orchestrator.firstMissingBarrier ?? issue.step,
-            failedPlan: orchestrator.currentPlan
-          ),
-          diagnosticHandler: { message in
-            protocolEngine.appendRuntimeMessage(message)
-          }
-        )
-      }
-      throw issue
     }
 
     let ptpSessionID = preparedFujifilmSession.sessionID
@@ -369,7 +437,6 @@ final class CameraVendorGalleryMainlineSessionLoader {
         reason: "Gallery Session 准备完成后缺少有效的 PTP session"
       )
     }
-    let preparedConfirmedSteps = orchestrator.confirmedSteps()
     protocolEngine.appendRuntimeMessage(
       "[OBS] IOS_GALLERY_SESSION_PREPARED steps=" +
       preparedConfirmedSteps.map(\.androidDisplayName).joined(separator: "->")
@@ -377,10 +444,21 @@ final class CameraVendorGalleryMainlineSessionLoader {
     protocolEngine.appendRuntimeMessage("[OBS] FUJIFILM_GALLERY_SESSION_PREPARED firstCatalogOwner=CatalogRuntime")
     protocolEngine.completeSuccessfulGalleryRouteSearch()
 
+    let finalFacts = try await runtimeStateStore.facts.update(session: connectionResult.session) { previous in
+      CameraRuntimeFacts(session: previous.session, observedIdentity: observedRuntimeIdentity,
+        protocolFacts: preparedFujifilmSession.plan.protocolFacts, rawFacts: previous.rawFacts)
+    }
+    let operationalCapabilities = try await runtimeStateStore.galleryAdmission(for: finalFacts)
+    try await runtimeStateStore.capabilities.install(operationalCapabilities)
+    try Task.checkCancellation()
+    handedOff = true
     return CameraVendorGalleryMainlineLoadResult(
       confirmedSteps: preparedConfirmedSteps,
       connectionSummary: connectionSummary,
-      fujifilmSession: preparedFujifilmSession
+      fujifilmSession: preparedFujifilmSession,
+      capabilities: operationalCapabilities,
+      runtimeFacts: finalFacts,
+      runtimeStateStore: runtimeStateStore
     )
   }
 
@@ -435,6 +513,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
       "fromRevision=\(revisionSummary.map { String($0.fromVersion.revision) } ?? "none") " +
       "changedStages=\(revisionSummary?.changedStages.map(\.rawValue).joined(separator: ",") ?? "none") " +
       "preservedLockedStages=\(revisionSummary?.preservedLockedStages.map(\.rawValue).joined(separator: ",") ?? "none") " +
+      "factsComplete=\(decision.unresolvedFacts.isEmpty) " +
       "supportStatus=\(plan.supportStatus.rawValue) " +
       "compatibilityFamily=\(plan.protocolFacts.compatibilityFamily?.rawValue ?? "unknown") " +
       "model=\(observedIdentity.modelName ?? "unknown") " +
@@ -500,6 +579,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
     performBleConnection: @escaping (
       @escaping (CameraCompatibilityFacts) throws -> ActivationStrategyDefinition
     ) async throws -> CameraVendorConnectionSummary,
+    performTransferActivation: (@Sendable (CameraRuntimeSessionIdentity) async throws -> CameraTransferActivationResult)? = nil,
     compatibilityLabReset: @escaping CameraCompatibilityLab.ResetHandler,
     compatibilityLabAttempt: CompatibilityLabAttemptExecutor? = nil
   ) async throws -> CameraVendorGalleryMainlineLoadResult {
@@ -521,6 +601,7 @@ final class CameraVendorGalleryMainlineSessionLoader {
               context: context,
               publishStep: publishStep,
               performBleConnection: performBleConnection,
+              performTransferActivation: performTransferActivation,
               forcedLabCandidate: candidate,
               allowCompatibilityLab: false
             )

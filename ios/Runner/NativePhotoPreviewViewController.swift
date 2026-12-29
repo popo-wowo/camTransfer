@@ -1283,7 +1283,9 @@ enum CameraVendorPhotoLibrarySaver {
           _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file.fileURL)
         }
       }) { success, error in
-        try? FileManager.default.removeItem(at: file.fileURL)
+        // The transfer owner removes its temporary file after all independent
+        // outcomes have been published. Removing it here races Darkroom asset
+        // persistence and can delete the source before its commit starts.
         guard commitGate.didBeginPhotoLibraryCommit else {
           continuation.resume(throwing: CancellationError())
           return

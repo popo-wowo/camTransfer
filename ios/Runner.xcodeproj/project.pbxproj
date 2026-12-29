@@ -11,16 +11,18 @@
 		00DC40F2233F2C34DD993463 /* CameraVendorTransferPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF59CE8817BE76106004EB6E /* CameraVendorTransferPolicy.swift */; };
 		01563AF1C08713172483FE8A /* CameraConnectionSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1785535FDE4AE556AC351EB /* CameraConnectionSteps.swift */; };
 		07C5C84FDD2F7E5AC97B19D2 /* CameraSessionRecoveryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DA90C5DE47229CB6AEA3395 /* CameraSessionRecoveryStore.swift */; };
-		082DDC9F626D556DD44A5273 /* CameraGalleryConnectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B96D60CA53C8D03F99E89C22 /* CameraGalleryConnectionCoordinator.swift */; };
 		0D2EFB6B3EB5E1AA3B5EA483 /* CameraGallerySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 790A6CEA350B518C70B09154 /* CameraGallerySession.swift */; };
 		0D2FDF3FF21F2F7B30A519B2 /* NativeConnectViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23B33146CEC3C5DA80D096F8 /* NativeConnectViewController.swift */; };
+		7592C9D223A8487BAC215FB8 /* NativeCameraInformationViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C35B37DB4D7E4A0D84F65A6B /* NativeCameraInformationViewController.swift */; };
+		6300BD89DC2B47158F11C4D4 /* CameraVitalTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2664C40BF264B199C101A56 /* CameraVitalTransfer.swift */; };
+		28E63B8BD0BA4A1E98546B3B /* CameraVitalStatistics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D418535E81B0485E99D4EB6D /* CameraVitalStatistics.swift */; };
 		0ECB6E0DC3B6EB8FAD7D8125 /* CameraRememberedConnectionFlowDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D5D2A7AD1546B5E4DB8FE7A /* CameraRememberedConnectionFlowDriver.swift */; };
 		10318AC1513B94E232296B17 /* CameraSessionLiveActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7F279EBDC716817439DE6C6 /* CameraSessionLiveActivityController.swift */; };
 		158F246B78E9189F99ADB88E /* NativeScanViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D97C842C26BEF3F339A28F25 /* NativeScanViewController.swift */; };
 		2062800DBD92F6BB0D5B358D /* CameraSessionBackgroundSupervisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D877FB9093E865F3ADF1EEAF /* CameraSessionBackgroundSupervisor.swift */; };
 		22BB0301059A7B18AB687B87 /* CameraAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57265682EC0C0E6093AB35F /* CameraAdapter.swift */; };
 		26168D6E335307C680D37A7C /* RunnerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83E162AB02AF87B6A27F8F7D /* RunnerApp.swift */; };
-		27F7557CB539CADB953B92AB /* CameraVendorBluetoothService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D457106A89EA9C4C918EB6D0 /* CameraVendorBluetoothService.swift */; };
+		27F7557CB539CADB953B92AB /* FujifilmBleTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D457106A89EA9C4C918EB6D0 /* FujifilmBleTransport.swift */; };
 		2964C91E97E1085E094892C3 /* CameraVendorTransferModeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E956887CE70662AB3291A1 /* CameraVendorTransferModeCoordinator.swift */; };
 		2982E8EDFAE95050894A8935 /* CameraDownloadModule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 393CDF9EC2836EA5F98BCEE0 /* CameraDownloadModule.swift */; };
 		2D490BCE8C0BA250290AAC3B /* CameraSessionActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EB26EA8618168E48B7DE465 /* CameraSessionActivityAttributes.swift */; };
@@ -38,9 +40,11 @@
 		4DBBE5464F0FF09ED93C7289 /* NativeGalleryHDPreviewCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE261802A4EAB8EDEF3BCEF5 /* NativeGalleryHDPreviewCell.swift */; };
 		4E051428DB1C8876066C6F0F /* CameraVendorPtpSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 933233871AEEF6EA5F4ED57D /* CameraVendorPtpSocket.swift */; };
 		515377A16FCCBF0B8FE38613 /* CameraGallerySources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 454332907FD29532E6247361 /* CameraGallerySources.swift */; };
-		54A53199C2079DDFE3C0FF6A /* CameraVendorPtpSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8941C8D867E337D6653EFE20 /* CameraVendorPtpSession.swift */; };
+		54A53199C2079DDFE3C0FF6A /* FujifilmPtpWireTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8941C8D867E337D6653EFE20 /* FujifilmPtpWireTransport.swift */; };
 		56F823F6C4D3FD626CD5CFFF /* NativeGalleryViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4523DED23D44BBD9A621FC5D /* NativeGalleryViewController.swift */; };
-		59EE0CCD4E7ED3FCF6F899E3 /* CameraVendorRealtimeGalleryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A919D4C049FA80D701884F /* CameraVendorRealtimeGalleryService.swift */; };
+		59EE0CCD4E7ED3FCF6F899E3 /* FujifilmGalleryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A919D4C049FA80D701884F /* FujifilmGalleryEngine.swift */; };
+		A1B2C3D4E5F6012345678940 /* FujifilmWifiHandoverCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678940 /* FujifilmWifiHandoverCoordinator.swift */; };
+		A1B2C3D4E5F6012345678941 /* FujifilmPtpSessionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678941 /* FujifilmPtpSessionEngine.swift */; };
 		5BEB413FE02FBDFE8B30E9DA /* FujifilmCompatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C65447E007EE2F40AE0B87A /* FujifilmCompatibility.swift */; };
 		5C3D443B5464B2CF50FF7591 /* CameraGalleryMediaIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E81D64362E852C120071A689 /* CameraGalleryMediaIdentity.swift */; };
 		5C9981C278C8048E2FE4A6D7 /* CameraVendorDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35CA7FD4065DACF0DE04E100 /* CameraVendorDiagnostics.swift */; };
@@ -49,7 +53,6 @@
 		662E90E88CC81BD3CA102996 /* CameraSessionActivityWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F983ADDEA06E54D64D8BDBE9 /* CameraSessionActivityWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		677D3E52FDC11F46B9328978 /* CameraPairingConfirmationFlowDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5336B80F2176378DEC57C469 /* CameraPairingConfirmationFlowDriver.swift */; };
 		687BF03C10F037256B7746B0 /* NativeGalleryHDTargetDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EB84F751B1E05DB914A8030 /* NativeGalleryHDTargetDecoder.swift */; };
-		6EDC471942907B568396F5B9 /* CameraTransferFlowDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CD450EA3197338E5E1DC288 /* CameraTransferFlowDriver.swift */; };
 		6EFDC5EED680951F453FD9E7 /* CameraCompatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C2B24B3C429ED856476D07B /* CameraCompatibility.swift */; };
 		7720E634F58DDEDF3658A1D5 /* CameraAutoDownloadRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E5D4AC6A61A47D1E6A1682 /* CameraAutoDownloadRule.swift */; };
 		7CDA7792842696F6FB5C1908 /* CameraVendorPtpProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C53741AC3CECFB161B18B95 /* CameraVendorPtpProtocol.swift */; };
@@ -78,7 +81,7 @@
 		BFD60BA1A498A9A0299EBAE5 /* CameraCommandLane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AF9152A2C822D3385CACBE2 /* CameraCommandLane.swift */; };
 		C005391B19856E8E51D6BEBA /* WiredCameraImportModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20546164F7859705D226FCE /* WiredCameraImportModels.swift */; };
 		C1ECD53CBEAF2C62F2A4E2B4 /* CameraCatalogAccessLease.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4294D83A8BDED519C3ED418 /* CameraCatalogAccessLease.swift */; };
-		C3C4D0320E3F152750BBCC45 /* CameraVendorOriginalTransferWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = E112B899E46FB0222B3F1013 /* CameraVendorOriginalTransferWorker.swift */; };
+		C3C4D0320E3F152750BBCC45 /* FujifilmDownloadTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E112B899E46FB0222B3F1013 /* FujifilmDownloadTransport.swift */; };
 		C3DDD2AC95F3CEF1C6539E37 /* CameraCatalogQueryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 077F0D35FDEF16BB0F31DE52 /* CameraCatalogQueryEngine.swift */; };
 		C3E722C4955DB59B3D21F257 /* QuickDownloadUseCase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33BAE8CC33A1362A856A40FA /* QuickDownloadUseCase.swift */; };
 		C662F5C07D245D087BF260BB /* CameraConnectionStateMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C63BB16D8CDF10A0C91AD5 /* CameraConnectionStateMachine.swift */; };
@@ -98,6 +101,34 @@
 		F0F955880762DFB3B34F35B5 /* CameraConnectFlowCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CAE28E72F8814F293BF3FD0 /* CameraConnectFlowCoordinator.swift */; };
 		FA556DCB3B834F4BB68B8612 /* CameraSessionActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EB26EA8618168E48B7DE465 /* CameraSessionActivityAttributes.swift */; };
 		FE20FBF0479597E3F7F5C6CD /* CameraConnectFlowRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD5ADD83775CA4E77BF0DE86 /* CameraConnectFlowRuntime.swift */; };
+		A1B2C3D4E5F6012345678901 /* CameraRuntimeCompatibilityModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678901 /* CameraRuntimeCompatibilityModels.swift */; };
+		A1B2C3D4E5F6012345678902 /* CameraConnectionEngineContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678902 /* CameraConnectionEngineContracts.swift */; };
+		A1B2C3D4E5F6012345678912 /* CameraProductionEngineAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678912 /* CameraProductionEngineAdapters.swift */; };
+		A1B2C3D4E5F6012345678913 /* CameraVendorWifiPhaseAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678913 /* CameraVendorWifiPhaseAdapter.swift */; };
+		A1B2C3D4E5F6012345678914 /* CameraVendorPtpPhaseAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678914 /* CameraVendorPtpPhaseAdapter.swift */; };
+		A1B2C3D4E5F6012345678915 /* CameraProductionConnectionFacade.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678915 /* CameraProductionConnectionFacade.swift */; };
+		A1B2C3D4E5F6012345678903 /* CameraRuntimeCompatibilityModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678903 /* CameraRuntimeCompatibilityModelsTests.swift */; };
+		F1CBC9F0840A4ECCB0C25D3C /* CameraLiveViewStreamTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5AD60A5BE4946D2BB1938E4 /* CameraLiveViewStreamTests.swift */; };
+		13AFDF9D0C2F42B9A4E26AD7 /* CameraRemoteCaptureProductionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8847FA78FE3A41A1A56FF964 /* CameraRemoteCaptureProductionTests.swift */; };
+		D50BE497C1C649ECB94F0EC3 /* CameraOperationPresentationAdapterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F79883EDEC214ECFAF160FD3 /* CameraOperationPresentationAdapterTests.swift */; };
+		58AD4F137425485487797576 /* CameraDarkroomTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A69DC659A3847C78C33D957 /* CameraDarkroomTests.swift */; };
+		A1B2C3D4E5F6012345678910 /* CameraCaptureOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678910 /* CameraCaptureOperations.swift */; };
+		DB511116BA7F4516A95599A3 /* CameraCaptureEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = B588668E1FA94B46A5577719 /* CameraCaptureEvidence.swift */; };
+		646DFF89E0B64EF68F98D448 /* FujifilmCaptureChannelAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FDE92A2EDC74218BD625BDD /* FujifilmCaptureChannelAdapter.swift */; };
+		28A0B25C096A458DAEAEA587 /* CameraOperationPresentationAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2F906F7B96E48B8A6872ADE /* CameraOperationPresentationAdapter.swift */; };
+		CD41521DB0FE43CC82D2248D /* CameraLiveViewStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC485683196A4CBF93C2125F /* CameraLiveViewStream.swift */; };
+		AEC0CC8963C643D986DDDA3C /* CameraCaptureCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F041FFD056E4D49899D5371 /* CameraCaptureCoordinator.swift */; };
+		A1B2C3D4E5F6012345678911 /* CameraLocalMediaAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678911 /* CameraLocalMediaAsset.swift */; };
+		C835F2DF9E9D426A869322F0 /* CameraDarkroomModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF10FADC89E74D89AD5093D7 /* CameraDarkroomModels.swift */; };
+		F54250FEF166BE5B50491A18 /* CameraDarkroomEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A99A0A047748B4561A704F /* CameraDarkroomEngine.swift */; };
+		34909B0D37730549A544AD74 /* CameraLocalMediaAssetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56765F1A724F7DDD765D8592 /* CameraLocalMediaAssetStore.swift */; };
+		A1B2C3D4E5F6012345678917 /* FujifilmActivationEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678917 /* FujifilmActivationEngine.swift */; };
+		A1B2C3D4E5F6012345678920 /* FujifilmPairingEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2C3D4E5F6012345678920 /* FujifilmPairingEngine.swift */; };
+		A1B2C3D4E5F6012345678921 /* CameraRuntimeFactsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678921 /* CameraRuntimeFactsStore.swift */; };
+		D0C0A001B001C001D001E001 /* FujifilmPtpGalleryProtocolAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0C0A001B001C001D001E002 /* FujifilmPtpGalleryProtocolAdapter.swift */; };
+		D0C0A001B001C001D001E003 /* FujifilmPtpObjectTransferAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0C0A001B001C001D001E004 /* FujifilmPtpObjectTransferAdapter.swift */; };
+		A1B2C3D4E5F6012345678930 /* CameraGalleryTransportContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678930 /* CameraGalleryTransportContracts.swift */; };
+		A1B2C3D4E5F6012345678931 /* CameraVendorWifiTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6012345678931 /* CameraVendorWifiTransport.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -134,7 +165,6 @@
 /* Begin PBXFileReference section */
 		077F0D35FDEF16BB0F31DE52 /* CameraCatalogQueryEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCatalogQueryEngine.swift; sourceTree = "<group>"; };
 		0AF9152A2C822D3385CACBE2 /* CameraCommandLane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCommandLane.swift; sourceTree = "<group>"; };
-		0CD450EA3197338E5E1DC288 /* CameraTransferFlowDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTransferFlowDriver.swift; sourceTree = "<group>"; };
 		0E42005BD544F5AA50190078 /* NativeGalleryHDPreviewSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeGalleryHDPreviewSession.swift; sourceTree = "<group>"; };
 		123F3C97065C63A7CAEC4BF1 /* CameraGalleryCatalogModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryCatalogModels.swift; sourceTree = "<group>"; };
 		176C605103BEDE8A4CCFC1EC /* CameraCompatibilityLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCompatibilityLab.swift; sourceTree = "<group>"; };
@@ -146,6 +176,9 @@
 		1C2B24B3C429ED856476D07B /* CameraCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCompatibility.swift; sourceTree = "<group>"; };
 		1E157140EF5819ABC146105D /* CameraSessionActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionActivityWidget.swift; sourceTree = "<group>"; };
 		23B33146CEC3C5DA80D096F8 /* NativeConnectViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeConnectViewController.swift; sourceTree = "<group>"; };
+		C35B37DB4D7E4A0D84F65A6B /* NativeCameraInformationViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeCameraInformationViewController.swift; sourceTree = "<group>"; };
+		B2664C40BF264B199C101A56 /* CameraVitalTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVitalTransfer.swift; sourceTree = "<group>"; };
+		D418535E81B0485E99D4EB6D /* CameraVitalStatistics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVitalStatistics.swift; sourceTree = "<group>"; };
 		2A448365A086439E60D95229 /* FujifilmProtocolEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmProtocolEngine.swift; sourceTree = "<group>"; };
 		2A5188CCE73788748A90195C /* CameraGalleryFilterStateStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryFilterStateStore.swift; sourceTree = "<group>"; };
 		2D5D2A7AD1546B5E4DB8FE7A /* CameraRememberedConnectionFlowDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRememberedConnectionFlowDriver.swift; sourceTree = "<group>"; };
@@ -174,7 +207,9 @@
 		6E1BD9B76EA9C6F1EE461918 /* CameraVendorSecureHandshake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorSecureHandshake.swift; sourceTree = "<group>"; };
 		769F32414557A775543C8639 /* WiredCameraImportViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiredCameraImportViewController.swift; sourceTree = "<group>"; };
 		790A6CEA350B518C70B09154 /* CameraGallerySession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGallerySession.swift; sourceTree = "<group>"; };
-		79A919D4C049FA80D701884F /* CameraVendorRealtimeGalleryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorRealtimeGalleryService.swift; sourceTree = "<group>"; };
+		79A919D4C049FA80D701884F /* FujifilmGalleryEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmGalleryEngine.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678940 /* FujifilmWifiHandoverCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmWifiHandoverCoordinator.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678941 /* FujifilmPtpSessionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmPtpSessionEngine.swift; sourceTree = "<group>"; };
 		7ECDADD41B7B41D631C7FA7E /* WiredCameraImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiredCameraImportService.swift; sourceTree = "<group>"; };
 		83DCCA61E25B1B4BF5BFD9EE /* NativeGalleryPolicies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeGalleryPolicies.swift; sourceTree = "<group>"; };
 		83E162AB02AF87B6A27F8F7D /* RunnerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerApp.swift; sourceTree = "<group>"; };
@@ -184,7 +219,7 @@
 		863C640E1DFF7EEB915C907B /* FujifilmXSeriesProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmXSeriesProfile.swift; sourceTree = "<group>"; };
 		885AFF3A80513C34DC44ED4E /* FujifilmCameraAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmCameraAdapter.swift; sourceTree = "<group>"; };
 		88C4856CA0738EF7DFF81439 /* CameraVendorPairingProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorPairingProbe.swift; sourceTree = "<group>"; };
-		8941C8D867E337D6653EFE20 /* CameraVendorPtpSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorPtpSession.swift; sourceTree = "<group>"; };
+		8941C8D867E337D6653EFE20 /* FujifilmPtpWireTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmPtpWireTransport.swift; sourceTree = "<group>"; };
 		8C65447E007EE2F40AE0B87A /* FujifilmCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmCompatibility.swift; sourceTree = "<group>"; };
 		8D786BF22E5AF11DC3CCD6FC /* CameraVendorConnectFlowBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorConnectFlowBridge.swift; sourceTree = "<group>"; };
 		8DA90C5DE47229CB6AEA3395 /* CameraSessionRecoveryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionRecoveryStore.swift; sourceTree = "<group>"; };
@@ -203,7 +238,6 @@
 		B2E448C1951CDAF54DC87758 /* Runner.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B70D504D9B9952EF606A7A12 /* CameraGalleryResumeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryResumeStore.swift; sourceTree = "<group>"; };
 		B7233B736416CA63CBCCFD9E /* CameraVendorPairingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorPairingStore.swift; sourceTree = "<group>"; };
-		B96D60CA53C8D03F99E89C22 /* CameraGalleryConnectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryConnectionCoordinator.swift; sourceTree = "<group>"; };
 		C129A9FB18F81555600E71B3 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
 		C4B30C9413C1E22EBE94520C /* CameraSessionTransferExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionTransferExecutor.swift; sourceTree = "<group>"; };
 		C9443BEF52D01D2B6A8BA6D5 /* CameraFilterEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraFilterEngine.swift; sourceTree = "<group>"; };
@@ -211,12 +245,12 @@
 		CE6F5960D5CC7B653A281EB2 /* NativePhotoPreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePhotoPreviewViewController.swift; sourceTree = "<group>"; };
 		CF8766A2A28C19C7BF3DF783 /* CameraVendorCatalogPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorCatalogPolicy.swift; sourceTree = "<group>"; };
 		D4294D83A8BDED519C3ED418 /* CameraCatalogAccessLease.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCatalogAccessLease.swift; sourceTree = "<group>"; };
-		D457106A89EA9C4C918EB6D0 /* CameraVendorBluetoothService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorBluetoothService.swift; sourceTree = "<group>"; };
+		D457106A89EA9C4C918EB6D0 /* FujifilmBleTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmBleTransport.swift; sourceTree = "<group>"; };
 		D877FB9093E865F3ADF1EEAF /* CameraSessionBackgroundSupervisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionBackgroundSupervisor.swift; sourceTree = "<group>"; };
 		D97C842C26BEF3F339A28F25 /* NativeScanViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeScanViewController.swift; sourceTree = "<group>"; };
 		DD5ADD83775CA4E77BF0DE86 /* CameraConnectFlowRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraConnectFlowRuntime.swift; sourceTree = "<group>"; };
 		DE261802A4EAB8EDEF3BCEF5 /* NativeGalleryHDPreviewCell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeGalleryHDPreviewCell.swift; sourceTree = "<group>"; };
-		E112B899E46FB0222B3F1013 /* CameraVendorOriginalTransferWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorOriginalTransferWorker.swift; sourceTree = "<group>"; };
+		E112B899E46FB0222B3F1013 /* FujifilmDownloadTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmDownloadTransport.swift; sourceTree = "<group>"; };
 		E20546164F7859705D226FCE /* WiredCameraImportModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiredCameraImportModels.swift; sourceTree = "<group>"; };
 		E30F2E5C671E41551A325021 /* CameraVendorWifiPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorWifiPolicy.swift; sourceTree = "<group>"; };
 		E81D64362E852C120071A689 /* CameraGalleryMediaIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryMediaIdentity.swift; sourceTree = "<group>"; };
@@ -228,6 +262,34 @@
 		F7F279EBDC716817439DE6C6 /* CameraSessionLiveActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionLiveActivityController.swift; sourceTree = "<group>"; };
 		F8C63BB16D8CDF10A0C91AD5 /* CameraConnectionStateMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraConnectionStateMachine.swift; sourceTree = "<group>"; };
 		F983ADDEA06E54D64D8BDBE9 /* CameraSessionActivityWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CameraSessionActivityWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B1C2D3E4F5A6012345678901 /* CameraRuntimeCompatibilityModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRuntimeCompatibilityModels.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678902 /* CameraConnectionEngineContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraConnectionEngineContracts.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678912 /* CameraProductionEngineAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraProductionEngineAdapters.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678913 /* CameraVendorWifiPhaseAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorWifiPhaseAdapter.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678914 /* CameraVendorPtpPhaseAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorPtpPhaseAdapter.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678915 /* CameraProductionConnectionFacade.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraProductionConnectionFacade.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678903 /* CameraRuntimeCompatibilityModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRuntimeCompatibilityModelsTests.swift; sourceTree = "<group>"; };
+		A5AD60A5BE4946D2BB1938E4 /* CameraLiveViewStreamTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLiveViewStreamTests.swift; sourceTree = "<group>"; };
+		8847FA78FE3A41A1A56FF964 /* CameraRemoteCaptureProductionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRemoteCaptureProductionTests.swift; sourceTree = "<group>"; };
+		F79883EDEC214ECFAF160FD3 /* CameraOperationPresentationAdapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOperationPresentationAdapterTests.swift; sourceTree = "<group>"; };
+		0A69DC659A3847C78C33D957 /* CameraDarkroomTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraDarkroomTests.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678910 /* CameraCaptureOperations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCaptureOperations.swift; sourceTree = "<group>"; };
+		B588668E1FA94B46A5577719 /* CameraCaptureEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCaptureEvidence.swift; sourceTree = "<group>"; };
+		0FDE92A2EDC74218BD625BDD /* FujifilmCaptureChannelAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmCaptureChannelAdapter.swift; sourceTree = "<group>"; };
+		E2F906F7B96E48B8A6872ADE /* CameraOperationPresentationAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOperationPresentationAdapter.swift; sourceTree = "<group>"; };
+		EC485683196A4CBF93C2125F /* CameraLiveViewStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLiveViewStream.swift; sourceTree = "<group>"; };
+		2F041FFD056E4D49899D5371 /* CameraCaptureCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCaptureCoordinator.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678911 /* CameraLocalMediaAsset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLocalMediaAsset.swift; sourceTree = "<group>"; };
+		DF10FADC89E74D89AD5093D7 /* CameraDarkroomModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraDarkroomModels.swift; sourceTree = "<group>"; };
+		A1A99A0A047748B4561A704F /* CameraDarkroomEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraDarkroomEngine.swift; sourceTree = "<group>"; };
+		56765F1A724F7DDD765D8592 /* CameraLocalMediaAssetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLocalMediaAssetStore.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678917 /* FujifilmActivationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmActivationEngine.swift; sourceTree = "<group>"; };
+		B1C2C3D4E5F6012345678920 /* FujifilmPairingEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmPairingEngine.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678921 /* CameraRuntimeFactsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraRuntimeFactsStore.swift; sourceTree = "<group>"; };
+		D0C0A001B001C001D001E002 /* FujifilmPtpGalleryProtocolAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmPtpGalleryProtocolAdapter.swift; sourceTree = "<group>"; };
+		D0C0A001B001C001D001E004 /* FujifilmPtpObjectTransferAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FujifilmPtpObjectTransferAdapter.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678930 /* CameraGalleryTransportContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryTransportContracts.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A6012345678931 /* CameraVendorWifiTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraVendorWifiTransport.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -257,18 +319,21 @@
 				3A8A9D0740DB5D59D2759D55 /* CameraSessionRuntime.swift */,
 				C4B30C9413C1E22EBE94520C /* CameraSessionTransferExecutor.swift */,
 				90F7FE2E756D6894F1551C79 /* CameraTransportFailureDisposition.swift */,
-				D457106A89EA9C4C918EB6D0 /* CameraVendorBluetoothService.swift */,
+				D457106A89EA9C4C918EB6D0 /* FujifilmBleTransport.swift */,
 				CF8766A2A28C19C7BF3DF783 /* CameraVendorCatalogPolicy.swift */,
 				8D786BF22E5AF11DC3CCD6FC /* CameraVendorConnectFlowBridge.swift */,
 				35CA7FD4065DACF0DE04E100 /* CameraVendorDiagnostics.swift */,
 				8620442D979E9B6EF30B3869 /* CameraVendorGalleryMainlineSessionLoader.swift */,
-				E112B899E46FB0222B3F1013 /* CameraVendorOriginalTransferWorker.swift */,
+				E112B899E46FB0222B3F1013 /* FujifilmDownloadTransport.swift */,
 				88C4856CA0738EF7DFF81439 /* CameraVendorPairingProbe.swift */,
 				B7233B736416CA63CBCCFD9E /* CameraVendorPairingStore.swift */,
 				5C53741AC3CECFB161B18B95 /* CameraVendorPtpProtocol.swift */,
-				8941C8D867E337D6653EFE20 /* CameraVendorPtpSession.swift */,
+				8941C8D867E337D6653EFE20 /* FujifilmPtpWireTransport.swift */,
+				D0C0A001B001C001D001E002 /* FujifilmPtpGalleryProtocolAdapter.swift */,
+				D0C0A001B001C001D001E004 /* FujifilmPtpObjectTransferAdapter.swift */,
 				933233871AEEF6EA5F4ED57D /* CameraVendorPtpSocket.swift */,
-				79A919D4C049FA80D701884F /* CameraVendorRealtimeGalleryService.swift */,
+				79A919D4C049FA80D701884F /* FujifilmGalleryEngine.swift */,
+				B1C2D3E4F5A6012345678941 /* FujifilmPtpSessionEngine.swift */,
 				6E1BD9B76EA9C6F1EE461918 /* CameraVendorSecureHandshake.swift */,
 				A7E956887CE70662AB3291A1 /* CameraVendorTransferModeCoordinator.swift */,
 				EF59CE8817BE76106004EB6E /* CameraVendorTransferPolicy.swift */,
@@ -278,6 +343,9 @@
 				8F9819ABFBC29A3F5568F282 /* LocalProofingSession.swift */,
 				1BFF364C04DED784514A5978 /* NativeAutoDownloadSettingsViewController.swift */,
 				23B33146CEC3C5DA80D096F8 /* NativeConnectViewController.swift */,
+				C35B37DB4D7E4A0D84F65A6B /* NativeCameraInformationViewController.swift */,
+				B2664C40BF264B199C101A56 /* CameraVitalTransfer.swift */,
+				D418535E81B0485E99D4EB6D /* CameraVitalStatistics.swift */,
 				96C713C31DEEF1E0942BD441 /* NativeGalleryHDFullScreenViewController.swift */,
 				DE261802A4EAB8EDEF3BCEF5 /* NativeGalleryHDPreviewCell.swift */,
 				0E42005BD544F5AA50190078 /* NativeGalleryHDPreviewSession.swift */,
@@ -303,14 +371,29 @@
 		1F0BEDE9CDFB985775CE208B /* Connection */ = {
 			isa = PBXGroup;
 			children = (
+				B1C2D3E4F5A6012345678901 /* CameraRuntimeCompatibilityModels.swift */,
+				B1C2D3E4F5A6012345678902 /* CameraConnectionEngineContracts.swift */,
+				B1C2D3E4F5A6012345678921 /* CameraRuntimeFactsStore.swift */,
+				B1C2C3D4E5F6012345678912 /* CameraProductionEngineAdapters.swift */,
+				B1C2C3D4E5F6012345678913 /* CameraVendorWifiPhaseAdapter.swift */,
+				B1C2D3E4F5A6012345678940 /* FujifilmWifiHandoverCoordinator.swift */,
+				B1C2C3D4E5F6012345678914 /* CameraVendorPtpPhaseAdapter.swift */,
+				B1C2C3D4E5F6012345678915 /* CameraProductionConnectionFacade.swift */,
+				B1C2C3D4E5F6012345678910 /* CameraCaptureOperations.swift */,
+				B588668E1FA94B46A5577719 /* CameraCaptureEvidence.swift */,
+				0FDE92A2EDC74218BD625BDD /* FujifilmCaptureChannelAdapter.swift */,
+				E2F906F7B96E48B8A6872ADE /* CameraOperationPresentationAdapter.swift */,
+				EC485683196A4CBF93C2125F /* CameraLiveViewStream.swift */,
+				2F041FFD056E4D49899D5371 /* CameraCaptureCoordinator.swift */,
+				B1C2C3D4E5F6012345678917 /* FujifilmActivationEngine.swift */,
+				B1C2C3D4E5F6012345678920 /* FujifilmPairingEngine.swift */,
 				1C2B24B3C429ED856476D07B /* CameraCompatibility.swift */,
 				176C605103BEDE8A4CCFC1EC /* CameraCompatibilityLab.swift */,
 				9249F1A4D7A6F6B6697F7DFA /* CameraConnectionFlowGuards.swift */,
 				F8C63BB16D8CDF10A0C91AD5 /* CameraConnectionStateMachine.swift */,
 				B1785535FDE4AE556AC351EB /* CameraConnectionSteps.swift */,
-				B96D60CA53C8D03F99E89C22 /* CameraGalleryConnectionCoordinator.swift */,
 				2D5D2A7AD1546B5E4DB8FE7A /* CameraRememberedConnectionFlowDriver.swift */,
-				0CD450EA3197338E5E1DC288 /* CameraTransferFlowDriver.swift */,
+				B1C2D3E4F5A6012345678931 /* CameraVendorWifiTransport.swift */,
 			);
 			path = Connection;
 			sourceTree = "<group>";
@@ -318,6 +401,11 @@
 		255F1CC48DAF4C9EEF8C9938 /* RunnerTests */ = {
 			isa = PBXGroup;
 			children = (
+				B1C2D3E4F5A6012345678903 /* CameraRuntimeCompatibilityModelsTests.swift */,
+				A5AD60A5BE4946D2BB1938E4 /* CameraLiveViewStreamTests.swift */,
+				8847FA78FE3A41A1A56FF964 /* CameraRemoteCaptureProductionTests.swift */,
+				F79883EDEC214ECFAF160FD3 /* CameraOperationPresentationAdapterTests.swift */,
+				0A69DC659A3847C78C33D957 /* CameraDarkroomTests.swift */,
 				45F9D3C5962AE557C8A5A08A /* GalleryTerminalBoundaryTests.swift */,
 				9A5AD375AC847AF6C9C1F85E /* Info.plist */,
 				C129A9FB18F81555600E71B3 /* RunnerTests.swift */,
@@ -355,6 +443,7 @@
 			isa = PBXGroup;
 			children = (
 				F57265682EC0C0E6093AB35F /* CameraAdapter.swift */,
+				B1C2D3E4F5A6012345678930 /* CameraGalleryTransportContracts.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -390,6 +479,10 @@
 				F5292E8C26D9C9146466FF36 /* CameraGalleryHDPreviewPipeline.swift */,
 				E81D64362E852C120071A689 /* CameraGalleryMediaIdentity.swift */,
 				CDE56B4E4C26E5C8B4081933 /* CameraGalleryModule.swift */,
+				B1C2C3D4E5F6012345678911 /* CameraLocalMediaAsset.swift */,
+				DF10FADC89E74D89AD5093D7 /* CameraDarkroomModels.swift */,
+				A1A99A0A047748B4561A704F /* CameraDarkroomEngine.swift */,
+				56765F1A724F7DDD765D8592 /* CameraLocalMediaAssetStore.swift */,
 				99F05E213876FAAB30E4A121 /* CameraGalleryRepository.swift */,
 				9EE2087D04BEC22DAE7210BD /* CameraGalleryRepositoryAdapters.swift */,
 				790A6CEA350B518C70B09154 /* CameraGallerySession.swift */,
@@ -590,6 +683,11 @@
 			files = (
 				8480A909B3DF4D0F7A44762D /* GalleryTerminalBoundaryTests.swift in Sources */,
 				007F31BFDCE8A3EB5FFA7D02 /* RunnerTests.swift in Sources */,
+				A1B2C3D4E5F6012345678903 /* CameraRuntimeCompatibilityModelsTests.swift in Sources */,
+				F1CBC9F0840A4ECCB0C25D3C /* CameraLiveViewStreamTests.swift in Sources */,
+				13AFDF9D0C2F42B9A4E26AD7 /* CameraRemoteCaptureProductionTests.swift in Sources */,
+				D50BE497C1C649ECB94F0EC3 /* CameraOperationPresentationAdapterTests.swift in Sources */,
+				58AD4F137425485487797576 /* CameraDarkroomTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -614,6 +712,26 @@
 				C3DDD2AC95F3CEF1C6539E37 /* CameraCatalogQueryEngine.swift in Sources */,
 				BFD60BA1A498A9A0299EBAE5 /* CameraCommandLane.swift in Sources */,
 				6EFDC5EED680951F453FD9E7 /* CameraCompatibility.swift in Sources */,
+				A1B2C3D4E5F6012345678901 /* CameraRuntimeCompatibilityModels.swift in Sources */,
+				A1B2C3D4E5F6012345678902 /* CameraConnectionEngineContracts.swift in Sources */,
+				A1B2C3D4E5F6012345678921 /* CameraRuntimeFactsStore.swift in Sources */,
+				A1B2C3D4E5F6012345678931 /* CameraVendorWifiTransport.swift in Sources */,
+				A1B2C3D4E5F6012345678912 /* CameraProductionEngineAdapters.swift in Sources */,
+				A1B2C3D4E5F6012345678913 /* CameraVendorWifiPhaseAdapter.swift in Sources */,
+				A1B2C3D4E5F6012345678914 /* CameraVendorPtpPhaseAdapter.swift in Sources */,
+				A1B2C3D4E5F6012345678915 /* CameraProductionConnectionFacade.swift in Sources */,
+				A1B2C3D4E5F6012345678910 /* CameraCaptureOperations.swift in Sources */,
+				DB511116BA7F4516A95599A3 /* CameraCaptureEvidence.swift in Sources */,
+				646DFF89E0B64EF68F98D448 /* FujifilmCaptureChannelAdapter.swift in Sources */,
+				28A0B25C096A458DAEAEA587 /* CameraOperationPresentationAdapter.swift in Sources */,
+				CD41521DB0FE43CC82D2248D /* CameraLiveViewStream.swift in Sources */,
+				AEC0CC8963C643D986DDDA3C /* CameraCaptureCoordinator.swift in Sources */,
+				A1B2C3D4E5F6012345678911 /* CameraLocalMediaAsset.swift in Sources */,
+				C835F2DF9E9D426A869322F0 /* CameraDarkroomModels.swift in Sources */,
+				F54250FEF166BE5B50491A18 /* CameraDarkroomEngine.swift in Sources */,
+				34909B0D37730549A544AD74 /* CameraLocalMediaAssetStore.swift in Sources */,
+				A1B2C3D4E5F6012345678917 /* FujifilmActivationEngine.swift in Sources */,
+				A1B2C3D4E5F6012345678920 /* FujifilmPairingEngine.swift in Sources */,
 				B43C76EA04C8530122CD2FC0 /* CameraCompatibilityLab.swift in Sources */,
 				F0F955880762DFB3B34F35B5 /* CameraConnectFlowCoordinator.swift in Sources */,
 				FE20FBF0479597E3F7F5C6CD /* CameraConnectFlowRuntime.swift in Sources */,
@@ -621,12 +739,12 @@
 				C662F5C07D245D087BF260BB /* CameraConnectionStateMachine.swift in Sources */,
 				01563AF1C08713172483FE8A /* CameraConnectionSteps.swift in Sources */,
 				AAD5C220703D8BC74702480B /* CameraCoreModels.swift in Sources */,
+				A1B2C3D4E5F6012345678930 /* CameraGalleryTransportContracts.swift in Sources */,
 				CF3E041F340C8A8A9B5E6971 /* CameraDiagnosticPipeline.swift in Sources */,
 				2982E8EDFAE95050894A8935 /* CameraDownloadModule.swift in Sources */,
 				AD2D6F269138CE28FE28BD10 /* CameraFilterEngine.swift in Sources */,
 				5E925099929AB898E5D9F6C9 /* CameraGalleryCatalogModels.swift in Sources */,
 				454196A61238DD1B900B23A2 /* CameraGalleryCatalogRuntime.swift in Sources */,
-				082DDC9F626D556DD44A5273 /* CameraGalleryConnectionCoordinator.swift in Sources */,
 				9B5DAC9FE8A1FA52D06922A9 /* CameraGalleryEntryCoordinator.swift in Sources */,
 				B0F66DD55877D9584C56E232 /* CameraGalleryFilterStateStore.swift in Sources */,
 				E3AE111E6509FA626EAA7115 /* CameraGalleryHDPreviewPipeline.swift in Sources */,
@@ -651,20 +769,23 @@
 				07C5C84FDD2F7E5AC97B19D2 /* CameraSessionRecoveryStore.swift in Sources */,
 				B5775926B98401F0801726DF /* CameraSessionRuntime.swift in Sources */,
 				2EEF506BA3A1C2C641F82128 /* CameraSessionTransferExecutor.swift in Sources */,
-				6EDC471942907B568396F5B9 /* CameraTransferFlowDriver.swift in Sources */,
 				E4E06DB46EF0678B4A9DDCB1 /* CameraTransportFailureDisposition.swift in Sources */,
-				27F7557CB539CADB953B92AB /* CameraVendorBluetoothService.swift in Sources */,
+				27F7557CB539CADB953B92AB /* FujifilmBleTransport.swift in Sources */,
 				4C38BD78952BB518062F2473 /* CameraVendorCatalogPolicy.swift in Sources */,
 				31EEB39326ED50A31610C4B6 /* CameraVendorConnectFlowBridge.swift in Sources */,
 				5C9981C278C8048E2FE4A6D7 /* CameraVendorDiagnostics.swift in Sources */,
 				7EB63F03FE4D431F3C0EAABD /* CameraVendorGalleryMainlineSessionLoader.swift in Sources */,
-				C3C4D0320E3F152750BBCC45 /* CameraVendorOriginalTransferWorker.swift in Sources */,
+				C3C4D0320E3F152750BBCC45 /* FujifilmDownloadTransport.swift in Sources */,
 				4DA93E83A9CFFA737F53A186 /* CameraVendorPairingProbe.swift in Sources */,
 				356561F28C44168A77FD3470 /* CameraVendorPairingStore.swift in Sources */,
 				7CDA7792842696F6FB5C1908 /* CameraVendorPtpProtocol.swift in Sources */,
-				54A53199C2079DDFE3C0FF6A /* CameraVendorPtpSession.swift in Sources */,
+				54A53199C2079DDFE3C0FF6A /* FujifilmPtpWireTransport.swift in Sources */,
+				D0C0A001B001C001D001E001 /* FujifilmPtpGalleryProtocolAdapter.swift in Sources */,
+				D0C0A001B001C001D001E003 /* FujifilmPtpObjectTransferAdapter.swift in Sources */,
 				4E051428DB1C8876066C6F0F /* CameraVendorPtpSocket.swift in Sources */,
-				59EE0CCD4E7ED3FCF6F899E3 /* CameraVendorRealtimeGalleryService.swift in Sources */,
+				59EE0CCD4E7ED3FCF6F899E3 /* FujifilmGalleryEngine.swift in Sources */,
+				A1B2C3D4E5F6012345678941 /* FujifilmPtpSessionEngine.swift in Sources */,
+				A1B2C3D4E5F6012345678940 /* FujifilmWifiHandoverCoordinator.swift in Sources */,
 				3A87F09F4D6DF32C3E36B713 /* CameraVendorSecureHandshake.swift in Sources */,
 				2964C91E97E1085E094892C3 /* CameraVendorTransferModeCoordinator.swift in Sources */,
 				00DC40F2233F2C34DD993463 /* CameraVendorTransferPolicy.swift in Sources */,
@@ -676,6 +797,9 @@
 				41A84F673A15B58C0680151D /* LocalProofingSession.swift in Sources */,
 				CBA17A04287790D7CEDA414F /* NativeAutoDownloadSettingsViewController.swift in Sources */,
 				0D2FDF3FF21F2F7B30A519B2 /* NativeConnectViewController.swift in Sources */,
+				7592C9D223A8487BAC215FB8 /* NativeCameraInformationViewController.swift in Sources */,
+				6300BD89DC2B47158F11C4D4 /* CameraVitalTransfer.swift in Sources */,
+				28E63B8BD0BA4A1E98546B3B /* CameraVitalStatistics.swift in Sources */,
 				9463C95FF88E9ECBE16CD042 /* NativeGalleryHDFullScreenViewController.swift in Sources */,
 				4DBBE5464F0FF09ED93C7289 /* NativeGalleryHDPreviewCell.swift in Sources */,
 				DCEA2CF1EC6E2D4FF098B299 /* NativeGalleryHDPreviewSession.swift in Sources */,

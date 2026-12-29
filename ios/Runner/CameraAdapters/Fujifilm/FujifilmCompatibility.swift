@@ -138,8 +138,8 @@ extension InitialCatalogStrategyID {
   static let directSpecifiedCatalog = InitialCatalogStrategyID(
     rawValue: "fujifilm-initial-catalog-direct-specified"
   )
-  static let storeNotAvailableRecovery = InitialCatalogStrategyID(
-    rawValue: "fujifilm-initial-catalog-store-not-available-recovery"
+  static let listWithoutDateIndex = InitialCatalogStrategyID(
+    rawValue: "fujifilm-initial-catalog-list-without-date-index"
   )
   static let currentVerifiedBaseline = directSpecifiedCatalog
 }
@@ -149,9 +149,9 @@ extension InitialCatalogStrategyDefinition {
     id: .directSpecifiedCatalog,
     action: .directSpecifiedCatalog
   )
-  static let storeNotAvailableRecovery = InitialCatalogStrategyDefinition(
-    id: .storeNotAvailableRecovery,
-    action: .storeNotAvailableRecovery
+  static let listWithoutDateIndex = InitialCatalogStrategyDefinition(
+    id: .listWithoutDateIndex,
+    action: .listWithoutDateIndex
   )
   static let currentWireBaseline = directSpecifiedCatalog
 }
@@ -168,8 +168,8 @@ extension CameraCompatibilityRuleID {
   static let verifiedCurrentProtocolBaseline = CameraCompatibilityRuleID(
     rawValue: "verified-red-current-protocol-baseline"
   )
-  static let verifiedStoreNotAvailableRecovery = CameraCompatibilityRuleID(
-    rawValue: "verified-store-not-available-recovery"
+  static let verifiedListWithoutDateIndex = CameraCompatibilityRuleID(
+    rawValue: "verified-list-without-date-index"
   )
 }
 
@@ -183,13 +183,13 @@ extension CameraStrategySelection {
     initialCatalogStrategy: .directSpecifiedCatalog
   )
 
-  static let storeNotAvailableRecovery = CameraStrategySelection(
+  static let listWithoutDateIndex = CameraStrategySelection(
     pairingStrategy: .currentBaseline,
     activationStrategy: .currentBaseline,
     ptpInitStrategy: .vendorLegacyCurrentBaseline,
     negotiationStrategy: .notRequiredCurrentBaseline,
     galleryBootstrapStrategy: .currentVerifiedBaseline,
-    initialCatalogStrategy: .storeNotAvailableRecovery
+    initialCatalogStrategy: .listWithoutDateIndex
   )
 
   static let currentBleOnly = CameraStrategySelection(
@@ -266,7 +266,7 @@ struct FujifilmProtocolStrategyRegistry: Equatable {
     galleryBootstrapDefinitions: [GalleryBootstrapStrategyDefinition] = [.currentWireBaseline],
     initialCatalogDefinitions: [InitialCatalogStrategyDefinition] = [
       .directSpecifiedCatalog,
-      .storeNotAvailableRecovery,
+      .listWithoutDateIndex,
     ]
   ) throws {
     try self.init(
@@ -744,10 +744,10 @@ struct FujifilmCompatibilityEnvironment {
     do {
       let compatibilityRegistry = CameraCompatibilityRegistry(
         schemaVersion: 1,
-        version: "ios-fujifilm-compatibility-2026-08-07",
+        version: "ios-fujifilm-compatibility-2026-12-29",
         rules: [
           CameraCompatibilityRule(
-            id: .verifiedStoreNotAvailableRecovery,
+            id: .verifiedListWithoutDateIndex,
             priority: 300,
             supportStatus: .verified,
             compatibilityFamily: .red,
@@ -756,8 +756,8 @@ struct FujifilmCompatibilityEnvironment {
               FujifilmCompatibilityUUID.connectedDeviceIdentificationCharacteristic,
               FujifilmCompatibilityUUID.transferAuthorizationCharacteristic,
             ],
-            responsePredicate: .catalogResponseClassification(.storeNotAvailable),
-            selection: .storeNotAvailableRecovery
+            responsePredicate: .catalogResponseClassification(.dateIndexUnavailable),
+            selection: .listWithoutDateIndex
           ),
           CameraCompatibilityRule(
             id: .verifiedCurrentProtocolBaseline,

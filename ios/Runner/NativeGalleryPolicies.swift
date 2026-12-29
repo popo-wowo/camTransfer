@@ -1569,6 +1569,13 @@ enum NativeGalleryLoadingPhrase {
 }
 
 enum NativeGalleryDownloadSelectionPolicy {
+  static func selectableHandles(
+    in items: [CameraVendorGalleryItem],
+    state: (Int) -> CameraVendorDownloadState
+  ) -> Set<Int> {
+    Set(items.compactMap { canSelect(downloadState: state($0.handle)) ? $0.handle : nil })
+  }
+
   static func canSelect(downloadState: CameraVendorDownloadState) -> Bool {
     DownloadEligibility.canSelect(state: downloadState)
   }
@@ -1756,11 +1763,11 @@ struct NativeGallerySelectionSummary: Equatable {
 }
 
 enum NativeGallerySelectionSummaryPolicy {
-  static func summary(items: [CameraVendorGalleryItem], state: CameraVendorGalleryState) -> NativeGallerySelectionSummary {
-    let selectableHandles = Set(state.downloadableHandles(from: items.map(\.handle)))
-    let selectedHandles = state.selectedHandles.intersection(selectableHandles)
+  static func summary(
+    selectableHandles: Set<Int>, selectedHandles: Set<Int>
+  ) -> NativeGallerySelectionSummary {
     return NativeGallerySelectionSummary(
-      selectedCount: selectedHandles.count,
+      selectedCount: selectedHandles.intersection(selectableHandles).count,
       totalSelectableCount: selectableHandles.count
     )
   }

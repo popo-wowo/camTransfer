@@ -284,6 +284,21 @@ enum NativeHomePairedCameraCardLayoutPolicy {
   static let showsStatusPanelFrame = false
 }
 
+enum NativeHomePairedCameraPagerPolicy {
+  static let isPagingEnabled = true
+  static let isHorizontal = true
+  static let showsAddPage = true
+  static let showsPageControl = true
+
+  static func pageCount(for recordCount: Int) -> Int {
+    max(0, recordCount)
+  }
+
+  static func pageCountIncludingAddPage(for recordCount: Int) -> Int {
+    pageCount(for: recordCount) + (showsAddPage ? 1 : 0)
+  }
+}
+
 enum NativeHomeCameraSearchActionPolicy {
   static let symbolName = "arrow.clockwise"
   static let accessibilityLabel = "刷新搜索附近相机"
@@ -655,6 +670,31 @@ final class NativeChipBarControl: UIControl {
     refreshButtonStates()
   }
 
+  /// Updates labels and availability without resetting the current selection.
+  /// Gallery format counts are learned from the current camera catalog and can
+  /// arrive after the filter bar has already been rendered.
+  func updateItems(_ items: [Item]) {
+    guard self.items != items else { return }
+    // Removing a tracking button between touchDown and touchUpInside cancels
+    // the tap. Keep the controls (and scroll offset) as counts arrive.
+    if self.items.map(\.id) == items.map(\.id) {
+      self.items = items
+      refreshButtonStates()
+      return
+    }
+    let previousSelection = selectedIDs
+    self.items = items
+    let validSelection = previousSelection.filter { id in
+      items.contains(where: { $0.id == id })
+    }
+    let fallbackID = exclusiveSelectionID ?? items.first?.id
+    selectedIDs = validSelection.isEmpty
+      ? (fallbackID.map { Set([$0]) } ?? [])
+      : validSelection
+    selectedID = selectedIDs.first
+    rebuild()
+  }
+
   func refreshTitle(forID id: String, title: String) {
     guard let index = items.firstIndex(where: { $0.id == id }) else { return }
     items[index] = Item(id: id, title: title)
@@ -732,6 +772,8 @@ final class NativeChipBarControl: UIControl {
     for (index, button) in buttons.enumerated() {
       let item = items[index]
       let isActive = selectedIDs.contains(item.id)
+      if isActive { button.accessibilityTraits.insert(.selected) }
+      else { button.accessibilityTraits.remove(.selected) }
       var config = button.configuration
       config?.contentInsets = insets
       let titleAttributes = AttributeContainer([
@@ -777,6 +819,59 @@ private enum NativeRememberedCameraConnectionPurpose: Equatable {
   case gallery
   case quickDownload
 }
+
+final class NativeAddCameraCard: UIControl {
+  private let onAdd: () -> Void
+
+  init(onAdd: @escaping () -> Void) {
+    self.onAdd = onAdd
+    super.init(frame: .zero)
+    translatesAutoresizingMaskIntoConstraints = false
+    isUserInteractionEnabled = true
+    NativeLuxuryTheme.applyCardStyle(self, radius: 24)
+    let imageView = UIImageView(image: UIImage(systemName: "plus.circle.fill"))
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    imageView.tintColor = NativeLuxuryTheme.accent
+    imageView.contentMode = .scaleAspectFit
+    let label = UILabel()
+    label.translatesAutoresizingMaskIntoConstraints = false
+    label.text = "添加相机"
+    label.font = .systemFont(ofSize: 20, weight: .heavy)
+    label.textColor = NativeLuxuryTheme.ink
+    let stack = UIStackView(arrangedSubviews: [imageView, label])
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    stack.axis = .vertical
+    stack.alignment = .center
+    stack.spacing = 12
+    addSubview(stack)
+    NSLayoutConstraint.activate([
+      heightAnchor.constraint(greaterThanOrEqualToConstant: NativeHomePairedCameraCardLayoutPolicy.cardMinimumHeight),
+      imageView.widthAnchor.constraint(equalToConstant: 48),
+      imageView.heightAnchor.constraint(equalToConstant: 48),
+      stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+      stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+    ])
+    addTarget(self, action: #selector(tapped), for: .touchUpInside)
+    let tap = UITapGestureRecognizer(target: self, action: #selector(tappedByGesture))
+    tap.cancelsTouchesInView = false
+    addGestureRecognizer(tap)
+    accessibilityLabel = "添加相机"
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  @objc private func tapped() {
+    onAdd()
+  }
+
+  @objc private func tappedByGesture() {
+    onAdd()
+  }
+}
+
 
 final class NativeConnectViewController: UIViewController {
   private let scrollView: UIScrollView = {
@@ -946,6 +1041,7 @@ final class NativeConnectViewController: UIViewController {
   }()
 
   private let cameraSessionRuntime: CameraSessionRuntime
+  private weak var wiredImportSection: UIView?
   private let wiredImportProbeService = WiredCameraImportService()
   private var autoDownloadRule = CameraAutoDownloadRuleStore.load()
   private var quickDownloadTask: Task<Void, Never>?
@@ -964,6 +1060,11 @@ final class NativeConnectViewController: UIViewController {
   private var isPresentingPairingConfirmationPrompt = false
   private var isPresentingSystemBluetoothCleanupPrompt = false
   private var isPresentingFreshPairingCleanupPrompt = false
+  private var isAddingPairedCamera = false
+  private weak var pairedCameraPager: UIScrollView?
+  private weak var pairedCameraPages: UIStackView?
+  private weak var pairedCameraPageControl: UIPageControl?
+  private var visiblePairedCameraID: UUID?
   private var hasConfirmedSystemBluetoothCleanupForFreshPairing = false
   private var latestServiceStatus = ""
   private var latestServiceIsBusy = false
@@ -1088,11 +1189,14 @@ final class NativeConnectViewController: UIViewController {
 
   // MARK: - Pairing Probe
 
-  private var pairingProbeTask: Task<Void, Never>?
+  private(set) var pairingProbeTask: Task<Void, Never>?
+  private var pairingProbeGeneration: UInt64 = 0
   private var rememberedConnectionPreparationTask: Task<Void, Never>?
 
-  private func beginPairingProbeIfNeeded() {
-    guard let record = cameraSessionRuntime.rememberedCameraRecords.first else { return }
+  func beginPairingProbeIfNeeded() {
+    let records = cameraSessionRuntime.rememberedCameraRecords
+    let record = records.first(where: { $0.peripheralID == visiblePairedCameraID }) ?? records.first
+    guard let record else { return }
     guard NativeHomePairingProbePolicy.shouldBegin(
       hasRememberedCamera: true,
       isConnectionWorkerActive: cameraSessionRuntime.isConnectionWorkerActive,
@@ -1107,16 +1211,26 @@ final class NativeConnectViewController: UIViewController {
 
     CameraVendorFileLogger.log("[PAIRING_PROBE_UI_BEGIN] peripheralID=\(record.peripheralID)")
 
+    pairingProbeGeneration &+= 1
+    let generation = pairingProbeGeneration
     pairingProbeTask = Task { @MainActor [weak self] in
       guard let self else { return }
       let result = await self.cameraSessionRuntime.probePairing(peripheralID: record.peripheralID)
+      guard self.pairingProbeGeneration == generation else { return }
       self.pairingProbeTask = nil
+      guard !Task.isCancelled,
+            self.cameraSessionRuntime.rememberedCameraRecords.first(where: {
+              $0.peripheralID == record.peripheralID
+            }) == record else {
+        CameraVendorFileLogger.log("[PAIRING_PROBE_UI_SKIP] reason=cancelled-or-record-changed")
+        return
+      }
 
       CameraVendorFileLogger.log("[PAIRING_PROBE_UI_RESULT] result=\(result)")
 
       switch result {
       case .online:
-        // Camera is reachable and pairing is valid — BLE pre-connected.
+        // BLE is reachable. The main flow still verifies registration.
         self.updateRememberedCameraCard()
       case .pairingInvalid(let reason):
         // Pairing has been invalidated on the camera side.
@@ -1125,6 +1239,12 @@ final class NativeConnectViewController: UIViewController {
         self.updateRememberedCameraCard()
       case .offline:
         // Camera not in range — no action needed, card remains as-is.
+        self.updateRememberedCameraCard()
+      case .inconclusive(let reason):
+        // A validation-service gap is not proof that the saved bond is gone.
+        // Keep the record and let the normal connection flow establish the
+        // protocol-specific services when the user enters the camera.
+        CameraVendorFileLogger.log("[PAIRING_PROBE_INCONCLUSIVE] reason=\(reason)")
         self.updateRememberedCameraCard()
       case .bluetoothOff:
         // Bluetooth is off — no action, system will prompt if needed.
@@ -1270,16 +1390,17 @@ final class NativeConnectViewController: UIViewController {
     statusStack.alignment = .center
     statusStack.distribution = .equalCentering
 
-    let utilitySection = makeHomeSection(
-      title: NativeHomeAndroidParityCopy.utilitySectionTitle,
-      arrangedSubviews: [wiredImportButton]
-    )
     let auxiliarySection = makeHomeSection(
       title: NativeHomeAndroidParityCopy.auxiliarySectionTitle,
       arrangedSubviews: NativeHomePairingPreparationLayoutPolicy.showsInlineDisclaimerText
         ? [shareLogButton, disclaimerButton, NativeLuxuryTheme.makeCopyLabel(NativeHomeAndroidParityCopy.disclaimerText)]
         : [makeHorizontalActionRow([shareLogButton, disclaimerButton])]
     )
+    let wiredImportSection = makeHomeSection(
+      title: NativeHomeAndroidParityCopy.utilitySectionTitle,
+      arrangedSubviews: [wiredImportButton]
+    )
+    self.wiredImportSection = wiredImportSection
 
     view.addSubview(scrollView)
     scrollView.addSubview(contentStack)
@@ -1290,7 +1411,7 @@ final class NativeConnectViewController: UIViewController {
     contentStack.addArrangedSubview(startPairingButton)
     contentStack.addArrangedSubview(confirmPairingButton)
     contentStack.addArrangedSubview(statusStack)
-    contentStack.addArrangedSubview(utilitySection)
+    contentStack.addArrangedSubview(wiredImportSection)
     contentStack.addArrangedSubview(auxiliarySection)
     contentStack.addArrangedSubview(logView)
 
@@ -1377,13 +1498,40 @@ final class NativeConnectViewController: UIViewController {
     cameraSessionRuntime.requestCameraDiscovery()
   }
 
+  private func startAddingCameraPairing() {
+    cancelConnectFlow(reason: "add-new-paired-camera")
+    galleryEntryTask?.cancel()
+    galleryEntryTask = nil
+    hideConnectingOverlay()
+    isEnteringGalleryFromRememberedCamera = false
+    isAddingPairedCamera = true
+    showFreshPairingUI()
+    startFreshPairingSearch()
+  }
+
+  private func showFreshPairingUI() {
+    pairedCameraStack.arrangedSubviews.forEach { view in
+      pairedCameraStack.removeArrangedSubview(view)
+      view.removeFromSuperview()
+    }
+    pairedCameraStack.isHidden = true
+    wiredImportSection?.isHidden = false
+    pairingPreparationStack.isHidden = false
+    startPairingButton.isHidden = false
+    discoveredCameraStack.isHidden = true
+  }
+
   private func prepareFreshPairingSearchPresentation() {
     logView.text = ""
     confirmPairingButton.isHidden = true
     hasStartedInitialCameraSearch = true
     latestServiceStatus = "搜索中"
     latestServiceIsBusy = true
-    updateRememberedCameraCard()
+    if isAddingPairedCamera {
+      showFreshPairingUI()
+    } else {
+      updateRememberedCameraCard()
+    }
     updateInlineDiscoveredCameras()
   }
 
@@ -1512,6 +1660,9 @@ final class NativeConnectViewController: UIViewController {
     wiredImportButton.accessibilityHint = hasWiredCamera
       ? "打开有线相机照片导入"
       : NativeWiredImportEntryPolicy.noDeviceMessage
+    pairedCameraPages?.arrangedSubviews
+      .compactMap { $0 as? NativePairedCameraCard }
+      .forEach { $0.updateWiredImportAvailability(hasWiredCamera) }
   }
 
   private func presentScanController() {
@@ -1647,6 +1798,10 @@ final class NativeConnectViewController: UIViewController {
     _ record: IOSCameraRememberedCameraRecord,
     purpose: NativeRememberedCameraConnectionPurpose = .gallery
   ) {
+    // A remembered-camera operation always returns to the paired-camera card.
+    // Clear a stale fresh-pairing presentation left by an earlier add-camera
+    // flow so the home screen cannot keep showing the re-pair entry.
+    isAddingPairedCamera = false
     isDisconnectingActiveRememberedCamera = false
     if cameraSessionRuntime.publishSystemBluetoothCleanupBlockIfNeeded() {
       logView.text = ""
@@ -1665,8 +1820,7 @@ final class NativeConnectViewController: UIViewController {
       updateRememberedCameraCard()
       return
     }
-    pairingProbeTask?.cancel()
-    pairingProbeTask = nil
+    cancelHomePairingProbe()
     rememberedConnectionPreparationTask?.cancel()
     isEnteringGalleryFromRememberedCamera = true
     showConnectingOverlay(deviceName: record.identity.displayName)
@@ -1778,7 +1932,13 @@ final class NativeConnectViewController: UIViewController {
     }
   }
 
-  private func cancelConnectFlow(reason: String) {
+  private func cancelHomePairingProbe() {
+    pairingProbeGeneration &+= 1
+    pairingProbeTask?.cancel()
+    pairingProbeTask = nil
+  }
+
+  func cancelConnectFlow(reason: String) {
     CameraVendorFileLogger.log(
       "[HOME_CONNECT_FLOW_COMMAND] reason=\(reason) workerActive=\(cameraSessionRuntime.isConnectionWorkerActive) " +
       "rememberedEntry=\(isEnteringGalleryFromRememberedCamera)"
@@ -1787,8 +1947,7 @@ final class NativeConnectViewController: UIViewController {
     quickDownloadTask = nil
     rememberedConnectionPreparationTask?.cancel()
     rememberedConnectionPreparationTask = nil
-    pairingProbeTask?.cancel()
-    pairingProbeTask = nil
+    cancelHomePairingProbe()
     cameraSessionRuntime.cancelPairingProbe(reason: reason)
     cameraSessionRuntime.cancelConnectionWorker(reason: reason)
   }
@@ -1842,14 +2001,16 @@ final class NativeConnectViewController: UIViewController {
       guard let self else { return }
       switch result {
       case .success:
-        let finishPairing: () -> Void = {
-          self.updateRememberedCameraCard()
-          self.statusBadgeLabel.text = "配对完成，点击进入相机相册"
-          self.statusBadgeLabel.isHidden = false
-        }
-        self.dismissPairingUIAfterSuccess(event: .didCompletePairing) {
-          finishPairing()
-        }
+        // Reset the fresh-pairing presentation before dismissing any system
+        // prompt. A connection snapshot can arrive during that dismissal. If
+        // the mode remains true, the snapshot rebuilds the pairing page and
+        // the user is left there even though the pairing record was saved.
+        self.isAddingPairedCamera = false
+        CameraVendorFileLogger.log("[PAIRING_UI_HOME] pairing-success reset fresh-pairing presentation")
+        self.updateRememberedCameraCard()
+        self.statusBadgeLabel.text = "配对完成，点击进入相机相册"
+        self.statusBadgeLabel.isHidden = false
+        self.dismissPairingUIAfterSuccess(event: .didCompletePairing)
       case .failure(let error):
         self.handleConnectFlowFailure(
           title: "确认配对失败",
@@ -2174,6 +2335,7 @@ final class NativeConnectViewController: UIViewController {
     scanController?.update(status: message, isBusy: false)
     if resetsRememberedFlow {
       isEnteringGalleryFromRememberedCamera = false
+      isAddingPairedCamera = false
     }
     updateRememberedCameraCard()
     presentNotice(title: title, message: message)
@@ -2249,6 +2411,11 @@ final class NativeConnectViewController: UIViewController {
   }
 
   private func updateRememberedCameraCard() {
+    if isAddingPairedCamera {
+      showFreshPairingUI()
+      updateInlineDiscoveredCameras()
+      return
+    }
     switch NativeHomeConnectionPresentationPolicy.resolve(
       requiresSystemBluetoothPairingCleanup: cameraSessionRuntime.requiresSystemBluetoothPairingCleanup,
       isPairingConfirmationBlockingRememberedGalleryEntry: isPairingConfirmationBlockingRememberedGalleryEntry
@@ -2330,8 +2497,51 @@ final class NativeConnectViewController: UIViewController {
     }
 
     pairedCameraStack.isHidden = false
+    wiredImportSection?.isHidden = true
     pairingPreparationStack.isHidden = true
     startPairingButton.isHidden = true
+    let pager = UIScrollView()
+    pager.translatesAutoresizingMaskIntoConstraints = false
+    pager.isPagingEnabled = NativeHomePairedCameraPagerPolicy.isPagingEnabled
+    pager.showsHorizontalScrollIndicator = false
+    pager.alwaysBounceVertical = false
+    pager.delegate = self
+    pairedCameraPager = pager
+    if let visiblePairedCameraID,
+       records.contains(where: { $0.peripheralID == visiblePairedCameraID }) {
+      self.visiblePairedCameraID = visiblePairedCameraID
+    } else {
+      self.visiblePairedCameraID = records.first?.peripheralID
+    }
+    let pages = UIStackView()
+    pages.translatesAutoresizingMaskIntoConstraints = false
+    pages.axis = .horizontal
+    pages.spacing = 0
+    pager.addSubview(pages)
+    pairedCameraPages = pages
+    let pageControl = UIPageControl()
+    pageControl.translatesAutoresizingMaskIntoConstraints = false
+    pageControl.numberOfPages = NativeHomePairedCameraPagerPolicy.pageCountIncludingAddPage(for: records.count)
+    pageControl.currentPage = 0
+    pageControl.isHidden = !NativeHomePairedCameraPagerPolicy.showsPageControl
+    pageControl.pageIndicatorTintColor = NativeLuxuryTheme.secondaryInk.withAlphaComponent(0.28)
+    pageControl.currentPageIndicatorTintColor = NativeLuxuryTheme.ink
+    pairedCameraPageControl = pageControl
+    let pagerStack = UIStackView(arrangedSubviews: [pager, pageControl])
+    pagerStack.translatesAutoresizingMaskIntoConstraints = false
+    pagerStack.axis = .vertical
+    pagerStack.alignment = .fill
+    pagerStack.spacing = 4
+    pairedCameraStack.addArrangedSubview(pagerStack)
+    NSLayoutConstraint.activate([
+      pager.heightAnchor.constraint(greaterThanOrEqualToConstant: NativeHomePairedCameraCardLayoutPolicy.cardMinimumHeight),
+      pages.leadingAnchor.constraint(equalTo: pager.contentLayoutGuide.leadingAnchor),
+      pages.trailingAnchor.constraint(equalTo: pager.contentLayoutGuide.trailingAnchor),
+      pages.topAnchor.constraint(equalTo: pager.contentLayoutGuide.topAnchor),
+      pages.bottomAnchor.constraint(equalTo: pager.contentLayoutGuide.bottomAnchor),
+      pages.heightAnchor.constraint(equalTo: pager.frameLayoutGuide.heightAnchor),
+    ])
+    let hasWiredCamera = NativeWiredImportEntryPolicy.canOpenImport(deviceCount: wiredImportDevices.count)
     for record in records {
       let isActiveSession = cameraSessionRuntime.activeCameraIdentity?.peripheralID == record.peripheralID
       let presence = NativeHomeRememberedCameraPresencePolicy.presence(
@@ -2347,6 +2557,9 @@ final class NativeConnectViewController: UIViewController {
         primaryActionTitle: NativeHomeCameraCardCopyPolicy.pairedActionTitle,
         showsDisconnectAction: isActiveSession && !isDisconnectingActiveRememberedCamera,
         quickDownloadSummary: autoDownloadRule.isEnabled ? autoDownloadRule.summaryText : "首次需设置参数",
+        onWiredImport: { [weak self] in
+          self?.wiredImportTapped()
+        },
         onQuickDownload: { [weak self] in
           self?.quickDownloadTapped(record: record)
         },
@@ -2372,12 +2585,51 @@ final class NativeConnectViewController: UIViewController {
         },
         onForget: { [weak self] in
           self?.forgetRememberedCamera(record)
+        },
+        onInfo: { [weak self] in
+          self?.showCameraInfo(record)
         }
       )
-      pairedCameraStack.addArrangedSubview(card)
+      card.updateWiredImportAvailability(hasWiredCamera)
+      pages.addArrangedSubview(card)
+      card.widthAnchor.constraint(equalTo: pager.frameLayoutGuide.widthAnchor).isActive = true
     }
 
+    let addPage = NativeAddCameraCard { [weak self] in
+      guard let self else { return }
+      guard self.presentFreshPairingBluetoothCleanupPromptIfNeeded() else { return }
+        self.startAddingCameraPairing()
+    }
+    pages.addArrangedSubview(addPage)
+    addPage.widthAnchor.constraint(equalTo: pager.frameLayoutGuide.widthAnchor).isActive = true
+
     confirmPairingButton.isHidden = true
+  }
+
+  private func showCameraInfo(_ record: IOSCameraRememberedCameraRecord) {
+    cancelHomePairingProbe()
+    let controller = NativeCameraInformationViewController(record: record, runtime: cameraSessionRuntime)
+    let navigation = UINavigationController(rootViewController: controller)
+    navigation.modalPresentationStyle = .pageSheet
+    present(navigation, animated: true)
+  }
+
+  private func updateVisiblePairedCamera() {
+    guard let pager = pairedCameraPager,
+          !recordsForCurrentPager().isEmpty,
+          pager.bounds.width > 0 else { return }
+    let index = min(
+      NativeHomePairedCameraPagerPolicy.pageCountIncludingAddPage(for: recordsForCurrentPager().count) - 1,
+      max(0, Int(round(pager.contentOffset.x / pager.bounds.width)))
+    )
+    pairedCameraPageControl?.currentPage = index
+    visiblePairedCameraID = recordsForCurrentPager().indices.contains(index)
+      ? recordsForCurrentPager()[index].peripheralID
+      : nil
+  }
+
+  private func recordsForCurrentPager() -> [IOSCameraRememberedCameraRecord] {
+    cameraSessionRuntime.rememberedCameraRecords
   }
 
   private func quickDownloadTapped(record: IOSCameraRememberedCameraRecord) {
@@ -2476,6 +2728,7 @@ final class NativeConnectViewController: UIViewController {
       view.removeFromSuperview()
     }
     pairedCameraStack.isHidden = true
+    wiredImportSection?.isHidden = false
     pairingPreparationStack.isHidden = false
     startPairingButton.setTitle(NativeHomeAndroidParityCopy.startPairingTitle, for: .normal)
     startPairingButton.isHidden = false
@@ -2486,6 +2739,18 @@ final class NativeConnectViewController: UIViewController {
   private func badgeText(for deviceName: String) -> String {
     let upper = deviceName.uppercased()
     return String(upper.filter { $0.isLetter }.prefix(2))
+  }
+}
+
+extension NativeConnectViewController: UIScrollViewDelegate {
+  func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+    guard scrollView === pairedCameraPager else { return }
+    updateVisiblePairedCamera()
+  }
+
+  func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+    guard scrollView === pairedCameraPager else { return }
+    updateVisiblePairedCamera()
   }
 }
 

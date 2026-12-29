@@ -22,8 +22,8 @@ struct CameraAutoDownloadRule: Codable, Equatable {
     case .all:
       return "全部格式"
     case .selected(let formats):
-      return CameraMediaFormat.allCases
-        .filter(formats.contains)
+      return CameraMediaFormat.galleryCases
+        .filter(CameraMediaFormat.canonicalized(formats).contains)
         .map(\.displayTitle)
         .joined(separator: "+")
     }
@@ -43,21 +43,15 @@ struct CameraAutoDownloadRule: Codable, Equatable {
   }
 
   private var downloadScopeText: String {
-    filter.downloadScope == .notDownloaded ? "未下载" : ""
+    switch filter.downloadScope {
+    case .all: return ""
+    case .notDownloaded: return "未下载"
+    case .downloaded: return "已下载"
+    }
   }
 
   private var modeText: String {
     downloadMode == .original ? "原图" : "压缩"
-  }
-}
-
-extension CameraMediaFormat {
-  var displayTitle: String {
-    switch self {
-    case .jpg: return "JPG"
-    case .raw: return "RAW"
-    case .heif: return "HEIF"
-    }
   }
 }
 
@@ -66,6 +60,7 @@ extension CameraMediaDownloadScope {
     switch self {
     case .all: return "全部（含已下载）"
     case .notDownloaded: return "只下载未下载的"
+    case .downloaded: return "仅已下载"
     }
   }
 }

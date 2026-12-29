@@ -14,7 +14,7 @@ enum CameraVendorPtpRetryGuard {
 
   static func shouldRestartWifiHandoff(currentIP: String?) -> Bool {
     guard let currentIP, !currentIP.isEmpty else { return false }
-    return !CameraVendorPtpConstants.isCameraWifiIPv4Address(currentIP)
+    return !CameraVendorNetworkUtils.isUsableWifiIPv4Address(currentIP)
   }
 }
 
@@ -28,6 +28,25 @@ struct FujifilmRememberedBleConnectionResult {
   let summary: CameraVendorConnectionSummary
 }
 
+struct FujifilmWifiHandoff {
+  let connectionSessionID: UUID
+  let communicationGeneration: UInt64
+  let execution: IOSCameraConnectionStepExecution
+
+  func requireConfirmedHandoff(in state: CameraConnectionExecutionState) throws {
+    guard connectionSessionID == state.connectionSessionID,
+          state.firstFailure == nil,
+          case let .joinedCameraWifi(ssid) = execution.evidence,
+          !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          state.evidence(for: .joinCameraWifi) == execution.evidence else {
+      throw IOSCameraConnectionIssue(
+        step: .joinCameraWifi,
+        reason: "PTP 连接缺少本次会话已记录的相机 Wi-Fi 交接证据"
+      )
+    }
+  }
+}
+
 struct FujifilmInitialCatalogRevisionResult: Equatable {
   let summary: CameraPlanRevisionSummary
   let plan: CameraConnectionPlan
@@ -36,6 +55,10 @@ struct FujifilmInitialCatalogRevisionResult: Equatable {
 
 final class FujifilmCameraSession: Equatable {
   let connectionSessionID: UUID
+  /// Identity shared with the runtime operation layer. The generation is the
+  /// communication generation that produced this PTP session, so operations
+  /// cannot silently outlive a Wi-Fi/PTP handoff.
+  let runtimeIdentity: CameraRuntimeSessionIdentity
   let sessionID: String
   let cameraID: String
   let observedIdentity: CameraObservedIdentity
@@ -52,6 +75,7 @@ final class FujifilmCameraSession: Equatable {
   init(
     sessionID: String,
     cameraID: String,
+    communicationGeneration: UInt64 = 0,
     observedIdentity: CameraObservedIdentity,
     executionState: CameraConnectionExecutionState,
     compatibilityEnvironment: FujifilmCompatibilityEnvironment = .production,
@@ -60,6 +84,10 @@ final class FujifilmCameraSession: Equatable {
     terminationHandler: @escaping (String) -> Void
   ) {
     self.connectionSessionID = executionState.connectionSessionID
+    self.runtimeIdentity = CameraRuntimeSessionIdentity(
+      id: executionState.connectionSessionID.uuidString,
+      generation: communicationGeneration
+    )
     self.sessionID = sessionID
     self.cameraID = cameraID
     self.observedIdentity = observedIdentity
@@ -144,7 +172,7 @@ final class FujifilmCameraSession: Equatable {
             let catalogFacts = revisedFacts.protocolFacts.catalogResponseFacts,
             catalogFacts.operationCode == 0x9053,
             catalogFacts.responseCode == 0x2013,
-            catalogFacts.classification == .storeNotAvailable else {
+            catalogFacts.classification == .dateIndexUnavailable else {
         return nil
       }
       let expectedProtocolFacts = plan.protocolFacts.updating(
@@ -168,7 +196,7 @@ final class FujifilmCameraSession: Equatable {
       guard resolved.id == plan.id,
             resolved.revision == plan.revision + 1,
             resolved.supportStatus != .unsupported,
-            resolved.initialCatalogStrategy == .storeNotAvailableRecovery else {
+            resolved.initialCatalogStrategy == .listWithoutDateIndex else {
         throw NSError(
           domain: "FujifilmCameraSession",
           code: 4,
@@ -198,7 +226,7 @@ final class FujifilmCameraSession: Equatable {
             candidate.ptpInitStrategy == plan.ptpInitStrategy,
             candidate.negotiationStrategy == plan.negotiationStrategy,
             candidate.galleryBootstrapStrategy == plan.galleryBootstrapStrategy,
-            candidate.initialCatalogStrategy == .storeNotAvailableRecovery else {
+            candidate.initialCatalogStrategy == .listWithoutDateIndex else {
         throw NSError(
           domain: "FujifilmCameraSession",
           code: 5,
@@ -275,17 +303,20 @@ final class FujifilmCameraSession: Equatable {
 }
 
 final class FujifilmProtocolEngine {
-  private let galleryService: CameraVendorRealtimeGalleryService
+  private let connectionEngine: CameraVendorConnectionSessionEngine
+  private let wifiEngine: CameraVendorGalleryWifiHandoverEngine
   private let compatibilityEnvironment: FujifilmCompatibilityEnvironment
   private let strategyRegistry: FujifilmProtocolStrategyRegistry
   private(set) var boundPlan: CameraConnectionPlan?
   private var boundStrategySnapshot: FujifilmProtocolStrategySnapshot?
 
   init(
-    galleryService: CameraVendorRealtimeGalleryService,
+    connectionEngine: CameraVendorConnectionSessionEngine,
+    wifiEngine: CameraVendorGalleryWifiHandoverEngine,
     environment: FujifilmCompatibilityEnvironment = .production
   ) {
-    self.galleryService = galleryService
+    self.connectionEngine = connectionEngine
+    self.wifiEngine = wifiEngine
     self.compatibilityEnvironment = environment
     self.strategyRegistry = environment.strategyRegistry
   }
@@ -299,7 +330,7 @@ final class FujifilmProtocolEngine {
       )
     }
     let strategySnapshot = try strategyRegistry.snapshot(for: plan)
-    try galleryService.bindConnectionPlan(plan, strategySnapshot: strategySnapshot)
+    try connectionEngine.bindConnectionPlan(plan, strategySnapshot: strategySnapshot)
     boundPlan = plan
     boundStrategySnapshot = strategySnapshot
   }
@@ -317,7 +348,7 @@ final class FujifilmProtocolEngine {
       )
     }
     let strategySnapshot = try strategyRegistry.snapshot(for: plan)
-    try galleryService.bindConnectionPlan(plan, strategySnapshot: strategySnapshot)
+    try connectionEngine.bindConnectionPlan(plan, strategySnapshot: strategySnapshot)
     boundPlan = plan
     boundStrategySnapshot = strategySnapshot
     appendRuntimeMessage(
@@ -326,15 +357,19 @@ final class FujifilmProtocolEngine {
   }
 
   func beginMainlineGalleryFetch() throws -> UInt64 {
-    try galleryService.beginMainlineGalleryFetch()
+    try connectionEngine.beginMainlineGalleryFetch()
+  }
+
+  func restartMainlineGalleryFetchAfterConnectionReset() throws -> UInt64 {
+    try connectionEngine.restartMainlineGalleryFetchAfterConnectionReset()
   }
 
   func finishMainlineGalleryFetch(generation: UInt64) {
-    galleryService.finishMainlineGalleryFetch(generation: generation)
+    connectionEngine.finishMainlineGalleryFetch(generation: generation)
   }
 
   func appendRuntimeMessage(_ message: String) {
-    galleryService.appendGalleryRuntimeMessage(message)
+    connectionEngine.appendGalleryRuntimeMessage(message)
   }
 
   func executeReconnectPairedBleStep(
@@ -366,8 +401,8 @@ final class FujifilmProtocolEngine {
       )
     }
     let activePlan = try requireBoundPlan()
-    galleryService.configure(connectionSummary: summary)
-    try galleryService.bindConnectionPlan(
+    connectionEngine.configure(connectionSummary: summary)
+    try connectionEngine.bindConnectionPlan(
       activePlan,
       strategySnapshot: try requireBoundStrategySnapshot(for: activePlan)
     )
@@ -389,13 +424,13 @@ final class FujifilmProtocolEngine {
   func executeTransferAuthorizationStep(
     context: IOSCameraConnectionContext
   ) async throws -> IOSCameraConnectionStepExecution {
-    guard galleryService.hasVerifiedConnectionStep(.transferAuthorization) else {
+    guard wifiEngine.hasVerifiedConnectionStep(.transferAuthorization) else {
       throw IOSCameraConnectionIssue(
         step: .transferAuthorization,
         reason: "相机没有返回本次官方 Wi-Fi 名称和密码，已停止进入 PTP"
       )
     }
-    guard let wifiCredential = galleryService.currentOfficialWifiCredential() else {
+    guard let wifiCredential = wifiEngine.currentOfficialWifiCredential() else {
       throw IOSCameraConnectionIssue(
         step: .transferAuthorization,
         reason: "当前官方 Wi-Fi 凭据不完整，已停止进入 PTP"
@@ -409,54 +444,26 @@ final class FujifilmProtocolEngine {
     )
   }
 
-  func executeActivateCameraWifiStep(
-    context: IOSCameraConnectionContext
-  ) async throws -> IOSCameraConnectionStepExecution {
-    guard galleryService.hasVerifiedConnectionStep(.activateCameraWifi) else {
-      throw IOSCameraConnectionIssue(
-        step: .activateCameraWifi,
-        reason: "未确认传图激活命令已按官方流程写入相机"
-      )
-    }
-    return IOSCameraConnectionStepExecution(
-      context: context,
-      evidence: .cameraWifiActivationAcknowledged
-    )
-  }
-
-  func executeWaitCameraWifiReadyStep(
-    context: IOSCameraConnectionContext
-  ) async throws -> IOSCameraConnectionStepExecution {
-    guard galleryService.hasVerifiedConnectionStep(.waitCameraWifiReady) else {
-      throw IOSCameraConnectionIssue(
-        step: .waitCameraWifiReady,
-        reason: "未收到相机进入可连接传图状态的正向信号"
-      )
-    }
-    return IOSCameraConnectionStepExecution(
-      context: context,
-      evidence: .cameraWifiReady
-    )
-  }
-
   func executeJoinCameraWifiStep(
     context: IOSCameraConnectionContext,
+    connectionSessionID: UUID,
     communicationGeneration: UInt64
-  ) async throws -> CameraVendorGalleryWifiHandoffStepResult {
+  ) async throws -> FujifilmWifiHandoff {
     let plan = try requireBoundPlan()
     let activation = try requireBoundStrategySnapshot(for: plan).activation
-    let handoff = try await galleryService.joinCameraWifi(
+    let handoff = try await wifiEngine.joinCameraWifi(
       context: context,
       communicationGeneration: communicationGeneration,
       allowUnverifiedAssociationAfterRecoverableError:
         activation.allowsUnverifiedWifiHandoffAfterRecoverableError
     )
-    return CameraVendorGalleryWifiHandoffStepResult(
+    return FujifilmWifiHandoff(
+      connectionSessionID: connectionSessionID,
+      communicationGeneration: communicationGeneration,
       execution: IOSCameraConnectionStepExecution(
         context: context,
         evidence: .joinedCameraWifi(ssid: handoff.joinedSSID)
-      ),
-      didCompleteWifiHandoff: handoff.didCompleteWifiHandoff
+      )
     )
   }
 
@@ -464,14 +471,17 @@ final class FujifilmProtocolEngine {
     executionState: CameraConnectionExecutionState,
     cameraID: String,
     observedIdentity: CameraObservedIdentity,
-    communicationGeneration: UInt64,
-    didCompleteWifiHandoff: Bool,
+    wifiHandoff: FujifilmWifiHandoff,
+    networkInterface: String,
+    expectedLocalIPv4: String,
     recorder: @escaping (String) -> Void,
     onBarrierProgress: @escaping (CameraConnectionBarrierEvent) throws -> Void,
     onFunctionFactsInspected: @escaping (
       CameraGalleryFunctionFacts
     ) throws -> CameraConnectionPlan
   ) async throws -> FujifilmCameraSession {
+    try wifiHandoff.requireConfirmedHandoff(in: executionState)
+    let communicationGeneration = wifiHandoff.communicationGeneration
     let connectionSessionID = executionState.connectionSessionID
     let initialPlan = try requireBoundPlan()
     let initialStrategySnapshot = try requireBoundStrategySnapshot(for: initialPlan)
@@ -490,7 +500,7 @@ final class FujifilmProtocolEngine {
     prepareGalleryConnectionAttempt(
       activation: activationDefinition,
       ptpInit: initDefinition,
-      didCompleteWifiHandoff: didCompleteWifiHandoff,
+      didCompleteWifiHandoff: true,
       recorder: recorder
     )
 
@@ -503,7 +513,7 @@ final class FujifilmProtocolEngine {
               "reason=restart-wifi-handoff"
           )
           throw NSError(
-            domain: "CameraVendorPtpSession",
+            domain: "FujifilmPtpWireTransport",
             code: 0xD223,
             userInfo: [
               NSLocalizedDescriptionKey:
@@ -516,12 +526,22 @@ final class FujifilmProtocolEngine {
         recorder("[OBS] PTP_RETRY_STOPPED_OVERALL_DEADLINE")
         break
       }
+      try Task.checkCancellation()
+      if attempt > connectionAttemptRange.lowerBound {
+        // Keep the last failed step for terminal diagnostics until a replacement
+        // socket is actually about to be opened.
+        try wifiHandoff.requireConfirmedHandoff(in: executionState)
+        try executionState.prepareForPtpRetry()
+        recorder("[OBS] PTP_RETRY_BEGIN connectionSessionID=\(connectionSessionID) attempt=\(attempt)")
+      }
       var terminalBarrierEvidence: [IOSCameraConnectionStep: IOSCameraConnectionStepEvidence] = [:]
       do {
-        let ptpEvidence = try galleryService.connectGalleryPtp(
+        let ptpEvidence = try connectionEngine.connectGalleryPtp(
           communicationGeneration: communicationGeneration,
           recorder: recorder,
           plan: try requireBoundPlan(),
+          networkInterface: networkInterface,
+          expectedLocalIPv4: expectedLocalIPv4,
           progressHandler: { step, evidence in
             terminalBarrierEvidence[step] = evidence
             try onBarrierProgress(CameraConnectionBarrierEvent(
@@ -546,24 +566,25 @@ final class FujifilmProtocolEngine {
         let session = FujifilmCameraSession(
           sessionID: ptpEvidence.sessionID,
           cameraID: cameraID,
+          communicationGeneration: communicationGeneration,
           observedIdentity: observedIdentity,
           executionState: executionState,
           compatibilityEnvironment: compatibilityEnvironment,
-          commandLane: galleryService.currentCommandLane,
+          commandLane: connectionEngine.currentCommandLane,
           terminalBarrierEvidence: terminalBarrierEvidence,
-          terminationHandler: { [weak galleryService] reason in
-            galleryService?.performPhysicalSessionTermination(reason: reason)
+          terminationHandler: { [weak connectionEngine] reason in
+            connectionEngine?.performPhysicalSessionTermination(reason: reason)
           }
         )
         try await session.commandLane.runExclusiveSessionMutation {
-          let functionFacts = try galleryService.inspectGalleryFunction(plan: activePlan)
+          let functionFacts = try connectionEngine.inspectGalleryFunction(plan: activePlan)
           let revisedPlan = try onFunctionFactsInspected(functionFacts)
           if revisedPlan != activePlan {
             try applyRevision(revisedPlan, reason: .functionFactsInspected)
             try session.applyRevision(revisedPlan)
           }
           let postInspectionPlan = session.plan
-          try galleryService.negotiateGalleryFunction(
+          try connectionEngine.negotiateGalleryFunction(
             plan: postInspectionPlan,
             progressHandler: { step, evidence in
               session.recordBarrierEvidence(step: step, evidence: evidence)
@@ -575,7 +596,7 @@ final class FujifilmProtocolEngine {
               ))
             }
           )
-          try galleryService.prepareGallerySession(
+          try connectionEngine.prepareGallerySession(
             plan: postInspectionPlan,
             progressHandler: { step, evidence in
               session.recordBarrierEvidence(step: step, evidence: evidence)
@@ -589,11 +610,12 @@ final class FujifilmProtocolEngine {
           )
           session.sealPlanForCatalog()
         }
-        galleryService.installPhysicalSession(session)
+        connectionEngine.installPhysicalSession(session)
         return session
       } catch {
-        galleryService.resetFailedGalleryPtpAttempt()
-        if CameraVendorPtpReconnectErrorPolicy.shouldRetry(error) == false
+        connectionEngine.resetFailedGalleryPtpAttempt()
+        if error is IOSCameraConnectionIssue || error is CancellationError
+          || CameraVendorPtpReconnectErrorPolicy.shouldRetry(error) == false
           || !Self.shouldRetryConnection(forCompletedSteps: Set(terminalBarrierEvidence.keys)) {
           throw error
         }
@@ -629,7 +651,7 @@ final class FujifilmProtocolEngine {
   }
 
   func completeSuccessfulGalleryRouteSearch() {
-    galleryService.completeSuccessfulGalleryRouteSearch()
+    wifiEngine.completeSuccessfulGalleryRouteSearch()
   }
 
   func connectionAttemptRangeForBoundPtpInit() throws -> ClosedRange<Int> {
@@ -650,7 +672,7 @@ final class FujifilmProtocolEngine {
     diagnostics: [String],
     error: Error
   ) -> NSError {
-    galleryService.buildGalleryRouteFailure(
+    connectionEngine.buildGalleryRouteFailure(
       didCompleteWifiHandoff: didCompleteWifiHandoff,
       diagnostics: diagnostics,
       error: error

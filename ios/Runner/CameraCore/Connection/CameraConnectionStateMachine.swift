@@ -204,6 +204,23 @@ final class CameraConnectionExecutionState {
     currentBarrier = nil
   }
 
+  /// A replacement socket must prove TCP and INIT again. Never rewind an
+  /// established session, a terminal failure, or another stage's active work.
+  func prepareForPtpRetry() throws {
+    guard firstFailure == nil, currentBarrier == nil,
+          nextExpectedStep == .ptpTransportConnected || nextExpectedStep == .ptpInitAcknowledged
+            || nextExpectedStep == .ptpSessionOpened else {
+      throw IOSCameraConnectionIssue(
+        step: firstMissingBarrier ?? .ptpTransportConnected,
+        reason: "PTP retry requires an active pre-OpenSession attempt"
+      )
+    }
+    while let last = completedSteps.last, last == .ptpTransportConnected || last == .ptpInitAcknowledged {
+      completedSteps.removeLast()
+      evidenceByStep.removeValue(forKey: last)
+    }
+  }
+
   func evidence(for step: IOSCameraConnectionStep) -> IOSCameraConnectionStepEvidence? {
     evidenceByStep[step]
   }

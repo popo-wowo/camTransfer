@@ -252,20 +252,3 @@ enum IOSCameraConnectionRetryPolicy {
     }
   }
 }
-
-struct IOSCameraConnectionStepRunner {
-  let step: IOSCameraConnectionStep
-  private let runBlock: (IOSCameraConnectionContext) async throws -> IOSCameraConnectionStepExecution
-
-  init(
-    step: IOSCameraConnectionStep,
-    run: @escaping (IOSCameraConnectionContext) async throws -> IOSCameraConnectionStepExecution
-  ) {
-    self.step = step
-    self.runBlock = run
-  }
-
-  func run(context: IOSCameraConnectionContext) async throws -> IOSCameraConnectionStepExecution {
-    try await runBlock(context)
-  }
-}

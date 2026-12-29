@@ -16,6 +16,7 @@ struct CameraVendorConnectionSummary: Equatable {
   let preferCompressedDownloads: Bool
   let verifiedConnectionSteps: [IOSCameraConnectionStep]
   let compatibilityFacts: CameraCompatibilityFacts?
+  let runtimeFacts: CameraRuntimeFacts?
 
   init(
     deviceName: String,
@@ -24,7 +25,8 @@ struct CameraVendorConnectionSummary: Equatable {
     preferredWifiNetwork: CameraVendorWifiNetworkConfiguration? = nil,
     preferCompressedDownloads: Bool = false,
     verifiedConnectionSteps: [IOSCameraConnectionStep] = [],
-    compatibilityFacts: CameraCompatibilityFacts? = nil
+    compatibilityFacts: CameraCompatibilityFacts? = nil,
+    runtimeFacts: CameraRuntimeFacts? = nil
   ) {
     self.deviceName = deviceName
     self.serialNumber = serialNumber
@@ -33,6 +35,13 @@ struct CameraVendorConnectionSummary: Equatable {
     self.preferCompressedDownloads = preferCompressedDownloads
     self.verifiedConnectionSteps = verifiedConnectionSteps
     self.compatibilityFacts = compatibilityFacts
+    self.runtimeFacts = runtimeFacts
+  }
+
+  func withVerifiedSteps(_ steps: [IOSCameraConnectionStep]) -> Self {
+    Self(deviceName: deviceName, serialNumber: serialNumber, connectedDeviceName: connectedDeviceName,
+         preferredWifiNetwork: preferredWifiNetwork, preferCompressedDownloads: preferCompressedDownloads,
+         verifiedConnectionSteps: steps, compatibilityFacts: compatibilityFacts, runtimeFacts: runtimeFacts)
   }
 
   var navigationTitle: String { deviceName }
@@ -51,7 +60,8 @@ struct CameraVendorConnectionSummary: Equatable {
       preferredWifiNetwork: preferredWifiNetwork,
       preferCompressedDownloads: preferCompressedDownloads,
       verifiedConnectionSteps: steps,
-      compatibilityFacts: compatibilityFacts
+      compatibilityFacts: compatibilityFacts,
+      runtimeFacts: runtimeFacts
     )
   }
 
@@ -153,6 +163,7 @@ enum CameraVendorRememberedGalleryTerminalFailure: Equatable {
   case activationNotReady
   case activationResolutionFailed(reason: String)
   case missingActivationFeature
+  case incompleteHandshake
 
   var issue: IOSCameraConnectionIssue {
     switch self {
@@ -176,12 +187,17 @@ enum CameraVendorRememberedGalleryTerminalFailure: Equatable {
       return IOSCameraConnectionIssue(step: .reconnectPairedBle, reason: reason)
     case .missingActivationFeature:
       return IOSCameraConnectionIssue(step: .reconnectPairedBle, reason: "相机未提供可验证的传图激活特征")
+    case .incompleteHandshake:
+      return IOSCameraConnectionIssue(
+        step: .transferAuthorization,
+        reason: "本次连接未取得完整的相机身份或 Wi-Fi 配置，请重新连接后重试"
+      )
     }
   }
 }
 
 final class CameraVendorRememberedGalleryTerminalOwner {
-  private let targetPeripheralID: UUID
+  private var targetPeripheralID: UUID
   private let onFailure: (IOSCameraConnectionIssue) -> Void
   private let lock = NSLock()
   private var storedTerminalFailure: CameraVendorRememberedGalleryTerminalFailure?
@@ -201,7 +217,15 @@ final class CameraVendorRememberedGalleryTerminalOwner {
   }
 
   func owns(callbackPeripheralID: UUID) -> Bool {
-    callbackPeripheralID == targetPeripheralID
+    lock.lock()
+    defer { lock.unlock() }
+    return callbackPeripheralID == targetPeripheralID
+  }
+
+  func updateTargetPeripheralID(_ peripheralID: UUID) {
+    lock.lock()
+    targetPeripheralID = peripheralID
+    lock.unlock()
   }
 
   @discardableResult
@@ -280,10 +304,6 @@ enum CameraVendorGalleryDiagnostics {
     (try? String(contentsOf: CameraVendorFileLogger.logFileURL)) ?? "(no log file)"
   }
 
-  static func clearLogFile() {
-    try? FileManager.default.removeItem(at: CameraVendorFileLogger.logFileURL)
-  }
-
   static func composeFailureMessage(baseMessage: String, diagnostics: [String]) -> String {
     let lines = uniqueNonEmpty(diagnostics)
     guard !lines.isEmpty else {
@@ -354,12 +374,17 @@ enum CameraVendorGalleryPreparationPolicy {
     skippedAutoJoinBecauseManual: Bool = false,
     currentSSIDMatchesCamera: Bool = false,
     isCameraPtpReachable: Bool = false,
-    hasCurrentWifiConfigurations: Bool = true
+    hasCurrentWifiConfigurations: Bool = true,
+    hasUsableWifiIPv4Address: Bool = false
   ) -> Bool {
     guard hasCurrentWifiConfigurations else {
       return true
     }
     if isCameraPtpReachable {
+      return false
+    }
+    if currentSSIDMatchesCamera && hasUsableWifiIPv4Address &&
+        (didJoinWifiAutomatically || skippedAutoJoinBecauseManual) {
       return false
     }
     return true
@@ -474,7 +499,7 @@ enum CameraVendorPtpConnectionStartupPolicy {
 enum CameraVendorPtpReconnectErrorPolicy {
   static func shouldRetry(_ error: Error) -> Bool {
     let nsError = error as NSError
-    if nsError.domain == "CameraVendorPtpSession", nsError.code == 0xD222 {
+    if nsError.domain == "FujifilmPtpWireTransport", nsError.code == 0xD222 {
       return false
     }
     if nsError.domain == "CameraConnectionExecutionState" {
@@ -860,7 +885,14 @@ enum CameraVendorGalleryAssociationPreflight {
       return true
     }
 
-    return CameraVendorPtpConstants.isCameraWifiIPv4Address(currentIP)
+    guard let currentIP,
+          CameraVendorNetworkUtils.isUsableWifiIPv4Address(currentIP) else {
+      return false
+    }
+    if let manualPromptBaselineIP {
+      return currentIP != manualPromptBaselineIP
+    }
+    return true
   }
 
   static func shouldSkipAutomaticWifiJoin(
@@ -916,7 +948,7 @@ enum CameraVendorGalleryLoadPolicy {
     currentWifiIP: String?,
     hasVerifiedConnectionHandoff: Bool = false
   ) -> Bool {
-    hasVerifiedConnectionHandoff && CameraVendorPtpConstants.isCameraWifiIPv4Address(currentWifiIP)
+    hasVerifiedConnectionHandoff && CameraVendorNetworkUtils.isUsableWifiIPv4Address(currentWifiIP)
   }
 
   static func shouldLoadOnEntry(hasVerifiedConnectionHandoff: Bool) -> Bool {
@@ -980,6 +1012,7 @@ enum CameraVendorBluetoothConnectFailurePolicy {
 enum CameraVendorSystemBluetoothPairingCleanupPolicy {
   private static let cleanupRequiredKey = "camtransfer.systemBluetoothPairingCleanupRequired"
   private static let cleanupReasonKey = "camtransfer.systemBluetoothPairingCleanupReason"
+  private static let cleanupPeripheralIDKey = "camtransfer.systemBluetoothPairingCleanupPeripheralID"
 
   static let requiredCleanupStatus = "请先删除本地蓝牙配对：在 iPhone 设置 > 蓝牙里忽略这台相机，再重新配对"
 
@@ -988,14 +1021,35 @@ enum CameraVendorSystemBluetoothPairingCleanupPolicy {
     return defaults.bool(forKey: cleanupRequiredKey)
   }
 
-  static func markCleanupRequired(reason: String, defaults: UserDefaults = .standard) {
+  static func cleanupPeripheralID(defaults: UserDefaults = .standard) -> UUID? {
+    guard requiresCleanup(defaults: defaults),
+          let value = defaults.string(forKey: cleanupPeripheralIDKey) else { return nil }
+    return UUID(uuidString: value)
+  }
+
+  static func markCleanupRequired(
+    reason: String,
+    peripheralID: UUID? = nil,
+    defaults: UserDefaults = .standard
+  ) {
+    // A second failed endpoint or an unresolved legacy flag cannot be narrowed
+    // to the newest endpoint. Keep the conservative block until acknowledgment.
+    let hadPendingCleanup = requiresCleanup(defaults: defaults)
+    let previousTarget = cleanupPeripheralID(defaults: defaults)
+    let targetID = hadPendingCleanup && previousTarget != peripheralID ? nil : peripheralID
     defaults.set(true, forKey: cleanupRequiredKey)
     defaults.set(reason, forKey: cleanupReasonKey)
+    if let targetID {
+      defaults.set(targetID.uuidString, forKey: cleanupPeripheralIDKey)
+    } else {
+      defaults.removeObject(forKey: cleanupPeripheralIDKey)
+    }
   }
 
   static func clearCleanupRequired(defaults: UserDefaults = .standard) {
     defaults.removeObject(forKey: cleanupRequiredKey)
     defaults.removeObject(forKey: cleanupReasonKey)
+    defaults.removeObject(forKey: cleanupPeripheralIDKey)
   }
 
   private static func clearUnverifiedCleanupRequirementIfNeeded(
@@ -1106,8 +1160,6 @@ struct CameraVendorBleWriteRequest: Equatable {
 
 enum CameraVendorReferenceAppTransferActivationStrategy: String, CaseIterable {
   case officialImportImage = "Official Import Image"
-  case preferredRemoteImageView = "Legacy Remote Image View (mode 20)"
-  case compatibleRemoteImageView = "Legacy Remote Image View (mode 11)"
 }
 
 enum CameraVendorActivationStrategyExecutor {
@@ -1382,6 +1434,28 @@ enum CameraVendorBluetoothDisconnectOwnershipPolicy {
       return .orphan
     }
     return .activeMainline(generation: activeMainlineToken.generation)
+  }
+}
+
+enum CameraVendorBluetoothGattCallbackOwnershipPolicy {
+  static func owns(
+    peripheralID: UUID,
+    peripheralIdentity: ObjectIdentifier,
+    selectedPeripheralID: UUID?,
+    selectedPeripheralIdentity: ObjectIdentifier?,
+    activeMainlineToken: CameraVendorBluetoothConnectionToken?,
+    currentGeneration: UInt64
+  ) -> Bool {
+    guard let activeMainlineToken,
+          let selectedPeripheralID,
+          let selectedPeripheralIdentity else {
+      return false
+    }
+    return activeMainlineToken.peripheralID == peripheralID
+      && activeMainlineToken.peripheralIdentity == peripheralIdentity
+      && activeMainlineToken.generation == currentGeneration
+      && selectedPeripheralID == peripheralID
+      && selectedPeripheralIdentity == peripheralIdentity
   }
 }
 
@@ -1703,44 +1777,24 @@ enum CameraVendorReferenceAppTransferActivationPlan {
   static let launchRequestCharacteristicUUIDString = "600655E6-3637-42F1-8FB2-44EFC5C63B13"
   static let apStateCharacteristicUUIDString = "A68E3F66-0FCC-4395-8D4C-AA980B5877FA"
   static let transferStateCharacteristicUUIDString = "BD17BA04-B76B-4892-A545-B73BA1F74DAE"
-  static let actionCommandCharacteristicUUIDString = "68052E8A-FB91-404F-8847-0EB4BE24308C"
-  static let modeCommandCharacteristicUUIDString = "051DD980-DF9D-4472-A2E1-35811DD24EE1"
-  static let legacyTrackedStatusCharacteristicUUIDStrings = [
-    apStateCharacteristicUUIDString,
-    "E3FBBFCF-F326-4B0F-82CF-B00AE1B107A2",
-    "2E27ED9F-5506-41CD-BA48-DAC06669AD95",
-    "7F3400FE-17E7-4B80-8A0E-81B0343C1B49",
-    "F90F7D3A-3B64-45C6-AB21-933900184837",
-    "7170FD5A-56D9-4C19-B043-7A7047D8E1A0",
-  ]
 
   static func writes(
     for strategy: CameraVendorReferenceAppTransferActivationStrategy,
     activationDefinition: ActivationStrategyDefinition
   ) -> [CameraVendorBleWriteRequest] {
-    switch strategy {
-    case .officialImportImage:
-      var requests: [CameraVendorBleWriteRequest] = []
-      CameraVendorActivationStrategyExecutor.execute(definition: activationDefinition) {
-        requests.append($0)
-      }
-      return requests
-    case .preferredRemoteImageView:
-      return legacyWrites(ptpMode: 20)
-    case .compatibleRemoteImageView:
-      return legacyWrites(ptpMode: 11)
+    guard strategy == .officialImportImage else { return [] }
+    var requests: [CameraVendorBleWriteRequest] = []
+    CameraVendorActivationStrategyExecutor.execute(definition: activationDefinition) {
+      requests.append($0)
     }
+    return requests
   }
 
   static func trackedStatusCharacteristicUUIDStrings(
     for strategy: CameraVendorReferenceAppTransferActivationStrategy
   ) -> [String] {
-    switch strategy {
-    case .officialImportImage:
-      return [apStateCharacteristicUUIDString, transferStateCharacteristicUUIDString]
-    case .preferredRemoteImageView, .compatibleRemoteImageView:
-      return legacyTrackedStatusCharacteristicUUIDStrings
-    }
+    guard strategy == .officialImportImage else { return [] }
+    return [apStateCharacteristicUUIDString, transferStateCharacteristicUUIDString]
   }
 
   static func supportedStrategies(
@@ -1753,11 +1807,6 @@ enum CameraVendorReferenceAppTransferActivationPlan {
     }
   }
 
-  static func isModeCommandCharacteristic(uuidString: String) -> Bool {
-    uuidString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-      == modeCommandCharacteristicUUIDString
-  }
-
   static func isActivationCommandCharacteristic(uuidString: String) -> Bool {
     let normalized = uuidString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     return normalized == connectedDeviceImageReceiveStateCharacteristicUUIDString
@@ -1765,8 +1814,6 @@ enum CameraVendorReferenceAppTransferActivationPlan {
       || normalized == imageTransferSettingExCharacteristicUUIDString
       || normalized == imageResizeSettingCharacteristicUUIDString
       || normalized == launchRequestCharacteristicUUIDString
-      || normalized == actionCommandCharacteristicUUIDString
-      || normalized == modeCommandCharacteristicUUIDString
   }
 
   static func isTrackedStatusCharacteristic(
@@ -1793,12 +1840,8 @@ enum CameraVendorReferenceAppTransferActivationPlan {
       return false
     }
 
-    switch strategy {
-    case .officialImportImage:
-      return apState.isReadyToJoinWifi
-    case .preferredRemoteImageView, .compatibleRemoteImageView:
-      return apState.isReadyToJoinWifi
-    }
+    guard strategy == .officialImportImage else { return false }
+    return apState.isReadyToJoinWifi
   }
 
   static func debugStatusDescription(uuidString: String, value: Data) -> String? {
@@ -1817,43 +1860,13 @@ enum CameraVendorReferenceAppTransferActivationPlan {
   private static func requiredCharacteristicUUIDStrings(
     for strategy: CameraVendorReferenceAppTransferActivationStrategy
   ) -> Set<String> {
-    switch strategy {
-    case .officialImportImage:
-      return [
-        imageResizeSettingCharacteristicUUIDString,
-        imageTransferSettingCharacteristicUUIDString,
-        imageTransferSettingExCharacteristicUUIDString,
-        launchRequestCharacteristicUUIDString,
-      ]
-    case .preferredRemoteImageView, .compatibleRemoteImageView:
-      return [
-        actionCommandCharacteristicUUIDString,
-        modeCommandCharacteristicUUIDString,
-      ]
-    }
-  }
-
-  private static func legacyWrites(ptpMode: UInt32) -> [CameraVendorBleWriteRequest] {
-    [
-      CameraVendorBleWriteRequest(
-        characteristicUUIDString: actionCommandCharacteristicUUIDString,
-        payload: littleEndianPayload(UInt16(2))
-      ),
-      CameraVendorBleWriteRequest(
-        characteristicUUIDString: modeCommandCharacteristicUUIDString,
-        payload: littleEndianPayload(ptpMode)
-      )
+    guard strategy == .officialImportImage else { return [] }
+    return [
+      imageResizeSettingCharacteristicUUIDString,
+      imageTransferSettingCharacteristicUUIDString,
+      imageTransferSettingExCharacteristicUUIDString,
+      launchRequestCharacteristicUUIDString,
     ]
-  }
-
-  private static func littleEndianPayload(_ value: UInt32) -> Data {
-    var littleEndian = value.littleEndian
-    return withUnsafeBytes(of: &littleEndian) { Data($0) }
-  }
-
-  private static func littleEndianPayload(_ value: UInt16) -> Data {
-    var littleEndian = value.littleEndian
-    return withUnsafeBytes(of: &littleEndian) { Data($0) }
   }
 }
 
@@ -2038,1018 +2051,7 @@ enum CameraVendorHandshakeCompletionPolicy {
   }
 }
 
-typealias CameraVendorGalleryFormatHint = CameraGalleryFormatHint
-
-enum CameraVendorGalleryFormatResolutionPolicy {
-  static func isResolvedStillOrVideoFormat(_ formatLabel: String) -> Bool {
-    switch formatLabel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
-    case "JPG", "JPEG", "HEIF", "HEIC", "HIF", "RAW", "RAF", "VIDEO", "MOV", "MP4":
-      return true
-    default:
-      return false
-    }
-  }
-}
-
-typealias CameraVendorGalleryItem = CameraGalleryCatalogItem
-
-enum CameraVendorCatalogPlaceholderPolicy {
-  static func placeholderItems(
-    from handles: [UInt32],
-    dateGroups: [CameraVendorSpecifiedObjectDateGroup] = [],
-    formatHintsByHandle: [Int: Set<CameraVendorGalleryFormatHint>] = [:]
-  ) -> [CameraVendorGalleryItem] {
-    let orderedHandles = orderedUniqueHandles(from: handles)
-    let datesByHandle = captureDatesByHandle(
-      orderedHandles: orderedHandles,
-      dateGroups: dateGroups
-    )
-    return orderedHandles.map { handle in
-      CameraVendorGalleryItem(
-        handle: Int(handle),
-        filename: String(format: "0x%08X", handle),
-        formatLabel: "",
-        captureDate: datesByHandle[handle] ?? "",
-        byteSizeText: "",
-        formatHints: formatHintsByHandle[Int(handle), default: []]
-      )
-    }
-  }
-
-  static func expandedStillFormatHints(
-    baselineHandles: [UInt32],
-    expandedStillHandles: [UInt32]
-  ) -> [Int: Set<CameraVendorGalleryFormatHint>] {
-    let baseline = Set(baselineHandles)
-    return Dictionary(uniqueKeysWithValues: expandedStillHandles.compactMap { handle in
-      guard !baseline.contains(handle) else { return nil }
-      return (Int(handle), Set([CameraVendorGalleryFormatHint.extendedStillCandidate]))
-    })
-  }
-
-  private static func orderedUniqueHandles(from handles: [UInt32]) -> [UInt32] {
-    var seen = Set<UInt32>()
-    return handles.filter { seen.insert($0).inserted }
-  }
-
-  private static func captureDatesByHandle(
-    orderedHandles: [UInt32],
-    dateGroups: [CameraVendorSpecifiedObjectDateGroup]
-  ) -> [UInt32: String] {
-    guard !orderedHandles.isEmpty, !dateGroups.isEmpty else { return [:] }
-    var result: [UInt32: String] = [:]
-    var handleIndex = 0
-    for group in dateGroups {
-      for _ in 0..<Int(group.objectCount) {
-        guard handleIndex < orderedHandles.count else { return result }
-        result[orderedHandles[handleIndex]] = group.dateText
-        handleIndex += 1
-      }
-    }
-    return result
-  }
-}
-
-enum CameraVendorBackgroundMetadataRefreshPolicy {
-  static let objectInfoReadTimeoutSeconds: TimeInterval = 3.0
-  static let readImageInfoTimeoutSeconds: TimeInterval = 3.0
-  static let readImageInfoKeepAliveIntervalSeconds: TimeInterval = 6.0
-  static let readImageInfoKeepAliveHandle = CameraVendorReferenceAppCurrentImageContextPolicy.currentImageHandle
-
-  static func shouldContinue(
-    taskIsCancelled: Bool,
-    sessionIsConnected: Bool,
-    capturedGeneration: UInt64,
-    currentGeneration: UInt64,
-    isPriorityDownloadActive: Bool = false
-  ) -> Bool {
-    !taskIsCancelled && sessionIsConnected && capturedGeneration == currentGeneration && !isPriorityDownloadActive
-  }
-
-  static func shouldDisconnectSessionAfterFailure(
-    _ error: Error,
-    isPriorityDownloadActive: Bool = false
-  ) -> Bool {
-    guard !isPriorityDownloadActive else { return false }
-    return CameraTransportFailureDispositionPolicy.disposition(
-      for: error,
-      context: .backgroundMetadata
-    ) == .sessionTerminal
-  }
-
-  static func shouldCacheReadImageInfoKeepAliveResult() -> Bool { false }
-}
-
-struct CameraVendorBackgroundMetadataRefreshState: Equatable {
-  let communicationGeneration: UInt64
-  let pendingHandles: [Int]
-}
-
-enum CameraVendorBackgroundMetadataRefreshResumePolicy {
-  static func initialState(
-    handles: [Int],
-    communicationGeneration: UInt64
-  ) -> CameraVendorBackgroundMetadataRefreshState? {
-    let uniqueHandles = deduplicatedHandles(handles)
-    guard !uniqueHandles.isEmpty else { return nil }
-    return CameraVendorBackgroundMetadataRefreshState(
-      communicationGeneration: communicationGeneration,
-      pendingHandles: uniqueHandles
-    )
-  }
-
-  static func appendingHandles(
-    _ handles: [Int],
-    to state: CameraVendorBackgroundMetadataRefreshState?
-  ) -> CameraVendorBackgroundMetadataRefreshState? {
-    guard let state else { return nil }
-    let pendingHandles = deduplicatedHandles(state.pendingHandles + handles)
-    guard !pendingHandles.isEmpty else { return nil }
-    return CameraVendorBackgroundMetadataRefreshState(
-      communicationGeneration: state.communicationGeneration,
-      pendingHandles: pendingHandles
-    )
-  }
-
-  static func removingResolvedHandles(
-    _ handles: [Int],
-    from state: CameraVendorBackgroundMetadataRefreshState?
-  ) -> CameraVendorBackgroundMetadataRefreshState? {
-    guard let state else { return nil }
-    let resolvedHandles = Set(handles)
-    let pendingHandles = state.pendingHandles.filter { !resolvedHandles.contains($0) }
-    guard !pendingHandles.isEmpty else { return nil }
-    return CameraVendorBackgroundMetadataRefreshState(
-      communicationGeneration: state.communicationGeneration,
-      pendingHandles: pendingHandles
-    )
-  }
-
-  static func resumableState(
-    _ state: CameraVendorBackgroundMetadataRefreshState?,
-    currentGeneration: UInt64,
-    sessionIsConnected: Bool,
-    isPriorityDownloadActive: Bool
-  ) -> CameraVendorBackgroundMetadataRefreshState? {
-    guard let state,
-          state.communicationGeneration == currentGeneration,
-          sessionIsConnected,
-          !isPriorityDownloadActive,
-          !state.pendingHandles.isEmpty else {
-      return nil
-    }
-    return state
-  }
-
-  private static func deduplicatedHandles(_ handles: [Int]) -> [Int] {
-    var seen = Set<Int>()
-    return handles.filter { seen.insert($0).inserted }
-  }
-}
-
-enum CameraVendorPriorityDownloadExclusivePtpPolicy {
-  static func shouldInvalidateInFlightPtpOperation(
-    activeThumbnailRequests: Int,
-    activeBackgroundMetadataRequests: Int
-  ) -> Bool {
-    false
-  }
-}
-
-enum CameraVendorGalleryItemOrderingPolicy {
-  static func galleryItems(
-    from infos: [CameraVendorCameraObjectInfo],
-    formatHintsByHandle: [Int: Set<CameraVendorGalleryFormatHint>] = [:],
-    preserveInputOrder: Bool = false
-  ) -> [CameraVendorGalleryItem] {
-    let orderedInfos = preserveInputOrder ? infos : infos.sorted {
-      if $0.captureDate != $1.captureDate {
-        return $0.captureDate > $1.captureDate
-      }
-      return $0.handle > $1.handle
-    }
-    return orderedInfos.map { info in
-      CameraVendorGalleryItem(
-        handle: info.handle,
-        filename: info.filename,
-        formatLabel: info.galleryFormatLabel,
-        captureDate: info.captureDate,
-        byteSizeText: info.compressedSize > 0
-          ? ByteCountFormatter.string(fromByteCount: Int64(info.compressedSize), countStyle: .file)
-          : "",
-        compressedSize: info.compressedSize.nonzero,
-        orientation: info.orientation,
-        formatHints: formatHintsByHandle[info.handle, default: []]
-      )
-    }
-  }
-}
-
-
-enum CameraVendorDownloadedMediaType: Equatable {
-  case photo
-  case raw
-  case video
-}
-
-struct CameraVendorOriginalFileTransferTiming: Equatable, Sendable {
-  let byteCount: Int
-  let prepareMs: Int
-  let requestToFirstByteMs: Int
-  let socketReceiveMs: Int
-  let fileWriteMs: Int
-  let commandGapMs: Int
-  let transferMs: Int
-  let executor: String
-  let d235ReadSize: UInt32?
-  let initialReadSize: UInt32
-  let finalReadSize: UInt32
-  let fallbackCount: Int
-
-  init(
-    byteCount: Int,
-    prepareMs: Int,
-    requestToFirstByteMs: Int,
-    socketReceiveMs: Int,
-    fileWriteMs: Int,
-    commandGapMs: Int,
-    transferMs: Int,
-    executor: String = "unknown",
-    d235ReadSize: UInt32? = nil,
-    initialReadSize: UInt32 = 0,
-    finalReadSize: UInt32 = 0,
-    fallbackCount: Int = 0
-  ) {
-    self.byteCount = byteCount
-    self.prepareMs = prepareMs
-    self.requestToFirstByteMs = requestToFirstByteMs
-    self.socketReceiveMs = socketReceiveMs
-    self.fileWriteMs = fileWriteMs
-    self.commandGapMs = commandGapMs
-    self.transferMs = transferMs
-    self.executor = executor
-    self.d235ReadSize = d235ReadSize
-    self.initialReadSize = initialReadSize
-    self.finalReadSize = finalReadSize
-    self.fallbackCount = fallbackCount
-  }
-
-  var speedMBps: Double {
-    guard transferMs > 0 else { return 0 }
-    return (Double(byteCount) / 1_048_576.0) / (Double(transferMs) / 1_000.0)
-  }
-}
-
-struct CameraVendorDownloadedFile {
-  let fileURL: URL
-  let filename: String
-  let mediaType: CameraVendorDownloadedMediaType
-  let metadata: CameraVendorDownloadMetadata?
-  let downloadModeLabel: String
-  let transferTiming: CameraVendorOriginalFileTransferTiming?
-
-  init(
-    fileURL: URL,
-    filename: String,
-    mediaType: CameraVendorDownloadedMediaType,
-    metadata: CameraVendorDownloadMetadata? = nil,
-    downloadModeLabel: String = "original",
-    transferTiming: CameraVendorOriginalFileTransferTiming? = nil
-  ) {
-    self.fileURL = fileURL
-    self.filename = filename
-    self.mediaType = mediaType
-    self.metadata = metadata
-    self.downloadModeLabel = downloadModeLabel
-    self.transferTiming = transferTiming
-  }
-}
-
-/// ObjectInfo fields that must survive the transport boundary and remain
-/// available to saving, history, recovery, and the download center.
-struct CameraVendorDownloadMetadata: Equatable, Sendable {
-  let handle: Int
-  let storageID: UInt32
-  let formatCode: UInt16
-  let compressedSize: UInt32
-  let thumbCompressedSize: UInt32
-  let filename: String
-  let captureDate: String
-  let orientation: Int?
-
-  init(info: CameraVendorCameraObjectInfo) {
-    handle = info.handle
-    storageID = info.storageID
-    formatCode = info.formatCode
-    compressedSize = info.compressedSize
-    thumbCompressedSize = info.thumbCompressedSize
-    filename = info.filename
-    captureDate = info.captureDate
-    orientation = info.orientation
-  }
-}
-
-struct CameraVendorDownloadedPhotoData {
-  let data: Data
-  let filename: String
-}
-
-enum CameraVendorGalleryDownloadPolicy {
-  static func canDownloadOriginal(_ item: CameraVendorGalleryItem) -> Bool {
-    item.formatLabel != "Video"
-  }
-
-  static func mediaType(for item: CameraVendorGalleryItem) -> CameraVendorDownloadedMediaType {
-    switch item.formatLabel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
-    case "VIDEO", "MOV", "MP4":
-      return .video
-    case "RAW", "RAF":
-      return .raw
-    default:
-      return .photo
-    }
-  }
-}
-
-enum CameraVendorPhotoLibrarySaveInputPolicy {
-  static let shouldSavePhotoDownloadsFromTemporaryFile = false
-
-  static func shouldSavePhotoDownloadFromData(
-    filename: String,
-    mediaType: CameraVendorDownloadedMediaType
-  ) -> Bool {
-    guard mediaType == .photo else { return false }
-    let ext = (filename as NSString).pathExtension.lowercased()
-    return ext == "heic" || ext == "heif"
-  }
-}
-
-enum CameraVendorDownloadPipelinePolicy {
-  static let streamDownloadThresholdBytes: UInt32 = 64 * 1_024 * 1_024
-
-  static func shouldUseDataFastPath(
-    mediaType: CameraVendorDownloadedMediaType,
-    compressedSize: UInt32?
-  ) -> Bool {
-    false
-  }
-}
-
-enum CameraVendorDownloadExecutionRoute: Equatable {
-  case dataFastPath
-  case file
-}
-
-enum CameraVendorDownloadExecutionRoutePolicy {
-  static func route(
-    mediaType: CameraVendorDownloadedMediaType,
-    compressedSize: UInt32?
-  ) -> CameraVendorDownloadExecutionRoute {
-    CameraVendorDownloadPipelinePolicy.shouldUseDataFastPath(
-      mediaType: mediaType,
-      compressedSize: compressedSize
-    ) ? .dataFastPath : .file
-  }
-}
-
-enum CameraVendorDownloadState: Equatable {
-  case idle
-  case queued
-  case downloading
-  case saved
-  case failed(String)
-}
-
-struct CameraVendorQueuedDownloadRequest: Equatable {
-  let handle: Int
-  let mode: CameraVendorTransferDownloadMode
-}
-
-struct CameraVendorDownloadProgress: Equatable {
-  let position: Int
-  let total: Int
-
-  var displayText: String {
-    "\(position)/\(total)"
-  }
-}
-
-struct CameraVendorGalleryState: Equatable {
-  var items: [CameraVendorGalleryItem] = []
-  var selectedHandles: Set<Int> = []
-  var isLoading = false
-  var errorMessage: String?
-  private var downloadStates: [Int: CameraVendorDownloadState] = [:]
-  private var downloadProgress: [Int: CameraVendorDownloadProgress] = [:]
-  private var downloadModes: [Int: CameraVendorTransferDownloadMode] = [:]
-  private var downloadQueue: [Int] = []
-
-  init(items: [CameraVendorGalleryItem] = []) {
-    self.items = items
-  }
-
-  mutating func replaceItems(_ items: [CameraVendorGalleryItem]) {
-    self.items = items
-    let validHandles = Set(items.map(\.handle))
-    selectedHandles = selectedHandles.intersection(validHandles)
-  }
-
-  mutating func toggleSelection(handle: Int) {
-    if selectedHandles.contains(handle) {
-      selectedHandles.remove(handle)
-    } else {
-      selectedHandles.insert(handle)
-    }
-  }
-
-  mutating func setSelection(handles: Set<Int>) {
-    selectedHandles = handles
-  }
-
-  mutating func selectAll() {
-    selectedHandles = Set(downloadableHandles(from: items.map(\.handle)))
-  }
-
-  mutating func clearSelection() {
-    selectedHandles.removeAll()
-  }
-
-  mutating func enqueueDownloads(
-    for handles: [Int],
-    mode: CameraVendorTransferDownloadMode = .original
-  ) {
-    enqueueDownloads(
-      handles.map { CameraVendorQueuedDownloadRequest(handle: $0, mode: mode) }
-    )
-  }
-
-  mutating func enqueueDownloads(_ requests: [CameraVendorQueuedDownloadRequest]) {
-    for request in requests {
-      let handle = request.handle
-      guard downloadStates[handle] != .saved else { continue }
-      if downloadStates[handle] != .queued, !downloadQueue.contains(handle) {
-        downloadQueue.append(handle)
-      }
-      downloadStates[handle] = .queued
-      downloadProgress[handle] = nil
-      downloadModes[handle] = request.mode
-    }
-    selectedHandles.subtract(requests.map(\.handle))
-  }
-
-  mutating func markDownloadStarted(handle: Int) {
-    downloadQueue.removeAll { $0 == handle }
-    downloadStates[handle] = .downloading
-  }
-
-  mutating func markDownloadStarted(handle: Int, position: Int, total: Int) {
-    downloadQueue.removeAll { $0 == handle }
-    downloadStates[handle] = .downloading
-    downloadProgress[handle] = CameraVendorDownloadProgress(position: position, total: total)
-  }
-
-  mutating func markDownloadFinished(handle: Int) {
-    downloadQueue.removeAll { $0 == handle }
-    downloadStates[handle] = .saved
-    downloadProgress[handle] = nil
-    downloadModes.removeValue(forKey: handle)
-  }
-
-  mutating func markDownloadFailed(handle: Int, message: String) {
-    downloadQueue.removeAll { $0 == handle }
-    downloadStates[handle] = .failed(message)
-    downloadProgress[handle] = nil
-  }
-
-  @discardableResult
-  mutating func markPendingDownloadsFailedAfterFatalFailure(message: String) -> Set<Int> {
-    var changedHandles = Set<Int>()
-    for handle in downloadQueue where downloadStates[handle] == .queued {
-      downloadStates[handle] = .failed(message)
-      downloadProgress[handle] = nil
-      changedHandles.insert(handle)
-    }
-    downloadQueue.removeAll { changedHandles.contains($0) }
-    return changedHandles
-  }
-
-  @discardableResult
-  mutating func pauseQueuedDownloads() -> [Int] {
-    let pausedHandles = queuedDownloadHandles()
-    for handle in pausedHandles {
-      downloadStates[handle] = .idle
-      downloadProgress.removeValue(forKey: handle)
-      downloadModes.removeValue(forKey: handle)
-    }
-    downloadQueue.removeAll { pausedHandles.contains($0) }
-    return pausedHandles
-  }
-
-  @discardableResult
-  mutating func terminateActiveDownloadSession(activeHandle: Int?) -> Set<Int> {
-    var changedHandles = Set(pauseQueuedDownloads())
-    if let activeHandle, downloadStates[activeHandle] == .downloading {
-      downloadStates[activeHandle] = .idle
-      downloadProgress.removeValue(forKey: activeHandle)
-      downloadModes.removeValue(forKey: activeHandle)
-      changedHandles.insert(activeHandle)
-    }
-    return changedHandles
-  }
-
-  mutating func requeueInterruptedDownload(
-    handle: Int,
-    mode: CameraVendorTransferDownloadMode
-  ) {
-    downloadQueue.removeAll { $0 == handle }
-    downloadQueue.insert(handle, at: 0)
-    downloadStates[handle] = .queued
-    downloadProgress[handle] = nil
-    downloadModes[handle] = mode
-  }
-
-  mutating func clearSavedDownloadCache(handle: Int) {
-    guard downloadStates[handle] == .saved else { return }
-    downloadStates.removeValue(forKey: handle)
-    downloadProgress.removeValue(forKey: handle)
-    downloadModes.removeValue(forKey: handle)
-    downloadQueue.removeAll { $0 == handle }
-    selectedHandles.remove(handle)
-  }
-
-  @discardableResult
-  mutating func clearAllSavedDownloadCache() -> Int {
-    let savedHandles = downloadStates.compactMap { entry in
-      entry.value == .saved ? entry.key : nil
-    }
-    for handle in savedHandles {
-      downloadStates.removeValue(forKey: handle)
-      downloadProgress.removeValue(forKey: handle)
-      downloadModes.removeValue(forKey: handle)
-    }
-    downloadQueue.removeAll { savedHandles.contains($0) }
-    selectedHandles.subtract(savedHandles)
-    return savedHandles.count
-  }
-
-  mutating func updateThumbnail(handle: Int, data: Data, resolvedItem: CameraVendorGalleryItem? = nil) {
-    guard let index = items.firstIndex(where: { $0.handle == handle }) else {
-      return
-    }
-    if let resolvedItem {
-      var merged = NativeGalleryMetadataMergePolicy.mergedItem(
-        existingItem: items[index],
-        resolvedItem: resolvedItem
-      )
-      merged.thumbnailData = data
-      items[index] = merged
-    } else {
-      items[index].thumbnailData = data
-    }
-  }
-
-  func downloadState(for handle: Int) -> CameraVendorDownloadState {
-    downloadStates[handle] ?? .idle
-  }
-
-  func downloadMode(for handle: Int) -> CameraVendorTransferDownloadMode {
-    downloadModes[handle] ?? .original
-  }
-
-  func savedDownloadHandles() -> Set<Int> {
-    Set(downloadStates.compactMap { entry in
-      entry.value == .saved ? entry.key : nil
-    })
-  }
-
-  func downloadableHandles(from handles: [Int]) -> [Int] {
-    handles.filter { handle in
-      switch downloadState(for: handle) {
-      case .idle, .failed:
-        return true
-      case .queued, .downloading, .saved:
-        return false
-      }
-    }
-  }
-
-  func queuedDownloadHandles() -> [Int] {
-    downloadQueue.filter { downloadStates[$0] == .queued }
-  }
-
-  func pendingDownloadRequests() -> [CameraVendorQueuedDownloadRequest] {
-    var activeHandles = downloadStates.compactMap { entry -> Int? in
-      guard entry.value == .downloading else { return nil }
-      return entry.key
-    }
-    activeHandles.sort { lhs, rhs in
-      let leftPosition = downloadProgress[lhs]?.position ?? Int.max
-      let rightPosition = downloadProgress[rhs]?.position ?? Int.max
-      if leftPosition != rightPosition {
-        return leftPosition < rightPosition
-      }
-      return lhs < rhs
-    }
-    let orderedHandles = activeHandles + queuedDownloadHandles()
-    return orderedHandles.map {
-      CameraVendorQueuedDownloadRequest(handle: $0, mode: downloadMode(for: $0))
-    }
-  }
-
-  func nextQueuedDownloadHandle() -> Int? {
-    queuedDownloadHandles().first
-  }
-
-  func downloadProgressText(for handle: Int) -> String? {
-    downloadProgress[handle]?.displayText
-  }
-}
-
-protocol CameraVendorGalleryService {
-  func fetchInitialCameraCatalog() async throws -> CameraVendorCatalogSnapshot
-  func fetchInitialCameraCatalog(
-    query: CameraVendorCatalogQuery?
-  ) async throws -> CameraVendorCatalogSnapshot
-  func fetchExpandedCameraCatalog() async throws -> CameraVendorCatalogSnapshot
-  func fetchCameraCatalog(query: CameraVendorCatalogQuery) async throws -> CameraVendorCatalogSnapshot
-  func fetchThumbnail(for handle: Int) async throws -> Data
-  func fetchThumbnailWithInfo(for handle: Int) async throws -> CameraVendorGalleryThumbnail
-  func fetchPreviewImage(for handle: Int) async throws -> Data
-  func fetchPreviewImageWithInfo(for handle: Int) async throws -> CameraVendorGalleryPreview
-  func downloadOriginal(for handle: Int) async throws -> Data
-  func downloadOriginalData(
-    for handle: Int,
-    mode: CameraVendorTransferDownloadMode
-  ) async throws -> CameraVendorDownloadedPhotoData
-  func downloadOriginalFile(for handle: Int) async throws -> CameraVendorDownloadedFile
-  func downloadOriginalFile(
-    for handle: Int,
-    mode: CameraVendorTransferDownloadMode
-  ) async throws -> CameraVendorDownloadedFile
-  func executeCountSweepExperiment() async throws -> CameraVendorCountSweepResult
-}
-
-protocol CameraVendorGalleryObjectInfoSource {
-  func fetchObjectInfo(for handle: Int) async throws -> CameraVendorCameraObjectInfo
-}
-
-struct CameraVendorGalleryThumbnail {
-  let data: Data
-  let item: CameraVendorGalleryItem?
-  let objectInfo: CameraVendorCameraObjectInfo?
-
-  init(
-    data: Data,
-    item: CameraVendorGalleryItem?,
-    objectInfo: CameraVendorCameraObjectInfo? = nil
-  ) {
-    self.data = data
-    self.item = item
-    self.objectInfo = objectInfo
-  }
-}
-
-struct CameraVendorGalleryPreview {
-  let data: Data
-  let item: CameraVendorGalleryItem?
-}
-
-struct CameraVendorGalleryWifiHandoffResult {
-  let joinedSSID: String
-  let didCompleteWifiHandoff: Bool
-}
-
-struct CameraVendorGalleryWifiHandoffStepResult {
-  let execution: IOSCameraConnectionStepExecution
-  let didCompleteWifiHandoff: Bool
-}
-
-extension CameraVendorGalleryService {
-  func fetchInitialCameraCatalog(
-    query: CameraVendorCatalogQuery?
-  ) async throws -> CameraVendorCatalogSnapshot {
-    if let query {
-      return try await fetchCameraCatalog(query: query)
-    }
-    return try await fetchInitialCameraCatalog()
-  }
-
-  func fetchInitialCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
-    throw NSError(
-      domain: "CameraVendorGalleryService",
-      code: NSURLErrorUnsupportedURL,
-      userInfo: [NSLocalizedDescriptionKey: "当前相机服务不支持读取初始目录"]
-    )
-  }
-
-  func fetchExpandedCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
-    throw NSError(
-      domain: "CameraVendorGalleryService",
-      code: NSURLErrorUnsupportedURL,
-      userInfo: [NSLocalizedDescriptionKey: "当前相机服务不支持读取普通全量目录"]
-    )
-  }
-
-  func fetchCameraCatalog(query _: CameraVendorCatalogQuery) async throws -> CameraVendorCatalogSnapshot {
-    throw NSError(
-      domain: "CameraVendorGalleryService",
-      code: NSURLErrorUnsupportedURL,
-      userInfo: [NSLocalizedDescriptionKey: "当前相机服务不支持相机端目录筛选"]
-    )
-  }
-
-  func fetchThumbnailWithInfo(for handle: Int) async throws -> CameraVendorGalleryThumbnail {
-    CameraVendorGalleryThumbnail(data: try await fetchThumbnail(for: handle), item: nil, objectInfo: nil)
-  }
-
-  func fetchPreviewImage(for handle: Int) async throws -> Data {
-    try await fetchThumbnail(for: handle)
-  }
-
-  func fetchPreviewImageWithInfo(for handle: Int) async throws -> CameraVendorGalleryPreview {
-    CameraVendorGalleryPreview(data: try await fetchPreviewImage(for: handle), item: nil)
-  }
-
-  func downloadOriginalData(
-    for handle: Int,
-    mode _: CameraVendorTransferDownloadMode
-  ) async throws -> CameraVendorDownloadedPhotoData {
-    CameraVendorDownloadedPhotoData(
-      data: try await downloadOriginal(for: handle),
-      filename: "CamTransfer-\(handle).jpg"
-    )
-  }
-
-  func downloadOriginalFile(
-    for handle: Int,
-    mode _: CameraVendorTransferDownloadMode
-  ) async throws -> CameraVendorDownloadedFile {
-    try await downloadOriginalFile(for: handle)
-  }
-
-  func executeCountSweepExperiment() async throws -> CameraVendorCountSweepResult {
-    throw NSError(
-      domain: "CameraVendorGalleryService",
-      code: NSURLErrorUnsupportedURL,
-      userInfo: [NSLocalizedDescriptionKey: "当前相机服务不支持 count sweep 实验"]
-    )
-  }
-}
-
-
-
-enum CameraVendorCameraWifiConnector {
-  static func currentAssociationSnapshot(
-    diagnosticHandler: ((String) -> Void)? = nil
-  ) async -> (currentSSID: String?, isCameraPtpReachable: Bool) {
-    let currentSSID = await fetchCurrentSSID()
-    let isCameraPtpReachable = await Task.detached(priority: .utility) {
-      CameraVendorCameraPtpReachabilityProbe.isReachable()
-    }.value
-    diagnosticHandler?(
-      "Wi-Fi 预检查: ssid=\(currentSSID ?? "<nil>"), ptpReachable=\(isCameraPtpReachable)"
-    )
-    return (currentSSID, isCameraPtpReachable)
-  }
-
-  static func join(
-    configuration: CameraVendorWifiNetworkConfiguration,
-    allowUnverifiedAssociationAfterRecoverableError: Bool = false,
-    diagnosticHandler: ((String) -> Void)? = nil
-  ) async throws {
-    let report: (String) -> Void = { message in
-      if let diagnosticHandler {
-        diagnosticHandler(message)
-      } else {
-        CameraVendorGalleryDiagnostics.log(message)
-      }
-    }
-    let hotspotConfiguration = NEHotspotConfiguration(
-      ssid: configuration.ssid,
-      passphrase: configuration.passphrase,
-      isWEP: false
-    )
-    hotspotConfiguration.joinOnce = false
-    hotspotConfiguration.hidden = configuration.isHidden
-
-    report(
-      "尝试连接 Wi-Fi: \(configuration.ssid) " +
-      "(hidden=\(configuration.isHidden), passphraseLength=\(configuration.passphrase.count))"
-    )
-    report(
-      "[OBS] WIFI_JOIN_START ssid=\(configuration.ssid) hidden=\(configuration.isHidden) " +
-      "passphraseLength=\(configuration.passphrase.count)"
-    )
-    if CameraVendorWifiJoinDiagnostics.shouldRemoveExistingConfigurationBeforeJoin {
-      NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: configuration.ssid)
-      report("已移除旧的 Wi-Fi 配置: \(configuration.ssid)")
-    } else {
-      report("[OBS] WIFI_REMOVE_EXISTING_SKIPPED ssid=\(configuration.ssid)")
-    }
-
-    let applyError: NSError? = await withCheckedContinuation { (continuation: CheckedContinuation<NSError?, Never>) in
-      let gate = CameraVendorWifiApplyContinuationGate()
-      let timeoutError = CameraVendorWifiJoinDiagnostics.applyCallbackTimeoutError(
-        ssid: configuration.ssid
-      )
-      DispatchQueue.main.asyncAfter(
-        deadline: .now() + CameraVendorWifiJoinDiagnostics.applyCallbackTimeoutSeconds
-      ) {
-        guard gate.resumeIfNeeded(continuation, returning: timeoutError) else {
-          return
-        }
-        report(
-          "[OBS] WIFI_APPLY_RESULT ssid=\(configuration.ssid) " +
-          "error=\(CameraVendorWifiJoinDiagnostics.describeHotspotError(timeoutError)) source=timeout"
-        )
-      }
-      CameraVendorMainThread.run {
-        NEHotspotConfigurationManager.shared.apply(hotspotConfiguration) { error in
-          if let nsError = error as NSError? {
-            if nsError.domain == NEHotspotConfigurationErrorDomain,
-               nsError.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
-              guard gate.resumeIfNeeded(continuation, returning: nil) else {
-                return
-              }
-              report("Wi-Fi 已关联到 \(configuration.ssid)")
-              report("[OBS] WIFI_APPLY_RESULT ssid=\(configuration.ssid) error=alreadyAssociated")
-              return
-            }
-            guard gate.resumeIfNeeded(continuation, returning: nsError) else {
-              return
-            }
-            report(
-              "Wi-Fi 连接失败 \(configuration.ssid): " +
-              CameraVendorWifiJoinDiagnostics.describeHotspotError(nsError)
-            )
-            report("[OBS] WIFI_APPLY_RESULT ssid=\(configuration.ssid) error=\(CameraVendorWifiJoinDiagnostics.describeHotspotError(nsError))")
-            return
-          }
-
-          guard gate.resumeIfNeeded(continuation, returning: nil) else {
-            return
-          }
-          report("Wi-Fi 连接请求已提交: \(configuration.ssid)")
-          report("[OBS] WIFI_APPLY_RESULT ssid=\(configuration.ssid) error=nil")
-        }
-      }
-    }
-
-    if let applyError {
-      guard CameraVendorWifiJoinDiagnostics.shouldContinueAssociationCheck(after: applyError) else {
-        throw applyError
-      }
-      report("Wi-Fi 接口返回可恢复错误，继续确认当前是否已切换到 \(configuration.ssid)")
-    }
-
-    do {
-      try await waitUntilAssociated(
-        withSSID: configuration.ssid,
-        timeout: CameraVendorWifiJoinDiagnostics.associationTimeout(after: applyError),
-        diagnosticHandler: report
-      )
-    } catch {
-      let currentSSID = await fetchCurrentSSID()
-      if applyError != nil,
-         CameraVendorWifiJoinDiagnostics.shouldAllowUnverifiedAssociation(
-          requested: allowUnverifiedAssociationAfterRecoverableError,
-          targetSSID: configuration.ssid,
-          currentSSID: currentSSID
-         ) {
-        report("SSID 已确认匹配，允许在可恢复错误后继续进入图库连接验证")
-        report("[OBS] WIFI_ASSOCIATION_UNVERIFIED_ALLOWED ssid=\(configuration.ssid) currentSSID=\(currentSSID ?? "nil")")
-        return
-      }
-      report("[OBS] WIFI_ASSOCIATION_FAILED ssid=\(configuration.ssid) currentSSID=\(currentSSID ?? "nil") error=\(error.localizedDescription)")
-      throw error
-    }
-  }
-
-  private static func waitUntilAssociated(
-    withSSID targetSSID: String,
-    timeout: TimeInterval = 15,
-    diagnosticHandler: ((String) -> Void)? = nil
-  ) async throws {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-      let currentSSID = await fetchCurrentSSID()
-      diagnosticHandler?("当前 Wi-Fi: \(currentSSID ?? "<nil>")")
-
-      if let currentSSID, currentSSID == targetSSID {
-        diagnosticHandler?("Wi-Fi 已切换到相机热点: \(targetSSID)")
-        diagnosticHandler?("[OBS] WIFI_ASSOCIATED ssid=\(targetSSID)")
-        let stabilizationDelay = CameraVendorWifiHandoffStabilizationPolicy.delayAfterSSIDAssociationSeconds
-        if stabilizationDelay > 0 {
-          let nanoseconds = UInt64(stabilizationDelay * 1_000_000_000)
-          try await Task.sleep(nanoseconds: nanoseconds)
-        }
-        return
-      }
-      if CameraVendorWifiAssociationReadiness.isReadyToProceed(
-        targetSSID: targetSSID,
-        currentSSID: currentSSID,
-        isCameraPtpReachable: false
-      ) {
-        diagnosticHandler?("Wi-Fi 已确认可进入图库")
-        return
-      }
-      try await Task.sleep(nanoseconds: 500_000_000)
-    }
-
-    // Do not probe the PTP port here. ReferenceApp goes from Wi-Fi handoff to the real
-    // PTP session directly, and the camera may only tolerate one PTP connection.
-    let currentSSID = await fetchCurrentSSID()
-    if CameraVendorWifiAssociationReadiness.isReadyToProceed(
-      targetSSID: targetSSID,
-      currentSSID: currentSSID,
-      isCameraPtpReachable: false
-    ) {
-      diagnosticHandler?("等待 Wi-Fi SSID 匹配超时前已确认相机网络")
-      return
-    }
-
-    diagnosticHandler?("等待 Wi-Fi SSID 匹配超时，未执行 PTP 预探测")
-    throw NSError(
-      domain: "CameraVendorCameraWifiConnector",
-      code: 1,
-      userInfo: [
-        NSLocalizedDescriptionKey: "等待 Wi-Fi 切换到 \(targetSSID) 超时"
-      ]
-    )
-  }
-
-  static func fetchCurrentSSID() async -> String? {
-    guard #available(iOS 14.0, *) else {
-      return nil
-    }
-
-    return await withCheckedContinuation { continuation in
-      NEHotspotNetwork.fetchCurrent { network in
-        let ssid = network?.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        continuation.resume(returning: ssid?.isEmpty == false ? ssid : nil)
-      }
-    }
-  }
-}
-
-enum CameraVendorCameraPtpReachabilityProbe {
-  /// Lightweight TCP reachability check using a raw BSD socket.
-  /// Uses non-blocking connect so the camera's PTP listener sees at most
-  /// a brief SYN; the socket is closed immediately after the kernel
-  /// reports the connection is possible, minimising the chance of
-  /// occupying the camera's single PTP connection slot.
-  static func isReachable(
-    host: String = CameraVendorPtpConstants.defaultHost,
-    port: Int = CameraVendorPtpConstants.commandPort,
-    timeout: TimeInterval = 0.5
-  ) -> Bool {
-    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-    guard fd >= 0 else { return false }
-
-    let flags = fcntl(fd, F_GETFL, 0)
-    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = UInt16(port).bigEndian
-    inet_pton(AF_INET, host, &addr.sin_addr)
-
-    let connectResult = withUnsafePointer(to: &addr) { ptr in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-        Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-      }
-    }
-
-    if connectResult == 0 {
-      Darwin.close(fd)
-      return true
-    }
-
-    guard errno == EINPROGRESS else {
-      Darwin.close(fd)
-      return false
-    }
-
-    // Poll to see if the connection completes within the timeout
-    let timeoutMs = Int32(timeout * 1000)
-    var pollFd = pollfd(fd: Int32(fd), events: Int16(POLLOUT), revents: 0)
-    let pollResult = Darwin.poll(&pollFd, 1, timeoutMs)
-    guard pollResult > 0 else {
-      Darwin.close(fd)
-      return false
-    }
-
-    var optError: Int32 = 0
-    var optLen = socklen_t(MemoryLayout<Int32>.size)
-    getsockopt(fd, SOL_SOCKET, SO_ERROR, &optError, &optLen)
-    Darwin.close(fd)
-    return optError == 0
-  }
-}
-
-
-extension CameraVendorBluetoothService: CameraVendorBleBackgroundKeepAlive {
+extension FujifilmBleTransport: CameraVendorBleBackgroundKeepAlive {
   func performBackgroundBleKeepAlive(reason: String) {
     guard let peripheral = selectedPeripheral, peripheral.state == .connected else {
       appendObservation("BLE_BACKGROUND_KEEP_ALIVE_SKIPPED reason=\(reason) state=not-connected")
@@ -3089,7 +2091,7 @@ extension CameraVendorBluetoothService: CameraVendorBleBackgroundKeepAlive {
   }
 }
 
-extension CameraVendorBluetoothService: CameraVendorBackgroundActivityObserving {
+extension FujifilmBleTransport: CameraVendorBackgroundActivityObserving {
   func setBackgroundActivityObserver(_ observer: (() -> Void)?) {
     backgroundActivityObserver = observer
   }
@@ -3229,6 +2231,59 @@ enum CameraVendorDeviceMatcher {
       appVariant: rememberedAppVariant,
       pairingToken: pairingToken(from: manufacturerData),
       reasons: ["remembered-endpoint", "service:ConnectedDeviceInformationRED"],
+      admission: .rememberedRedReconnect
+    )
+  }
+
+  /// A pairing probe already has a user-approved endpoint. Its peripheral ID
+  /// is stronger evidence than the generic advertisement classifier. The
+  /// subsequent GATT handshake still validates the camera before any Wi-Fi
+  /// activation is attempted.
+  static func matchRememberedPairingProbeAdvertisement(
+    name: String?,
+    observedPeripheralID: UUID,
+    rememberedPeripheralID: UUID?,
+    rememberedAppVariant: CameraVendorAppVariant,
+    manufacturerData: Data?
+  ) -> CameraVendorAdvertisementMatch? {
+    guard let rememberedPeripheralID,
+          observedPeripheralID == rememberedPeripheralID else {
+      return nil
+    }
+    let displayName = normalizedName(name).flatMap { $0.isEmpty ? nil : $0 } ?? "CAMERA_VENDOR"
+    return CameraVendorAdvertisementMatch(
+      resolvedName: displayName,
+      appVariant: rememberedAppVariant,
+      pairingToken: pairingToken(from: manufacturerData),
+      reasons: ["remembered-pairing-probe"],
+      admission: .rememberedRedReconnect
+    )
+  }
+
+  static func matchRememberedEndpointMigrationAdvertisement(
+    name: String?,
+    observedPeripheralID: UUID,
+    rememberedPeripheralID: UUID?,
+    rememberedDeviceName: String?,
+    rememberedAppVariant: CameraVendorAppVariant,
+    serviceUUIDs: [String],
+    manufacturerData: Data?
+  ) -> CameraVendorAdvertisementMatch? {
+    guard let rememberedPeripheralID,
+          observedPeripheralID != rememberedPeripheralID,
+          let rememberedName = normalizedName(rememberedDeviceName),
+          let observedName = normalizedName(name),
+          rememberedName.caseInsensitiveCompare(observedName) == .orderedSame,
+          serviceUUIDs.contains(where: {
+            normalize(uuid: $0) == normalize(uuid: securePairServiceUUIDString)
+          }) else {
+      return nil
+    }
+    return CameraVendorAdvertisementMatch(
+      resolvedName: observedName,
+      appVariant: rememberedAppVariant,
+      pairingToken: pairingToken(from: manufacturerData),
+      reasons: ["remembered-endpoint-migration", "service:ConnectedDeviceInformationRED"],
       admission: .rememberedRedReconnect
     )
   }
@@ -3447,29 +2502,32 @@ final class CameraVendorLogStore {
   }
 }
 
-protocol CameraVendorBluetoothServiceDelegate: AnyObject {
-  func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+protocol FujifilmBleTransportDelegate: AnyObject {
+  func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didUpdateStatus status: String,
     isBusy: Bool
   )
-  func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+  func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didUpdateDiscoveredCameras cameras: [CameraVendorDiscoveredCamera]
   )
-  func cameraVendorBluetoothService(_ service: CameraVendorBluetoothService, didAppendLog message: String)
-  func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+  func fujifilmBleTransport(_ service: any CameraBleConnectionService, didAppendLog message: String)
+  func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didCompletePairing summary: CameraVendorConnectionSummary
   )
-  func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
-    didCompleteHandshake summary: CameraVendorConnectionSummary
+  func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
+    didFailPairing issue: IOSCameraConnectionIssue
   )
 }
 
-final class CameraVendorBluetoothService: NSObject {
-  private let buildMarker = "BUILD_MARK_20260718_ORIGINAL_TRANSFER_WORKER"
+final class FujifilmBleTransport: NSObject, CameraBleConnectionService {
+  // This marker is intentionally tied to the terminal runtime migration. It
+  // is emitted once at startup so a device log can be matched to the source
+  // that produced the installed binary.
+  private let buildMarker = "BUILD_MARK_20261229_INITIAL_LIST_RETRY_200MS"
   private let pairServiceUUID = CBUUID(string: "91F1DE68-DFF6-466E-8B65-FF13B0F16FB8")
   private let pairingCharacteristicUUID = CBUUID(string: "ABA356EB-9633-4E60-B73F-F52516DBD671")
   private let connectedDeviceNameCharacteristicUUID = CBUUID(string: "85B9163E-62D1-49FF-A6F5-054B4630D4A1")
@@ -3507,7 +2565,7 @@ final class CameraVendorBluetoothService: NSObject {
   private let cameraWifiPassphraseCharacteristicUUID = CBUUID(string: "E809256A-915C-4967-92E8-53B7D4CAD213")
   private let pairingStore: CameraVendorPairedCameraStore
 
-  weak var delegate: CameraVendorBluetoothServiceDelegate?
+  weak var delegate: FujifilmBleTransportDelegate?
 
   private lazy var central = CBCentralManager(delegate: self, queue: .main)
   private var shouldScanWhenPoweredOn = false
@@ -3522,12 +2580,10 @@ final class CameraVendorBluetoothService: NSObject {
   private var connectedApplicationInfoCharacteristic: CBCharacteristic?
   private var discoveredCharacteristicsByUUID: [CBUUID: CBCharacteristic] = [:]
   private var notifiableCharacteristics: [CBCharacteristic] = []
-  private var probedCharacteristics: [CBUUID: CBCharacteristic] = [:]
   private var observedCharacteristicValues: [String: Data] = [:]
   private var unmatchedAdvertisementSampleKeys: Set<String> = []
   private var unmatchedAdvertisementSampleCount = 0
   private var scanTimeoutWorkItem: DispatchWorkItem?
-  private var postHandshakeProbeTimeoutWorkItem: DispatchWorkItem?
   private var connectedApplicationInfoTimeoutWorkItem: DispatchWorkItem?
   private var transferActivationTimeoutWorkItem: DispatchWorkItem?
   private var bleStateSamplingWorkItems: [DispatchWorkItem] = []
@@ -3549,8 +2605,6 @@ final class CameraVendorBluetoothService: NSObject {
   private var awaitingPairingReadyRediscovery = false
   private var pendingHandshakeSummary: CameraVendorConnectionSummary?
   private var lastLoggedWifiConfiguration: CameraVendorWifiNetworkConfiguration?
-  private var pendingPostHandshakeProbeReads: Set<String> = []
-  private var isRunningPostHandshakeProbe = false
   private var transferActivationStepDriver: CameraVendorActivationStepDriver?
   private var currentTransferActivationStrategy: CameraVendorReferenceAppTransferActivationStrategy?
   private var activeActivationDefinition: ActivationStrategyDefinition?
@@ -3561,7 +2615,6 @@ final class CameraVendorBluetoothService: NSObject {
   private var activationResolutionGate = CameraVendorGattActivationResolutionGate()
   private var transferActivationWritePayloadsByUUID: [String: Data] = [:]
   private var isRunningTransferActivation = false
-  private var hasAttemptedAutomaticTransferActivation = false
   private var transferActivationAttemptCount = 0
   private var activationAttemptGeneration: UInt64 = 0
   private var activeActivationAttemptToken: CameraVendorActivationAttemptToken?
@@ -3570,13 +2623,11 @@ final class CameraVendorBluetoothService: NSObject {
   private let pairingProbeTeardownGate = CameraVendorPairingProbeTeardownGate()
   private var wirelessConnectionGeneration: UInt64 = 0
   private var activeBluetoothConnectionToken: CameraVendorBluetoothConnectionToken?
-  private var hadAutomaticTransferActivationFeature = false
   private var transferActivationObservedChange = false
   private var transferActivationObservedWifiLaunch = false
   private var transferActivationCameraResponded = false
   private var isDelayingGalleryForBleStateSampling = false
   private var awaitingTransferActivationStateChange = false
-  private var awaitingTransferActivationStateChangeSince: Date?
   private var awaitingBluetoothDisconnectForWifiHandoff = false
   private var bluetoothDisconnectHandoffTimeoutWorkItem: DispatchWorkItem?
   private var didCompletePairingCallback = false
@@ -3603,6 +2654,124 @@ final class CameraVendorBluetoothService: NSObject {
   private var pairingProbeTimeoutWorkItem: DispatchWorkItem?
   private var pairingProbePeripheral: CBPeripheral?
   private var pairingProbeGeneration: UInt64 = 0
+  private var activationPhaseContinuation: CheckedContinuation<CameraTransferActivationResult, Error>?
+  private var activationPhasePeripheralID: UUID?
+  private var activationPhaseGeneration: UInt64?
+  private var onRememberedBleReady: ((CameraVendorConnectionSummary) -> Void)?
+  private var readyBleSession: CameraRuntimeSessionIdentity?
+  private var vitalOperation: CameraVitalOperation?
+
+  @MainActor
+  func readVitalStatistics(for record: IOSCameraRememberedCameraRecord) async throws -> CameraVitalStatistics {
+    guard vitalOperation == nil, onRememberedBleReady == nil, !isRunningTransferActivation,
+          readyBleSession == nil, !hasUserInitiatedTransfer else { throw CameraVitalError.busy }
+    guard central.state == .poweredOn else { throw CameraVitalError.unavailable }
+    // A freshly completed pairing may still own an authenticated GATT link.
+    // Never take over an unfinished handshake or somebody else's connection.
+    if didCompletePairingCallback, selectedPeripheral?.state == .disconnected {
+      resetWirelessCameraFlow()
+    }
+    if let peripheral = selectedPeripheral {
+      guard didCompletePairingCallback, hasCompletedPairing, peripheral.state == .connected,
+            peripheral.identifier == record.peripheralID, let summary = pendingHandshakeSummary,
+            let stored = rememberedPairedCameras.first(where: { $0.peripheralID == record.peripheralID }),
+            CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
+              record: stored, summary: summary, peripheralID: peripheral.identifier
+            ) else { throw CameraVitalError.busy }
+    } else if autoReconnectTargetPeripheralID != nil {
+      throw CameraVitalError.busy
+    }
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await withCheckedThrowingContinuation { continuation in
+        let operation = CameraVitalOperation(id: id, peripheralID: record.peripheralID,
+                                            serial: record.identity.serialNumber) { [weak self] result in
+          if let self, self.vitalOperation?.id == id {
+            self.vitalOperation = nil
+            self.onRememberedBleReady = nil
+            self.rememberedGalleryTerminalOwner = nil
+            self.shouldAutoReconnectRememberedCamera = false
+            self.resetWirelessCameraFlow()
+            self.updateStatus("已配对", isBusy: false)
+            switch result {
+            case .success: self.appendObservation("CAMERA_VITAL_FINISH result=ok")
+            case .failure(let error):
+              let reason = (error as? CameraVitalError).map { String(describing: $0) } ?? "transport"
+              self.appendObservation("CAMERA_VITAL_FINISH result=failed reason=\(reason) code=\((error as NSError).code)")
+            }
+          }
+          continuation.resume(with: result)
+        }
+        vitalOperation = operation
+        appendObservation("CAMERA_VITAL_BEGIN")
+        if let peripheral = selectedPeripheral {
+          operation.start(peripheral, characteristics: discoveredCharacteristicsByUUID)
+          return
+        }
+        onRememberedBleReady = { [weak self, weak operation] _ in
+          guard let self, let operation, let peripheral = self.selectedPeripheral,
+                self.vitalOperation === operation else { return }
+          operation.start(peripheral, characteristics: self.discoveredCharacteristicsByUUID)
+        }
+        rememberedGalleryTerminalOwner = CameraVendorRememberedGalleryTerminalOwner(
+          targetPeripheralID: record.peripheralID, onFailure: { [weak operation] _ in
+            operation?.finish(.failure(CameraVitalError.unavailable))
+          }
+        )
+        isNextRememberedCameraConnectionUserApproved = true
+        activeWirelessIntent = .rememberedGallery
+        if !connectPairedCamera(peripheralID: record.peripheralID) {
+          operation.finish(.failure(CameraVitalError.unavailable))
+        }
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, self.vitalOperation?.id == id else { return }
+        self.vitalOperation?.finish(.failure(CancellationError()))
+      }
+    }
+  }
+
+  private func finishActivationWait(_ result: Result<CameraTransferActivationResult, Error>) {
+    let pending = activationPhaseContinuation
+    activationPhaseContinuation = nil
+    activationPhasePeripheralID = nil
+    activationPhaseGeneration = nil
+    readyBleSession = nil
+    pending?.resume(with: result)
+  }
+
+  @MainActor
+  func waitForTransferActivation(
+    peripheralID: UUID,
+    session: CameraRuntimeSessionIdentity
+  ) async throws -> CameraTransferActivationResult {
+    try Task.checkCancellation()
+    guard readyBleSession == session,
+          session.id.uppercased() == peripheralID.uuidString,
+          let peripheral = selectedPeripheral, peripheral.identifier == peripheralID,
+          peripheral.state == .connected, currentRuntimeFacts(peripheral: peripheral)?.session == session,
+          activationPhaseContinuation == nil, !isRunningTransferActivation,
+          activeActivationDefinition != nil, currentTransferActivationStrategy != nil else {
+      throw CameraStageFailure(stage: .wifiActivation, code: "activation-session-mismatch", retryOwner: .wifiHandover, session: session)
+    }
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        activationPhaseContinuation = continuation
+        activationPhasePeripheralID = peripheralID
+        activationPhaseGeneration = session.generation
+        transferActivationAttemptCount = 0
+        appendObservation("ACTIVATION_REQUEST generation=\(session.generation)")
+        beginNextTransferActivationAttempt(on: peripheral)
+      }
+    } onCancel: { [weak self] in
+      Task { @MainActor in
+        guard let self, self.readyBleSession == session else { return }
+        self.resetWirelessCameraFlow()
+      }
+    }
+  }
 
   init(pairingStore: CameraVendorPairedCameraStore = CameraVendorPairedCameraStore()) {
     self.pairingStore = pairingStore
@@ -3660,7 +2829,8 @@ final class CameraVendorBluetoothService: NSObject {
 
   func clearLogs() {
     logStore.clear()
-    CameraVendorGalleryDiagnostics.clearLogFile()
+    // Reset only the UI buffer. Disk logs retain failures from earlier attempts
+    // and remain bounded by CameraVendorFileLogPolicy's rolling file limits.
   }
 
   @discardableResult
@@ -3843,7 +3013,7 @@ final class CameraVendorBluetoothService: NSObject {
     case .online:
       pairingProbeState = .preconnected(peripheralID: pairingProbePeripheral?.identifier ?? UUID())
       // Keep the peripheral connected for fast gallery entry.
-    case .pairingInvalid, .offline, .bluetoothOff:
+    case .pairingInvalid, .offline, .inconclusive, .bluetoothOff:
       if let peripheral = pairingProbePeripheral, pairingProbeState.isActive {
         pairingProbeState = .tearingDown(
           peripheralID: peripheral.identifier,
@@ -3866,7 +3036,7 @@ final class CameraVendorBluetoothService: NSObject {
 
   @discardableResult
   func connectPairedCamera(peripheralID: UUID) -> Bool {
-    let cleanupBlocked = publishSystemBluetoothCleanupBlockIfNeeded()
+    let cleanupBlocked = publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: peripheralID)
 
     rememberedPairedCameras = pairingStore.loadAll()
     guard let record = rememberedPairedCameras.first(where: { $0.peripheralID == peripheralID }) else {
@@ -3879,7 +3049,6 @@ final class CameraVendorBluetoothService: NSObject {
       cleanupBlocked: cleanupBlocked,
       hasUserApproval: isNextRememberedCameraConnectionUserApproved,
       hasInFlightAttempt: selectedPeripheral != nil || autoReconnectTargetPeripheralID != nil || isRunningTransferActivation,
-      hasOfficialWifiRecord: CameraVendorStoredPairingPolicy.canEnterGallery(record: record),
       centralPoweredOn: central.state == .poweredOn
     )
 
@@ -3893,15 +3062,15 @@ final class CameraVendorBluetoothService: NSObject {
       isNextRememberedCameraConnectionUserApproved = false
       appendLog("已配对相机连接流程已在进行，忽略重复连接请求")
       return true
-    case .failMissingOfficialWifiRecord:
-      isNextRememberedCameraConnectionUserApproved = false
-      appendLog("已配对记录缺少本次官方 Wi-Fi 配置，已阻止进入相册，请清除旧配对后重新配对")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
-      return false
     case .proceed(let shouldAttemptAutoReconnect):
       isNextRememberedCameraConnectionUserApproved = false
       rememberedPairedCamera = record
 
+      appendObservation(
+        "REMEMBERED_RECORD_SELECTED count=\(rememberedPairedCameras.count) " +
+        "endpoint=\(record.peripheralID.uuidString) serial=\(record.serialNumber) " +
+        "deviceName=\(record.deviceName) appVariant=\(record.appVariant.rawValue)"
+      )
       appendLog("检测到已保存配对相机: \(record.deviceName) [\(record.peripheralID.uuidString)]")
       updateStatus("准备连接已配对的相机", isBusy: true)
       shouldAutoReconnectRememberedCamera = true
@@ -3914,27 +3083,28 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   @discardableResult
-  func startRememberedCameraConnection(
+  func beginRememberedConnection(
     peripheralID: UUID,
     activationResolver: @escaping (
       CameraCompatibilityFacts
     ) throws -> ActivationStrategyDefinition,
-    onRememberedGalleryFailure: @escaping (IOSCameraConnectionIssue) -> Void
+    onBleReady: @escaping (CameraVendorConnectionSummary) -> Void,
+    onFailure: @escaping (IOSCameraConnectionIssue) -> Void
   ) -> Bool {
     let startDecision = IOSCameraRememberedConnectionFlowDriver.startRememberedConnection(
-      cleanupBlocked: publishSystemBluetoothCleanupBlockIfNeeded(),
+      cleanupBlocked: publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: peripheralID),
       order: IOSCameraConnectionStep.officialGalleryOrder
     )
-    guard case .beginMainline(let orderDescription) = startDecision else {
+    guard case .beginMainline = startDecision else {
       return false
     }
-    appendLog("用户点击进入相机相册，按 Android 主链路编排执行: \(orderDescription)")
-    updateStatus("准备进入相机相册", isBusy: true)
     resetWirelessCameraFlow()
+    appendObservation("用户点击进入相机相册 REMEMBERED_BLE_BEGIN owner=CameraConnectionCoordinator")
+    onRememberedBleReady = onBleReady
     activeActivationResolver = activationResolver
     rememberedGalleryTerminalOwner = CameraVendorRememberedGalleryTerminalOwner(
       targetPeripheralID: peripheralID,
-      onFailure: onRememberedGalleryFailure
+      onFailure: onFailure
     )
     isNextRememberedCameraConnectionUserApproved = true
     activeWirelessIntent = .rememberedGallery
@@ -3992,9 +3162,26 @@ final class CameraVendorBluetoothService: NSObject {
     CameraVendorSystemBluetoothPairingCleanupPolicy.requiresCleanup()
   }
 
+  var systemBluetoothCleanupPeripheralID: UUID? {
+    CameraVendorSystemBluetoothPairingCleanupPolicy.cleanupPeripheralID()
+  }
+
+  func requiresSystemBluetoothPairingCleanup(for peripheralID: UUID?) -> Bool {
+    guard requiresSystemBluetoothPairingCleanup else { return false }
+    // Legacy cleanup flags without a known endpoint remain conservative.
+    guard let targetID = systemBluetoothCleanupPeripheralID else { return true }
+    if let peripheralID { return peripheralID == targetID }
+    // Keep healthy remembered cameras available on the home screen and during scan.
+    return !pairingStore.loadAll().contains { $0.peripheralID != targetID }
+  }
+
   @discardableResult
-  func publishSystemBluetoothCleanupBlockIfNeeded() -> Bool {
+  func publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: UUID? = nil) -> Bool {
     guard requiresSystemBluetoothPairingCleanup else {
+      return false
+    }
+    guard requiresSystemBluetoothPairingCleanup(for: peripheralID) else {
+      discardSystemBluetoothCleanupTargetRecordIfNeeded()
       return false
     }
     cancelLocalPairingForSystemBluetoothCleanup()
@@ -4029,6 +3216,13 @@ final class CameraVendorBluetoothService: NSObject {
       return
     }
 
+    if let vitalOperation {
+      vitalOperation.finish(.failure(CancellationError()))
+      return
+    }
+    if onRememberedBleReady != nil { terminateRememberedGallery(.bleDisconnected) }
+    onRememberedBleReady = nil
+    finishActivationWait(.failure(CancellationError()))
     appendLog("重置上一次连接的残留状态，准备再次尝试")
     scanTimeoutWorkItem?.cancel()
     scanTimeoutWorkItem = nil
@@ -4049,17 +3243,13 @@ final class CameraVendorBluetoothService: NSObject {
     isRunningTransferActivation = false
     awaitingPairingReadyRediscovery = false
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
     awaitingBluetoothDisconnectForWifiHandoff = false
     bluetoothDisconnectHandoffTimeoutWorkItem?.cancel()
     bluetoothDisconnectHandoffTimeoutWorkItem = nil
     isDelayingGalleryForBleStateSampling = false
     cancelBleStateSampling()
-    isRunningPostHandshakeProbe = false
-    postHandshakeProbeTimeoutWorkItem?.cancel()
     transferActivationTimeoutWorkItem?.cancel()
     pendingHandshakeSummary = nil
-    pendingPostHandshakeProbeReads = []
     transferActivationStepDriver = nil
     activeActivationAttemptToken = nil
     transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()
@@ -4091,15 +3281,20 @@ final class CameraVendorBluetoothService: NSObject {
     updateStatus("已删除配对记录，请连接新设备", isBusy: false)
   }
 
-  private func cancelLocalPairingForSystemBluetoothCleanup(peripheral: CBPeripheral? = nil) {
-    let hadLocalPairing = rememberedPairedCamera != nil
-      || !rememberedPairedCameras.isEmpty
-      || !pairingStore.loadAll().isEmpty
-    let activePeripheral = peripheral ?? selectedPeripheral
+  @discardableResult
+  private func discardSystemBluetoothCleanupTargetRecordIfNeeded() -> Bool {
+    // Never infer the failed endpoint from whichever record is currently first.
+    let targetID = systemBluetoothCleanupPeripheralID
+    let hadLocalPairing = pairingStore.loadAll().contains { $0.peripheralID == targetID }
+    if let targetID { pairingStore.remove(peripheralID: targetID) }
+    rememberedPairedCameras = pairingStore.loadAll()
+    rememberedPairedCamera = rememberedPairedCameras.first
+    return hadLocalPairing
+  }
 
-    pairingStore.clear()
-    rememberedPairedCameras = []
-    rememberedPairedCamera = nil
+  private func cancelLocalPairingForSystemBluetoothCleanup(peripheral: CBPeripheral? = nil) {
+    let activePeripheral = peripheral ?? selectedPeripheral
+    let hadLocalPairing = discardSystemBluetoothCleanupTargetRecordIfNeeded()
     selectedPeripheral = nil
     selectedCamera = nil
     autoReconnectTargetPeripheralID = nil
@@ -4114,7 +3309,6 @@ final class CameraVendorBluetoothService: NSObject {
     transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()
     currentTransferActivationStrategy = nil
     transferActivationTimeoutWorkItem?.cancel()
-    postHandshakeProbeTimeoutWorkItem?.cancel()
     scanTimeoutWorkItem?.cancel()
     central.stopScan()
     if let activePeripheral {
@@ -4122,13 +3316,19 @@ final class CameraVendorBluetoothService: NSObject {
     }
 
     if hadLocalPairing {
-      appendLog("已取消 App 本地配对记录，请删除 iPhone 设置里的相机蓝牙记录后重新配对")
+      appendLog("已取消异常相机的 App 本地配对记录，请删除 iPhone 设置里该相机的蓝牙记录后重新配对")
     }
   }
 
   private func requireSystemBluetoothPairingCleanup(reason: String, peripheral: CBPeripheral?) {
     appendLog("检测到本地蓝牙旧配对/加密链路冲突: \(reason)")
-    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(reason: reason)
+    let targetID = peripheral?.identifier ?? selectedPeripheral?.identifier ?? autoReconnectTargetPeripheralID
+    CameraVendorSystemBluetoothPairingCleanupPolicy.markCleanupRequired(
+      reason: reason, peripheralID: targetID
+    )
+    // The callback identifies this camera even if multiple failures have made
+    // the persisted cleanup flag broad. Do not delete unrelated registrations.
+    if let targetID { pairingStore.remove(peripheralID: targetID) }
     cancelLocalPairingForSystemBluetoothCleanup(peripheral: peripheral)
     updateStatus(CameraVendorSystemBluetoothPairingCleanupPolicy.requiredCleanupStatus, isBusy: false)
   }
@@ -4248,6 +3448,18 @@ final class CameraVendorBluetoothService: NSObject {
     }
 
     let shouldBypassConfirmation = shouldBypassManualPairingConfirmation()
+    let rememberedEndpoint = rememberedPairedCamera?.peripheralID.uuidString ?? "nil"
+    let selectedEndpoint = selectedPeripheral?.identifier.uuidString ?? "nil"
+    let rememberedSerial = rememberedPairedCamera?.serialNumber ?? "nil"
+    let selectedSerial = discoveredSerialNumber ?? "nil"
+    appendObservation(
+      "REMEMBERED_IDENTIFIER_ROUTE intent=\(activeWirelessIntent) " +
+      "bypassManualConfirmation=\(shouldBypassConfirmation) " +
+      "rememberedEndpoint=\(rememberedEndpoint) " +
+      "selectedEndpoint=\(selectedEndpoint) " +
+      "rememberedSerial=\(rememberedSerial) " +
+      "selectedSerial=\(selectedSerial)"
+    )
     let route = IOSCameraPairingConfirmationFlowDriver.routeAfterIdentifierWrite(
       intent: activeWirelessIntent,
       shouldBypassManualConfirmation: shouldBypassConfirmation
@@ -4262,11 +3474,10 @@ final class CameraVendorBluetoothService: NSObject {
       }
       notifyPairingCompletedIfPossible()
     case .beginRememberedGalleryMainline:
-      appendLog("识别为已配对相机，直接进入 Android 对齐的相册主链路")
+      appendLog(vitalOperation == nil ? "已识别配对相机，准备进入相册" : "已识别配对相机，准备读取机身统计")
       beginRememberedGalleryTransferIfPossible(on: peripheral)
     case .failRememberedGalleryRequiresRepair:
-      appendLog("已配对相机未通过重连确认，已阻止进入相册。请清除旧配对后重新配对。")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+      failIncompleteRememberedHandshake()
     }
   }
 
@@ -4366,9 +3577,34 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func beginRememberedGalleryTransferIfPossible(on peripheral: CBPeripheral) {
+    guard onRememberedBleReady != nil else {
+      appendObservation("REMEMBERED_GALLERY_GATE readyCallback=false result=waiting")
+      return
+    }
+    guard let summary = pendingHandshakeSummary, let record = rememberedPairedCamera,
+          CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
+            record: record, summary: summary, peripheralID: peripheral.identifier
+          ) else {
+      appendObservation(
+        "REMEMBERED_GALLERY_GATE identity=false summary=\(pendingHandshakeSummary != nil) " +
+        "record=\(rememberedPairedCamera != nil) selectedEndpoint=\(peripheral.identifier.uuidString)"
+      )
+      terminateRememberedGallery(.identityMismatch)
+      return
+    }
+    if let vitalOperation {
+      guard vitalOperation.peripheralID == peripheral.identifier,
+            let ready = onRememberedBleReady else {
+        vitalOperation.finish(.failure(CameraVitalError.identity))
+        return
+      }
+      onRememberedBleReady = nil
+      ready(summary)
+      return
+    }
     guard savePendingPairingRecordIfPossible() else {
-      appendLog("已配对相机主链路缺少有效握手信息，无法继续进入相册")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+      appendObservation("REMEMBERED_GALLERY_GATE pairingRecordSaved=false result=failed")
+      failIncompleteRememberedHandshake()
       return
     }
 
@@ -4382,35 +3618,37 @@ final class CameraVendorBluetoothService: NSObject {
       "knownCharacteristics=\(discoveredCharacteristicsByUUID.count)"
     )
 
-    let startDecision = IOSCameraTransferFlowDriver.startTransfer(
-      hasCompletedPairing: hasCompletedPairing,
-      didCompleteHandshake: didCompleteHandshakeCallback,
-      peripheralState: selectedPeripheral.map { $0.state == .connected ? .connected : .disconnected }
-    )
-
-    switch startDecision {
-    case .blockedNotPaired:
-      appendLog("已配对相机主链路未拿到可复用配对结果，无法进入相册")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
+    guard let ready = onRememberedBleReady, let summary = pendingHandshakeSummary,
+          let runtime = summary.runtimeFacts, runtime.session == currentRuntimeFacts(peripheral: peripheral)?.session else {
+      let currentSession = currentRuntimeFacts(peripheral: peripheral)?.session
+      appendObservation(
+        "REMEMBERED_GALLERY_GATE runtimeReady=\(summary.runtimeFacts != nil) " +
+        "currentRuntime=\(currentSession != nil) " +
+        "sessionEqual=\(summary.runtimeFacts?.session == currentSession)"
+      )
+      failIncompleteRememberedHandshake()
       return
-    case .alreadyReady:
-      appendLog("相机已满足进入相册条件，无需重复启动传图主链路")
-      return
-    case .missingPeripheral:
-      appendLog("当前没有可用的相机连接，无法继续进入相册")
-      updateStatus("相机连接已断开，请重新连接", isBusy: false)
-      return
-    case .disconnectedPeripheral:
-      appendLog("当前相机 BLE 已断开，无法继续进入相册")
-      updateStatus("相机连接已断开，请重新连接", isBusy: false)
-      return
-    case .beginPreparation:
-      break
     }
-
-    appendLog("已配对相机 BLE 重连完成，开始让相机进入 Wi‑Fi 传图模式")
-    updateStatus(CameraVendorTransferActivationStatusTextPolicy.enteringGalleryStatus, isBusy: true)
-    beginPostHandshakeProbeIfNeeded(on: peripheral)
+    guard let strategy = CameraVendorReferenceAppTransferActivationPlan.supportedStrategies(
+      forAvailableCharacteristicUUIDStrings: runtime.protocolFacts.discoveredCharacteristics
+    ).first else {
+      terminateRememberedGallery(.missingActivationFeature)
+      return
+    }
+    do {
+      activeActivationDefinition = try activationResolutionGate.resolve(
+        facts: summary.compatibilityFacts, using: activeActivationResolver
+      )
+    } catch {
+      terminateRememberedGallery(.activationResolutionFailed(reason: error.localizedDescription))
+      return
+    }
+    activeActivationResolver = nil
+    currentTransferActivationStrategy = strategy
+    readyBleSession = runtime.session
+    onRememberedBleReady = nil
+    appendObservation("REMEMBERED_BLE_READY generation=\(runtime.session.generation)")
+    ready(summary.withVerifiedSteps([.reconnectPairedBle, .transferAuthorization]))
   }
 
   func startScan() {
@@ -4428,7 +3666,6 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoCharacteristic = nil
     discoveredCharacteristicsByUUID = [:]
     notifiableCharacteristics = []
-    probedCharacteristics = [:]
     observedCharacteristicValues = [:]
     discoveredName = nil
     discoveredSerialNumber = nil
@@ -4445,19 +3682,14 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoTimeoutWorkItem = nil
     connectedApplicationInfoWriteGeneration = nil
     completedConnectedApplicationInfoGeneration = nil
-    pendingPostHandshakeProbeReads = []
-    isRunningPostHandshakeProbe = false
     transferActivationStepDriver = nil
     activeActivationAttemptToken = nil
     transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()
     currentTransferActivationStrategy = nil
     isRunningTransferActivation = false
-    hasAttemptedAutomaticTransferActivation = false
-    hadAutomaticTransferActivationFeature = false
     transferActivationObservedChange = false
     transferActivationObservedWifiLaunch = false
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
     isDelayingGalleryForBleStateSampling = false
     cancelBleStateSampling()
     awaitingBluetoothDisconnectForWifiHandoff = false
@@ -4474,7 +3706,6 @@ final class CameraVendorBluetoothService: NSObject {
     secureHandshakeReconnectCount = 0
     secureIdentificationNumberAlreadyPaired = false
     autoReconnectTargetPeripheralID = nil
-    postHandshakeProbeTimeoutWorkItem?.cancel()
     transferActivationTimeoutWorkItem?.cancel()
     notifyDevicesChanged()
 
@@ -4490,7 +3721,7 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   func connect(to cameraID: UUID) {
-    if publishSystemBluetoothCleanupBlockIfNeeded() {
+    if publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: cameraID) {
       return
     }
     activeWirelessIntent = .freshPairing
@@ -4513,11 +3744,11 @@ final class CameraVendorBluetoothService: NSObject {
     central.connect(peripheral, options: nil)
   }
 
-  func startFreshPairingConnection(cameraID: UUID) {
+  func beginPairingWire(cameraID: UUID) {
     connect(to: cameraID)
   }
 
-  func confirmPendingPairing() {
+  func confirmPairingWire() {
     confirmCameraPairingSucceeded()
   }
 
@@ -4606,7 +3837,7 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func notifyDevicesChanged() {
-    delegate?.cameraVendorBluetoothService(self, didUpdateDiscoveredCameras: discoveredCameras)
+    delegate?.fujifilmBleTransport(self, didUpdateDiscoveredCameras: discoveredCameras)
   }
 
   private func prepareConnectionAttempt(
@@ -4638,7 +3869,6 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoCharacteristic = nil
     discoveredCharacteristicsByUUID = [:]
     notifiableCharacteristics = []
-    probedCharacteristics = [:]
     observedCharacteristicValues = [:]
     discoveredName = nil
     discoveredSerialNumber = nil
@@ -4655,19 +3885,14 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoTimeoutWorkItem = nil
     connectedApplicationInfoWriteGeneration = nil
     completedConnectedApplicationInfoGeneration = nil
-    pendingPostHandshakeProbeReads = []
-    isRunningPostHandshakeProbe = false
     transferActivationStepDriver = nil
     activeActivationAttemptToken = nil
     transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()
     currentTransferActivationStrategy = nil
     isRunningTransferActivation = false
-    hasAttemptedAutomaticTransferActivation = false
-    hadAutomaticTransferActivationFeature = false
     transferActivationObservedChange = false
     transferActivationObservedWifiLaunch = false
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
     isDelayingGalleryForBleStateSampling = false
     cancelBleStateSampling()
     awaitingBluetoothDisconnectForWifiHandoff = false
@@ -4683,7 +3908,6 @@ final class CameraVendorBluetoothService: NSObject {
     secureHandshakeReconnectCount = 0
     secureIdentificationNumberAlreadyPaired = false
     autoReconnectTargetPeripheralID = nil
-    postHandshakeProbeTimeoutWorkItem?.cancel()
     transferActivationTimeoutWorkItem?.cancel()
     return true
   }
@@ -4764,9 +3988,23 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func shouldSkipManualPairingConfirmationForCurrentCamera() -> Bool {
-    CameraVendorRememberedPairingPolicy.shouldSkipManualPairingConfirmation(
+    let sameRememberedEndpoint = CameraVendorRememberedPairingPolicy
+      .shouldSkipManualPairingConfirmation(
+        rememberedPeripheralID: rememberedPairedCamera?.peripheralID,
+        selectedPeripheralID: selectedPeripheral?.identifier
+      )
+    if sameRememberedEndpoint {
+      return true
+    }
+
+    // Endpoint migration is only trusted on the remembered-gallery path. A
+    // fresh pairing must still use the camera's explicit confirmation flow.
+    guard activeWirelessIntent == .rememberedGallery else { return false }
+    return CameraVendorRememberedPairingPolicy.shouldSkipManualPairingConfirmation(
       rememberedPeripheralID: rememberedPairedCamera?.peripheralID,
-      selectedPeripheralID: selectedPeripheral?.identifier
+      selectedPeripheralID: selectedPeripheral?.identifier,
+      rememberedSerialNumber: rememberedPairedCamera?.serialNumber,
+      selectedSerialNumber: discoveredSerialNumber
     )
   }
 
@@ -4784,7 +4022,6 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoCharacteristic = nil
     discoveredCharacteristicsByUUID = [:]
     notifiableCharacteristics = []
-    probedCharacteristics = [:]
     observedCharacteristicValues = [:]
     discoveredName = nil
     discoveredSerialNumber = nil
@@ -4795,19 +4032,14 @@ final class CameraVendorBluetoothService: NSObject {
     lastHandshakeWaitReason = nil
     handshakeMode = .undetermined
     pendingHandshakeSummary = nil
-    pendingPostHandshakeProbeReads = []
-    isRunningPostHandshakeProbe = false
     transferActivationStepDriver = nil
     activeActivationAttemptToken = nil
     transferActivationWriteAttemptTokensByCharacteristicIdentity.removeAll()
     currentTransferActivationStrategy = nil
     isRunningTransferActivation = false
-    hasAttemptedAutomaticTransferActivation = false
-    hadAutomaticTransferActivationFeature = false
     transferActivationObservedChange = false
     transferActivationObservedWifiLaunch = false
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
     isDelayingGalleryForBleStateSampling = false
     cancelBleStateSampling()
     awaitingBluetoothDisconnectForWifiHandoff = false
@@ -4825,7 +4057,6 @@ final class CameraVendorBluetoothService: NSObject {
     connectedApplicationInfoTimeoutWorkItem = nil
     connectedApplicationInfoWriteGeneration = nil
     completedConnectedApplicationInfoGeneration = nil
-    postHandshakeProbeTimeoutWorkItem?.cancel()
     transferActivationTimeoutWorkItem?.cancel()
   }
 
@@ -4836,7 +4067,7 @@ final class CameraVendorBluetoothService: NSObject {
       peripheralID: record.peripheralID,
       identity: IOSCameraIdentity(
         cameraID: cameraID(from: record),
-        displayName: record.deviceName,
+        displayName: record.resolvedDisplayName,
         serialNumber: record.serialNumber,
         bleEndpoint: IOSCameraBleEndpoint(
           identifier: record.peripheralID.uuidString.uppercased(),
@@ -4850,6 +4081,7 @@ final class CameraVendorBluetoothService: NSObject {
         source: .bleHandshake
       ),
       connectedDeviceName: record.connectedDeviceName,
+      firmwareVersion: record.firmwareVersion,
       systemBluetoothPairingValidatedAt: record.systemBluetoothPairingValidatedAt
     )
   }
@@ -4889,7 +4121,7 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func updateStatus(_ status: String, isBusy: Bool) {
-    delegate?.cameraVendorBluetoothService(self, didUpdateStatus: status, isBusy: isBusy)
+    delegate?.fujifilmBleTransport(self, didUpdateStatus: status, isBusy: isBusy)
   }
 
   private static let debugLogURL: URL = {
@@ -4905,7 +4137,7 @@ final class CameraVendorBluetoothService: NSObject {
     NSLog("%@", line)
     CameraDiagnosticPipeline.shared.emitLegacy(safeMessage)
     logStore.append(line, writesToDisk: false)
-    delegate?.cameraVendorBluetoothService(self, didAppendLog: line)
+    delegate?.fujifilmBleTransport(self, didAppendLog: line)
   }
 
   private func appendObservedGalleryLog(_ message: String) {
@@ -4914,7 +4146,7 @@ final class CameraVendorBluetoothService: NSObject {
     let safeMessage = CamTransferDiagnosticLogRedactor.redacted(message)
     let line = "[\(formatter.string(from: Date()))] \(safeMessage)"
     logStore.append(line, writesToDisk: false)
-    delegate?.cameraVendorBluetoothService(self, didAppendLog: line)
+    delegate?.fujifilmBleTransport(self, didAppendLog: line)
   }
 
   private func writeBleControlValue(
@@ -4950,6 +4182,14 @@ final class CameraVendorBluetoothService: NSObject {
   }
 
   private func maybeStartPairing(on peripheral: CBPeripheral) {
+    if CameraVendorHandshakeModeResolver.isAmbiguous(serviceUUIDs: discoveredServiceUUIDStrings) {
+      let waitReason = "等待双服务协议族确认，未选择 legacy 或 secure 握手"
+      if lastHandshakeWaitReason != waitReason {
+        lastHandshakeWaitReason = waitReason
+        appendLog(waitReason)
+      }
+      return
+    }
     let canStartHandshake: Bool
     switch handshakeMode {
     case .secure:
@@ -4974,7 +4214,7 @@ final class CameraVendorBluetoothService: NSObject {
       if case .rejected(let reason) = identityDecision {
         pendingRememberedRedReconnectIdentityRejectionReason = reason
         appendLog("已配对 RED 重连身份校验失败 reason=\(reason.rawValue)")
-        updateStatus("相机身份校验失败，请重新配对", isBusy: false)
+        updateStatus(reason.userFacingStatus, isBusy: false)
         central.cancelPeripheralConnection(peripheral)
         return
       }
@@ -5115,47 +4355,29 @@ final class CameraVendorBluetoothService: NSObject {
       || characteristic.uuid == cameraWifiPassphraseCharacteristicUUID
   }
 
-  private func shouldProbeAfterHandshake(_ characteristic: CBCharacteristic) -> Bool {
-    guard characteristic.properties.contains(.read) else {
-      return false
-    }
-
-    let serviceUUID = characteristic.service?.uuid.uuidString.uppercased() ?? ""
-    if serviceUUID == deviceNameServiceUUID.uuidString.uppercased()
-      || serviceUUID == deviceInformationServiceUUID.uuidString.uppercased()
-      || serviceUUID == pairServiceUUID.uuidString.uppercased()
-      || serviceUUID == securePairServiceUUID.uuidString.uppercased() {
-      return false
-    }
-
-    return true
-  }
-
-  private func beginPostHandshakeProbeIfNeeded(on _: CBPeripheral) {
-    guard !didCompleteHandshakeCallback else {
-      return
-    }
-
-    appendLog("按 ReferenceApp 正式流程跳过握手后诊断探测，直接触发传图模式")
-    pendingPostHandshakeProbeReads.removeAll()
-    isRunningPostHandshakeProbe = false
-    finishHandshakeIfPossible()
-  }
-
   private func notifyPairingCompletedIfPossible() {
-    guard !didCompletePairingCallback,
-          let summary = pendingHandshakeSummary else {
+    guard let summary = pendingHandshakeSummary,
+          let peripheralID = selectedPeripheral?.identifier else { return }
+    notifyPairingCompletedIfPossible(summary: summary, peripheralID: peripheralID)
+  }
+
+  func notifyPairingCompletedIfPossible(summary: CameraVendorConnectionSummary, peripheralID: UUID) {
+    guard !didCompletePairingCallback else { return }
+    guard savePairingRecord(summary: summary, peripheralID: peripheralID) else {
+      let issue = CameraVendorRememberedGalleryTerminalFailure.incompleteHandshake.issue
+      hasQueuedPhonePairingConfirmation = false
+      appendObservation("PAIRING_CONFIRMATION_FAILED reason=record-update-rejected pairingPreserved=true")
+      updateStatus(issue.reason, isBusy: false)
+      delegate?.fujifilmBleTransport(self, didFailPairing: issue)
       return
     }
-
-    savePendingPairingRecordIfPossible()
 
     didCompletePairingCallback = true
     hasCompletedPairing = true
     hasQueuedPhonePairingConfirmation = false
     appendLog("用户已在手机端确认相机显示配对成功，进入传输准备页")
     updateStatus("配对完成", isBusy: false)
-    delegate?.cameraVendorBluetoothService(self, didCompletePairing: summary)
+    delegate?.fujifilmBleTransport(self, didCompletePairing: summary)
   }
 
   @discardableResult
@@ -5165,112 +4387,53 @@ final class CameraVendorBluetoothService: NSObject {
       return false
     }
 
+    return savePairingRecord(summary: summary, peripheralID: peripheralID)
+  }
+
+  @discardableResult
+  private func savePairingRecord(summary: CameraVendorConnectionSummary, peripheralID: UUID) -> Bool {
     let record = CameraVendorPairedCameraRecord(
       peripheralID: peripheralID,
-      deviceName: summary.deviceName,
+      deviceName: CameraVendorCameraNamePolicy.resolve(
+        observedName: summary.deviceName,
+        serialNumber: summary.serialNumber,
+        peripheralID: peripheralID
+      ),
       serialNumber: summary.serialNumber,
       connectedDeviceName: summary.connectedDeviceName,
+      firmwareVersion: summary.compatibilityFacts?.observedIdentity.firmwareVersion,
       appVariant: selectedCamera?.appVariant ?? rememberedPairedCamera?.appVariant ?? .unknown,
       preferredWifiNetwork: summary.preferredWifiNetwork,
       systemBluetoothPairingValidatedAt: Date()
     )
-    pairingStore.save(record)
-    CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired()
+    if activeWirelessIntent == .rememberedGallery,
+       !CameraVendorStoredPairingPolicy.canEnterGallery(record: record) {
+      appendObservation("PAIRING_RECORD_UPDATE_REJECTED reason=incomplete-wifi preservedPrevious=true")
+      return false
+    }
+    guard pairingStore.save(record) else {
+      appendObservation("PAIRING_RECORD_UPDATE_REJECTED reason=incomplete-or-mismatched-handshake preservedPrevious=true")
+      return false
+    }
+    if systemBluetoothCleanupPeripheralID == peripheralID {
+      CameraVendorSystemBluetoothPairingCleanupPolicy.clearCleanupRequired()
+    }
     rememberedPairedCameras = pairingStore.loadAll()
     rememberedPairedCamera = record
     appendLog("已保存配对相机: \(summary.deviceName) [\(peripheralID.uuidString)]")
     return true
   }
 
-  private func finishHandshakeIfPossible() {
-    let availableTransferStrategies = selectedPeripheral != nil
-      ? CameraVendorReferenceAppTransferActivationPlan.supportedStrategies(
-        forAvailableCharacteristicUUIDStrings: Set(
-          discoveredCharacteristicsByUUID.keys.map { $0.uuidString.uppercased() }
-        )
-      ).map { IOSCameraTransferActivationStrategy(rawValue: $0.rawValue) }
-      : []
-    let handshakeAction = IOSCameraTransferFlowDriver.handshakeCompletionAction(
-      context: IOSCameraHandshakeCompletionContext(
-        didCompleteHandshake: didCompleteHandshakeCallback,
-        isRunningPostHandshakeProbe: isRunningPostHandshakeProbe,
-        isRunningTransferActivation: isRunningTransferActivation,
-        hasCompletedPairing: hasCompletedPairing,
-        hasUserInitiatedTransfer: hasUserInitiatedTransfer,
-        hasPendingHandshakeSummary: pendingHandshakeSummary != nil,
-        hasAttemptedAutomaticTransferActivation: hasAttemptedAutomaticTransferActivation,
-        transferActivationObservedChange: transferActivationObservedChange,
-        transferActivationObservedWifiLaunch: transferActivationObservedWifiLaunch,
-        hadAutomaticTransferActivationFeature: hadAutomaticTransferActivationFeature,
-        availableCharacteristicUUIDStrings: Set(
-          discoveredCharacteristicsByUUID.keys.map { $0.uuidString.uppercased() }
-        ),
-        availableTransferStrategies: availableTransferStrategies,
-        hasSelectedPeripheral: selectedPeripheral != nil
-      )
-    )
-    guard let summary = pendingHandshakeSummary else {
-      appendLog("finishHandshake guard 未通过: callback=\(didCompleteHandshakeCallback) probe=\(isRunningPostHandshakeProbe) paired=\(hasCompletedPairing) transfer=\(hasUserInitiatedTransfer) summary=\(pendingHandshakeSummary != nil)")
-      return
-    }
+  private func failIncompleteRememberedHandshake() {
+    let failure = CameraVendorRememberedGalleryTerminalFailure.incompleteHandshake
+    appendObservation("REMEMBERED_HANDSHAKE_INCOMPLETE pairingPreserved=true")
+    updateStatus(failure.issue.reason, isBusy: false)
+    terminateRememberedGallery(failure)
+  }
 
-    switch handshakeAction {
-    case .wait:
-      appendLog("finishHandshake guard 未通过: callback=\(didCompleteHandshakeCallback) probe=\(isRunningPostHandshakeProbe) paired=\(hasCompletedPairing) transfer=\(hasUserInitiatedTransfer) summary=\(pendingHandshakeSummary != nil)")
-      return
-    case .beginTransferActivation(let strategies, let availableCharacteristicUUIDStrings):
-      do {
-        activeActivationDefinition = try activationResolutionGate.resolve(
-          facts: summary.compatibilityFacts,
-          using: activeActivationResolver
-        )
-        self.activeActivationResolver = nil
-      } catch {
-        terminateRememberedGallery(
-          .activationResolutionFailed(reason: error.localizedDescription)
-        )
-        return
-      }
-      hasAttemptedAutomaticTransferActivation = true
-      transferActivationAttemptCount = 0
-      let resolvedActivationStrategies = strategies.compactMap {
-        CameraVendorReferenceAppTransferActivationStrategy(rawValue: $0.rawValue)
-      }
-      currentTransferActivationStrategy = resolvedActivationStrategies.first
-      hadAutomaticTransferActivationFeature = currentTransferActivationStrategy != nil
-
-      if let peripheral = selectedPeripheral {
-        appendObservation(
-          "ACTIVATION_PLAN strategies=\(strategies.map(\.rawValue).joined(separator: ",")) " +
-          "availableCharacteristics=\(availableCharacteristicUUIDStrings.joined(separator: ","))"
-        )
-        beginNextTransferActivationAttempt(on: peripheral)
-        return
-      }
-      appendObservation("ACTIVATION_PLAN empty availableCharacteristics=\(availableCharacteristicUUIDStrings.joined(separator: ","))")
-      appendLog("未发现 ReferenceApp 传图命令特征，停止传图激活流程")
-      updateStatus("相机未提供传图启动特征，请重新连接后重试", isBusy: false)
-      terminateRememberedGallery(.missingActivationFeature)
-      return
-    case .failMissingActivationFeature(let availableCharacteristicUUIDStrings):
-      appendObservation("ACTIVATION_PLAN empty availableCharacteristics=\(availableCharacteristicUUIDStrings.joined(separator: ","))")
-      appendLog("未发现 ReferenceApp 传图命令特征，停止传图激活流程")
-      updateStatus("相机未提供传图启动特征，请重新连接后重试", isBusy: false)
-      terminateRememberedGallery(.missingActivationFeature)
-      return
-    case .failActivationNotReady:
-      appendObservation(
-        "HANDSHAKE_BLOCKED activationAttempted=\(hasAttemptedAutomaticTransferActivation) " +
-        "observedChange=\(transferActivationObservedChange) observedWifiLaunch=\(transferActivationObservedWifiLaunch) " +
-        "hadFeature=\(hadAutomaticTransferActivationFeature)"
-      )
-      appendLog("传图激活未进入可连接状态，阻止进入图库")
-      updateStatus("相机未进入传图模式，请重新连接后重试", isBusy: false)
+  private func failPendingActivationIfStopped() {
+    if activationPhaseContinuation != nil && !isRunningTransferActivation {
       terminateRememberedGallery(.activationNotReady)
-      return
-    case .complete(.gallery):
-      completeHandshake(summary: summary, reason: "gallery")
-      return
     }
   }
 
@@ -5279,6 +4442,8 @@ final class CameraVendorBluetoothService: NSObject {
     _ failure: CameraVendorRememberedGalleryTerminalFailure
   ) -> Bool {
     activeActivationResolver = nil
+    onRememberedBleReady = nil
+    finishActivationWait(.failure(failure.issue))
     let didTerminate = rememberedGalleryTerminalOwner?.fail(
       failure,
       intent: activeWirelessIntent
@@ -5289,91 +4454,24 @@ final class CameraVendorBluetoothService: NSObject {
     return didTerminate
   }
 
-  private func completeHandshake(summary: CameraVendorConnectionSummary, reason: String) {
-    if let rememberedPairedCamera,
-       !CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
-        record: rememberedPairedCamera,
-        summary: summary,
-        peripheralID: selectedPeripheral?.identifier
-       ) {
-      appendObservation(
-        "HANDSHAKE_BLOCKED_IDENTITY_MISMATCH " +
-        "rememberedDevice=\(rememberedPairedCamera.deviceName) rememberedSerial=\(rememberedPairedCamera.serialNumber) " +
-        "connectedDevice=\(summary.deviceName) connectedSerial=\(summary.serialNumber)"
-      )
-      appendLog("已配对记录和本次连接相机身份不一致，已阻止进入图库。请清除旧配对后重新配对。")
-      updateStatus("请清除旧配对后重新配对", isBusy: false)
-      terminateRememberedGallery(.identityMismatch)
-      return
-    }
-
-    let verifiedSummary = CameraVendorConnectionSummary(
-      deviceName: summary.deviceName,
-      serialNumber: summary.serialNumber,
-      connectedDeviceName: summary.connectedDeviceName,
-      preferredWifiNetwork: summary.preferredWifiNetwork,
-      preferCompressedDownloads: summary.preferCompressedDownloads,
-      verifiedConnectionSteps: CameraVendorIOSOfficialConnectionEvidencePolicy.verifiedStepsBeforeWifiJoin(
-        hasBleReconnect: selectedPeripheral != nil,
-        hasTransferAuthorization: summary.preferredWifiNetwork != nil,
-        hasActivationCommand: hasAttemptedAutomaticTransferActivation && hadAutomaticTransferActivationFeature,
-        hasCameraWifiReady: transferActivationObservedChange
-      ),
-      compatibilityFacts: summary.compatibilityFacts
-    )
-
-    didCompleteHandshakeCallback = true
-    pendingHandshakeSummary = nil
-    rememberedGalleryTerminalOwner = nil
-    CameraVendorGalleryDiagnostics.externalLogHandler = { [weak self] message in
-      self?.appendObservedGalleryLog(message)
-    }
-    appendLog(
-      "握手完成，设备名称 \(verifiedSummary.deviceName), " +
-      "序列号 \(verifiedSummary.serialNumber)"
-    )
-    appendObservation(
-      "HANDSHAKE_COMPLETE device=\(verifiedSummary.deviceName) serial=\(verifiedSummary.serialNumber) " +
-      "connectedName=\(verifiedSummary.connectedDeviceName) wifi=\(verifiedSummary.preferredWifiNetwork?.ssid ?? "nil") " +
-      "reason=\(reason) " +
-      "observedChange=\(transferActivationObservedChange) observedWifiLaunch=\(transferActivationObservedWifiLaunch) " +
-      "verifiedSteps=\(verifiedSummary.verifiedConnectionSteps.map(\.androidDisplayName).joined(separator: "->"))"
-    )
-
-    if CameraVendorHandshakeCompletionPolicy.shouldDisconnectBluetoothBeforeGallery(
-      transferActivationObservedChange: transferActivationObservedChange
-    ),
-       let peripheral = selectedPeripheral,
-       peripheral.state == .connected {
-      appendLog("握手完成，主动断开 BLE 以释放相机 PTP 通道")
-      central.cancelPeripheralConnection(peripheral)
-      // Give the camera a moment to release the BLE connection
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-        guard let self else { return }
-        self.appendLog("BLE 已断开，通知 UI 进入图库")
-        self.updateStatus("握手完成", isBusy: false)
-        self.delegate?.cameraVendorBluetoothService(self, didCompleteHandshake: verifiedSummary)
-      }
-    } else {
-      appendLog("握手完成，按 ReferenceApp 不再二次断开 BLE，直接通知 UI 进入图库")
-      updateStatus("握手完成", isBusy: false)
-      delegate?.cameraVendorBluetoothService(self, didCompleteHandshake: verifiedSummary)
-    }
-  }
-
   private func refreshPendingHandshakeSummary(using peripheral: CBPeripheral) {
     let preferredWifiNetwork = CameraVendorReferenceAppNetworkConfigDecoder.networkConfiguration(
       from: observedCharacteristicValues
     )
     pendingHandshakeSummary = CameraVendorConnectionSummary(
-      deviceName: discoveredName ?? selectedCamera?.name ?? peripheral.name ?? "CAMERA_VENDOR",
+      deviceName: CameraVendorCameraNamePolicy.resolve(
+        observedName: discoveredName ?? selectedCamera?.name ?? peripheral.name,
+        serialNumber: discoveredSerialNumber,
+        peripheralID: peripheral.identifier
+      ),
       serialNumber: discoveredSerialNumber ?? "-",
       connectedDeviceName: connectedDeviceNameToWrite,
       preferredWifiNetwork: preferredWifiNetwork,
       preferCompressedDownloads: CameraVendorTransferActivationResizePolicy.preferCompressedDownloads,
       compatibilityFacts: currentCompatibilityFacts(
         modelName: discoveredName ?? selectedCamera?.name ?? peripheral.name
-      )
+      ),
+      runtimeFacts: currentRuntimeFacts(peripheral: peripheral)
     )
 
     if let preferredWifiNetwork,
@@ -5381,11 +4479,21 @@ final class CameraVendorBluetoothService: NSObject {
       lastLoggedWifiConfiguration = preferredWifiNetwork
       appendLog("已收到相机 Wi-Fi 配置")
       appendLog("SSID: \(preferredWifiNetwork.ssid)")
-      appendLog("密码: \(preferredWifiNetwork.passphrase)")
+      appendLog("密码: ********")
       if preferredWifiNetwork.isHidden {
         appendLog("这是隐藏网络；如果列表里看不到，请在 Wi‑Fi 的“其他...”里手动输入。")
       }
     }
+
+    let selectedEndpoint = selectedPeripheral?.identifier.uuidString ?? "nil"
+    let selectedVariant = selectedCamera?.appVariant.rawValue ?? "unknown"
+    let selectedSerial = discoveredSerialNumber ?? "-"
+    appendObservation(
+      "PAIRING_RECORD_SNAPSHOT count=\(rememberedPairedCameras.count) " +
+      "selectedEndpoint=\(selectedEndpoint) " +
+      "selectedSerial=\(selectedSerial) " +
+      "selectedVariant=\(selectedVariant)"
+    )
   }
 
   private func currentCompatibilityFacts(modelName: String?) -> CameraCompatibilityFacts {
@@ -5415,23 +4523,85 @@ final class CameraVendorBluetoothService: NSObject {
     )
   }
 
-  private func maybeFinishHandshakeAfterReceivingWifiConfiguration() {
-    guard isRunningPostHandshakeProbe,
-          CameraVendorReferenceAppNetworkConfigDecoder.networkConfiguration(from: observedCharacteristicValues) != nil
-    else {
-      return
+  private func currentRuntimeFacts(peripheral: CBPeripheral) -> CameraRuntimeFacts? {
+    guard let token = activeBluetoothConnectionToken,
+          token.peripheralID == peripheral.identifier,
+          token.peripheralIdentity == ObjectIdentifier(peripheral),
+          token.generation == wirelessConnectionGeneration else {
+      return nil
     }
+    let compatibility = currentCompatibilityFacts(
+      modelName: discoveredName ?? selectedCamera?.name ?? peripheral.name
+    )
+    let serviceFacts = discoveredServiceUUIDStrings.sorted().map { serviceUUID in
+      CameraRuntimeFact(
+        key: "ble.gatt.service.\(serviceUUID)",
+        value: Data(serviceUUID.utf8),
+        source: .gattDiscovery
+      )
+    }
+    let characteristicFacts = discoveredCharacteristicsByUUID.values
+      .map { characteristic in
+        let uuid = characteristic.uuid.uuidString.uppercased()
+        return CameraRuntimeFact(
+          key: "ble.gatt.characteristic.\(uuid)",
+          value: Data(uuid.utf8),
+          source: .gattDiscovery
+        )
+      }
+      .sorted { $0.key < $1.key }
+    return CameraRuntimeFacts(
+      session: CameraRuntimeSessionIdentity(
+        id: peripheral.identifier.uuidString,
+        generation: token.generation
+      ),
+      observedIdentity: compatibility.observedIdentity,
+      protocolFacts: compatibility.protocolFacts,
+      rawFacts: serviceFacts + characteristicFacts
+    )
+  }
 
-    // Don't cut the probe short — let remaining BLE reads complete so they don't
-    // get misinterpreted as activation state changes and congest the BLE stack.
-    if pendingPostHandshakeProbeReads.isEmpty {
-      appendLog("探测已全部完成，进入握手完成流程")
-      postHandshakeProbeTimeoutWorkItem?.cancel()
-      isRunningPostHandshakeProbe = false
-      finishHandshakeIfPossible()
-    } else {
-      appendLog("等待剩余 \(pendingPostHandshakeProbeReads.count) 个探测读取完成后再开始传图激活")
+  /// Exposes the facts captured by the active BLE session to the new
+  /// connection coordinator. The method deliberately returns nil for a
+  /// stale endpoint or generation so callers cannot reuse facts from an old
+  /// CoreBluetooth callback.
+  func runtimeFacts(for peripheralID: UUID) -> CameraRuntimeFacts? {
+    guard let peripheral = selectedPeripheral, peripheral.identifier == peripheralID else {
+      return nil
     }
+    return currentRuntimeFacts(peripheral: peripheral)
+  }
+
+  /// Returns the dynamic GATT capability surface observed for the active
+  /// connection. No camera model or firmware name is consulted here.
+  func runtimeGattFacts(for peripheralID: UUID) -> CameraBleGattFacts? {
+    guard let peripheral = selectedPeripheral,
+          peripheral.identifier == peripheralID,
+          activeBluetoothConnectionToken?.peripheralID == peripheralID,
+          activeBluetoothConnectionToken?.peripheralIdentity == ObjectIdentifier(peripheral),
+          activeBluetoothConnectionToken?.generation == wirelessConnectionGeneration else {
+      return nil
+    }
+    var readable = Set<String>()
+    var writable = Set<String>()
+    var notifiable = Set<String>()
+    for characteristic in discoveredCharacteristicsByUUID.values {
+      let uuid = characteristic.uuid.uuidString.uppercased()
+      if characteristic.properties.contains(.read) { readable.insert(uuid) }
+      if characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse) {
+        writable.insert(uuid)
+      }
+      if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
+        notifiable.insert(uuid)
+      }
+    }
+    return CameraBleGattFacts(
+      services: Set(discoveredServiceUUIDStrings),
+      characteristics: Set(discoveredCharacteristicsByUUID.keys.map { $0.uuidString.uppercased() }),
+      readable: readable,
+      writable: writable,
+      notifiable: notifiable
+    )
   }
 
   private func beginNextTransferActivationAttempt(on peripheral: CBPeripheral) {
@@ -5446,11 +4616,11 @@ final class CameraVendorBluetoothService: NSObject {
       return
     }
     guard let strategy = currentTransferActivationStrategy else {
-      finishHandshakeIfPossible()
+      failPendingActivationIfStopped()
       return
     }
     guard transferActivationAttemptCount < activationDefinition.retryTiming.maxAttempts else {
-      finishHandshakeIfPossible()
+      failPendingActivationIfStopped()
       return
     }
     activationAttemptGeneration &+= 1
@@ -5473,7 +4643,6 @@ final class CameraVendorBluetoothService: NSObject {
     isDelayingGalleryForBleStateSampling = false
     cancelBleStateSampling()
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
 
     appendLog("尝试触发相机进入传图模式: \(strategy.rawValue)")
     appendObservation(
@@ -5503,6 +4672,10 @@ final class CameraVendorBluetoothService: NSObject {
       return
     }
     guard let request = stepDriver.currentWriteRequest else {
+      if transferActivationObservedChange {
+        completeCurrentTransferActivationAttempt(on: peripheral, source: "ready-before-last-write-ack")
+        return
+      }
       appendLog("传图命令已写入，读取状态特征等待相机切换")
 
       let trackedStatusUUIDStrings = activeActivationDefinition?
@@ -5561,7 +4734,7 @@ final class CameraVendorBluetoothService: NSObject {
         on: peripheral,
         source: "missing-write-characteristic"
       ) {
-        finishHandshakeIfPossible()
+        failPendingActivationIfStopped()
       }
       return
     }
@@ -5688,7 +4861,6 @@ final class CameraVendorBluetoothService: NSObject {
     transferActivationCameraResponded = false
     transferActivationObservedWifiLaunch = false
     awaitingTransferActivationStateChange = false
-    awaitingTransferActivationStateChangeSince = nil
     transferActivationWritePayloadsByUUID.removeAll()
 
     switch response {
@@ -5732,7 +4904,6 @@ final class CameraVendorBluetoothService: NSObject {
       appendLog("传图激活重试归属 \(owner.rawValue)，BluetoothService 不得代为重试，终止当前连接")
       currentTransferActivationStrategy = nil
       awaitingTransferActivationStateChange = false
-      awaitingTransferActivationStateChangeSince = nil
       updateStatus("传图激活重试执行器不可用，请重新连接后重试", isBusy: false)
       terminateRememberedGallery(.activationResolutionFailed(reason: reason))
       return true
@@ -5750,6 +4921,7 @@ final class CameraVendorBluetoothService: NSObject {
     transferActivationTimeoutWorkItem?.cancel()
     transferActivationTimeoutWorkItem = nil
 
+    let writesComplete = transferActivationStepDriver.map { $0.currentWriteRequest == nil } ?? false
     let strategy = currentTransferActivationStrategy
     let strategyName = strategy?.rawValue ?? "Unknown"
     transferActivationStepDriver = nil
@@ -5778,8 +4950,29 @@ final class CameraVendorBluetoothService: NSObject {
       appendLog("传图模式 \(strategyName) 已满足 Definition 完成谓词，保持 BLE 并进入图库")
       currentTransferActivationStrategy = nil
       awaitingTransferActivationStateChange = false
-      awaitingTransferActivationStateChangeSince = nil
-      finishHandshakeIfPossible()
+      guard writesComplete, let session = readyBleSession,
+            activationPhasePeripheralID == peripheral.identifier,
+            activationPhaseGeneration == wirelessConnectionGeneration,
+            transferActivationObservedChange,
+            let wifi = pendingHandshakeSummary?.preferredWifiNetwork else {
+        terminateRememberedGallery(.activationNotReady)
+        return
+      }
+      didCompleteHandshakeCallback = true
+      pendingHandshakeSummary = nil
+      rememberedGalleryTerminalOwner = nil
+      CameraVendorGalleryDiagnostics.externalLogHandler = { [weak self] message in
+        self?.appendObservedGalleryLog(message)
+      }
+      finishActivationWait(.success(CameraTransferActivationResult(
+        session: session,
+        wifiCredential: CameraVendorWifiCredentialSnapshot(ssid: wifi.ssid),
+        evidence: [
+          CameraStageEvidence(key: "activation-acknowledged", source: .bleNotification),
+          CameraStageEvidence(key: "camera-wifi-ready", source: .bleNotification),
+        ]
+      )))
+      updateStatus("握手完成", isBusy: false)
       return
     case .retryInternally:
       if transferActivationCameraResponded {
@@ -5814,7 +5007,7 @@ final class CameraVendorBluetoothService: NSObject {
   }
 }
 
-extension CameraVendorBluetoothService: CBCentralManagerDelegate {
+extension FujifilmBleTransport: CBCentralManagerDelegate {
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
     let description: String
     switch central.state {
@@ -5869,6 +5062,18 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
     let manufacturerSummary = CameraDiagnosticPayloadSummary.manufacturerAdvertisement(manufacturerData)
 
     let name = localName ?? peripheral.name
+    let pairingProbeMatch: CameraVendorAdvertisementMatch?
+    if case .scanning(let probeTargetID) = pairingProbeState {
+      pairingProbeMatch = CameraVendorDeviceMatcher.matchRememberedPairingProbeAdvertisement(
+        name: name ?? rememberedPairedCamera?.deviceName,
+        observedPeripheralID: peripheral.identifier,
+        rememberedPeripheralID: probeTargetID,
+        rememberedAppVariant: rememberedPairedCamera?.appVariant ?? .unknown,
+        manufacturerData: manufacturerData
+      )
+    } else {
+      pairingProbeMatch = nil
+    }
     let rememberedRedReconnectMatch =
       CameraVendorDeviceMatcher.matchRememberedRedReconnectAdvertisement(
         name: name ?? rememberedPairedCamera?.deviceName,
@@ -5878,12 +5083,23 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
         serviceUUIDs: serviceUUIDs,
         manufacturerData: manufacturerData
       )
+    let rememberedEndpointMigrationMatch =
+      CameraVendorDeviceMatcher.matchRememberedEndpointMigrationAdvertisement(
+        name: name,
+        observedPeripheralID: peripheral.identifier,
+        rememberedPeripheralID: autoReconnectTargetPeripheralID,
+        rememberedDeviceName: rememberedPairedCamera?.deviceName,
+        rememberedAppVariant: rememberedPairedCamera?.appVariant ?? .unknown,
+        serviceUUIDs: serviceUUIDs,
+        manufacturerData: manufacturerData
+      )
     let genericMatch = CameraVendorDeviceMatcher.matchAdvertisement(
       name: name,
       serviceUUIDs: serviceUUIDs,
       manufacturerData: manufacturerData
     )
-    guard let match = rememberedRedReconnectMatch ?? genericMatch else {
+    guard let match = pairingProbeMatch ?? rememberedRedReconnectMatch ??
+            rememberedEndpointMigrationMatch ?? genericMatch else {
       logUnmatchedAdvertisementSample(
         peripheral: peripheral,
         name: name,
@@ -5924,10 +5140,14 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
       return
     }
 
-    if let autoReconnectTargetPeripheralID,
-       peripheral.identifier == autoReconnectTargetPeripheralID {
+    if autoReconnectTargetPeripheralID != nil,
+       camera.admission == .rememberedRedReconnect {
       scanTimeoutWorkItem?.cancel()
       central.stopScan()
+      if peripheral.identifier != autoReconnectTargetPeripheralID {
+        rememberedGalleryTerminalOwner?.updateTargetPeripheralID(peripheral.identifier)
+        appendLog("发现已配对相机的新 BLE endpoint，先核验身份后更新记录")
+      }
       appendLog("已找到上次配对的相机，自动发起连接")
       guard prepareConnectionAttempt(peripheral: peripheral, camera: camera) else {
         return
@@ -6169,6 +5389,10 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
       return
     }
     appendObservation("BLE_DISCONNECT_ACCEPTED generation=\(generation)")
+    if let vitalOperation, vitalOperation.peripheralID == peripheral.identifier {
+      vitalOperation.finish(.failure(CameraVitalError.disconnected))
+      return
+    }
 
     if let error {
       appendLog("连接断开: \(error.localizedDescription)")
@@ -6178,6 +5402,17 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
       appendObservation("BLE_DISCONNECTED error=nil")
     }
 
+    if let session = readyBleSession,
+       session.generation == generation {
+      if isRunningTransferActivation && transferActivationObservedChange {
+        completeCurrentTransferActivationAttempt(on: peripheral, source: "disconnect-after-ready")
+      } else {
+        transferActivationTimeoutWorkItem?.cancel()
+        isRunningTransferActivation = false
+        terminateRememberedGallery(.activationDisconnected)
+      }
+      return
+    }
     let wasExpectedWifiHandoff = awaitingBluetoothDisconnectForWifiHandoff
     let wasRecoveryInProgress =
       CameraVendorSecureHandshakeRecoveryPolicy.shouldReconnectAfterUnexpectedDisconnect(
@@ -6189,71 +5424,12 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
        let rejectionReason = pendingRememberedRedReconnectIdentityRejectionReason {
       pendingRememberedRedReconnectIdentityRejectionReason = nil
       appendLog("已配对 RED 重连身份校验拒绝后断开 reason=\(rejectionReason.rawValue)")
-      updateStatus("相机身份校验失败，请重新配对", isBusy: false)
-      terminateRememberedGallery(.identityMismatch)
+      updateStatus(rejectionReason.userFacingStatus, isBusy: false)
+      terminateRememberedGallery(rejectionReason.terminalFailure)
       return
     }
 
     if selectedPeripheral?.identifier == peripheral.identifier {
-      if awaitingBluetoothDisconnectForWifiHandoff {
-        awaitingBluetoothDisconnectForWifiHandoff = false
-        bluetoothDisconnectHandoffTimeoutWorkItem?.cancel()
-        bluetoothDisconnectHandoffTimeoutWorkItem = nil
-        // Camera needs a few seconds after BLE disconnect to fully initialize
-        // its WiFi AP and PTP/IP listener.
-        let handoffDelay = CameraVendorGalleryPtpStartupPolicy.startupDelaySeconds(didCompleteWifiHandoff: true)
-        appendLog("相机已断开 BLE，等待 \(String(format: "%.1f", handoffDelay)) 秒让相机 Wi‑Fi AP 和 PTP 服务就绪")
-        updateStatus("等待相机 Wi‑Fi 就绪", isBusy: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + handoffDelay) { [weak self] in
-          guard let self else { return }
-          self.appendLog("延迟结束，开始连接相机 Wi‑Fi")
-          self.finishHandshakeIfPossible()
-        }
-        return
-      }
-
-      if isRunningTransferActivation {
-        let didReachTransferReadyState = transferActivationObservedChange
-        transferActivationTimeoutWorkItem?.cancel()
-        transferActivationTimeoutWorkItem = nil
-        isRunningTransferActivation = false
-        transferActivationStepDriver = nil
-        activeActivationAttemptToken = nil
-        currentTransferActivationStrategy = nil
-        if didReachTransferReadyState {
-          appendLog("触发传图后 BLE 已断开，按相机切换 Wi‑Fi 继续流程")
-          finishHandshakeIfPossible()
-        } else {
-          appendLog("触发传图期间 BLE 已断开，但尚未观察到传图保留模式，暂不进入 Wi‑Fi/PTP")
-          updateStatus(CameraVendorTransferActivationFailureStatusPolicy.activationFailedStatus, isBusy: false)
-          terminateRememberedGallery(.activationDisconnected)
-        }
-        return
-      }
-
-      if awaitingTransferActivationStateChange {
-        let elapsed = awaitingTransferActivationStateChangeSince.map { Date().timeIntervalSince($0) }
-        if let elapsed,
-           CameraVendorTransferActivationDisconnectPolicy.shouldTreatDisconnectAsWifiHandoff(
-            elapsedSinceWaitingForConfirmation: elapsed
-           ) {
-          appendLog("等待相机确认期间 BLE 快速断开，按相机切换 Wi‑Fi 继续流程")
-          awaitingTransferActivationStateChange = false
-          awaitingTransferActivationStateChangeSince = nil
-          transferActivationObservedChange = true
-          finishHandshakeIfPossible()
-          return
-        }
-
-        appendLog("等待相机确认期间 BLE 断开过晚，不视为 Wi‑Fi 切换成功")
-        awaitingTransferActivationStateChange = false
-        awaitingTransferActivationStateChangeSince = nil
-        transferActivationObservedChange = false
-        updateStatus("相机未确认传图，请重试", isBusy: false)
-        terminateRememberedGallery(.activationDisconnected)
-        return
-      }
-
       if CameraVendorSecureHandshakeRecoveryPolicy.shouldReconnectAfterUnexpectedDisconnect(
         phase: secureHandshakePhase,
         retryCount: secureHandshakeReconnectCount
@@ -6302,7 +5478,22 @@ extension CameraVendorBluetoothService: CBCentralManagerDelegate {
   }
 }
 
-extension CameraVendorBluetoothService: CBPeripheralDelegate {
+extension FujifilmBleTransport: CBPeripheralDelegate {
+  private func ownsMainlineGattCallback(from peripheral: CBPeripheral, event: String) -> Bool {
+    guard CameraVendorBluetoothGattCallbackOwnershipPolicy.owns(
+      peripheralID: peripheral.identifier,
+      peripheralIdentity: ObjectIdentifier(peripheral),
+      selectedPeripheralID: selectedPeripheral?.identifier,
+      selectedPeripheralIdentity: selectedPeripheral.map(ObjectIdentifier.init),
+      activeMainlineToken: activeBluetoothConnectionToken,
+      currentGeneration: wirelessConnectionGeneration
+    ) else {
+      appendObservation("BLE_GATT_CALLBACK_IGNORED event=\(event) peripheralID=\(peripheral.identifier.uuidString)")
+      return false
+    }
+    return true
+  }
+
   func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
     // Pairing probe: only discover the validation service's characteristics.
     if case .discoveringServices(let probeID) = pairingProbeState,
@@ -6319,7 +5510,10 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
       guard let service = peripheral.services?.first(where: {
         $0.uuid == CameraVendorPairingProbePolicy.validationServiceUUID
       }) else {
-        completePairingProbe(result: .offline, reason: "validation-service-not-found")
+        completePairingProbe(
+          result: .inconclusive(reason: "validation-service-not-found"),
+          reason: "validation-service-not-found"
+        )
         return
       }
       pairingProbeState = .readingCharacteristic(peripheralID: probeID)
@@ -6330,6 +5524,7 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
       return
     }
 
+    guard ownsMainlineGattCallback(from: peripheral, event: "services") else { return }
     if let error {
       appendLog("发现服务失败: \(error.localizedDescription)")
       updateStatus("读取服务失败", isBusy: false)
@@ -6340,15 +5535,25 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
     }
 
     appendLog("发现服务数量: \(peripheral.services?.count ?? 0)")
+    let discoveredServiceUUIDs = Set((peripheral.services ?? []).map {
+      $0.uuid.uuidString.uppercased()
+    })
+    if let resolvedHandshakeMode = CameraVendorHandshakeModeResolver.resolve(
+      serviceUUIDs: discoveredServiceUUIDs
+    ) {
+      handshakeMode = resolvedHandshakeMode
+      appendLog("按完整 GATT 服务集合确定握手模式: \(resolvedHandshakeMode)")
+    } else if CameraVendorHandshakeModeResolver.isAmbiguous(serviceUUIDs: discoveredServiceUUIDs) {
+      handshakeMode = .undetermined
+      appendLog("GATT 同时包含 legacy 与 secure 配对服务，保持握手模式未决")
+    }
     for service in peripheral.services ?? [] {
       discoveredServiceUUIDStrings.insert(service.uuid.uuidString.uppercased())
       appendLog("服务 UUID: \(service.uuid.uuidString)")
       if service.uuid == pairServiceUUID {
-        handshakeMode = .legacy
         appendLog("找到 CameraVendor 配对服务")
         handshakeCoordinator.registerServiceForCharacteristicDiscovery(service.uuid.uuidString)
       } else if service.uuid == securePairServiceUUID {
-        handshakeMode = .secure
         appendLog("找到 CameraVendor Secure 配对服务")
         handshakeCoordinator.registerServiceForCharacteristicDiscovery(service.uuid.uuidString)
       } else if service.uuid == deviceNameServiceUUID {
@@ -6366,7 +5571,7 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
     didDiscoverCharacteristicsFor service: CBService,
     error: Error?
   ) {
-    // Pairing probe: read the validation characteristic to test encryption.
+    // Pairing probe: read the optional reachability characteristic.
     if case .readingCharacteristic(let probeID) = pairingProbeState,
        peripheral.identifier == probeID {
       if let error {
@@ -6381,13 +5586,17 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
       guard let characteristic = service.characteristics?.first(where: {
         $0.uuid == CameraVendorPairingProbePolicy.validationCharacteristicUUID
       }) else {
-        completePairingProbe(result: .offline, reason: "validation-characteristic-not-found")
+        completePairingProbe(
+          result: .inconclusive(reason: "validation-characteristic-not-found"),
+          reason: "validation-characteristic-not-found"
+        )
         return
       }
       peripheral.readValue(for: characteristic)
       return
     }
 
+    guard ownsMainlineGattCallback(from: peripheral, event: "characteristics") else { return }
     if let error {
       appendLog("发现特征失败: \(error.localizedDescription)")
       updateStatus("读取特征失败", isBusy: false)
@@ -6423,8 +5632,6 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
       } else if isHandshakeMetadataCharacteristic(characteristic) {
         handshakeCoordinator.registerMetadataRead(characteristic.uuid.uuidString)
         peripheral.readValue(for: characteristic)
-      } else if shouldProbeAfterHandshake(characteristic) {
-        probedCharacteristics[characteristic.uuid] = characteristic
       }
 
       if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
@@ -6451,7 +5658,7 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
     didUpdateValueFor characteristic: CBCharacteristic,
     error: Error?
   ) {
-    // Pairing probe: characteristic read result determines pairing validity.
+    // Pairing probe: only explicit peer removal invalidates the record.
     if case .readingCharacteristic(let probeID) = pairingProbeState,
        peripheral.identifier == probeID,
        characteristic.uuid == CameraVendorPairingProbePolicy.validationCharacteristicUUID {
@@ -6462,26 +5669,17 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
           completePairingProbe(result: .offline, reason: "characteristic-read-error: \(error.localizedDescription)")
         }
       } else {
-        // Read succeeded — encryption link is valid, pairing is good.
+        // The peripheral is reachable. The main flow still verifies registration.
         completePairingProbe(result: .online, reason: "characteristic-read-success")
       }
       return
     }
 
+    guard ownsMainlineGattCallback(from: peripheral, event: "value") else { return }
+    if vitalOperation?.handle(peripheral, characteristic, write: false, error: error) == true { return }
     let isMetadataCharacteristic = isHandshakeMetadataCharacteristic(characteristic)
 
     if let error {
-      let characteristicKey = characteristic.uuid.uuidString.uppercased()
-      if pendingPostHandshakeProbeReads.contains(characteristicKey) {
-        pendingPostHandshakeProbeReads.remove(characteristicKey)
-        appendLog("探测读取失败 \(characteristic.uuid.uuidString): \(error.localizedDescription)")
-        if pendingPostHandshakeProbeReads.isEmpty {
-          postHandshakeProbeTimeoutWorkItem?.cancel()
-          isRunningPostHandshakeProbe = false
-          appendLog("握手后 ReferenceApp 探测完成")
-          finishHandshakeIfPossible()
-        }
-      }
       if isMetadataCharacteristic {
         handshakeCoordinator.completeMetadataRead(characteristic.uuid.uuidString)
       }
@@ -6583,7 +5781,12 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
 
         appendLog("回写识别号 ACK: payload-redacted bytes=\(ackPayload.count)")
         secureHandshakePhase = .awaitingIdentificationNumberWrite
-        updateStatus("等待相机确认安全配对", isBusy: true)
+        if secureIdentificationNumberAlreadyPaired || shouldSkipManualPairingConfirmationForCurrentCamera() {
+          appendLog("识别号确认请求来自已配对相机，跳过安全配对等待提示")
+          updateStatus("已确认配对身份，准备继续连接", isBusy: true)
+        } else {
+          updateStatus("等待相机确认安全配对", isBusy: true)
+        }
         writeBleControlValue(ackPayload, to: characteristic, on: peripheral, kind: "identification-ack")
       } else {
         appendLog("已连接设备识别号为空")
@@ -6648,6 +5851,10 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
             (statusDescription.map { " [\($0)]" } ?? "")
           )
           updateStatus(CameraVendorTransferActivationStatusTextPolicy.readyToEnterGalleryStatus, isBusy: true)
+          // A ready notification may race the final write acknowledgement.
+          if transferActivationStepDriver?.currentWriteRequest != nil {
+            return
+          }
           // Complete immediately instead of waiting for timeout
           transferActivationTimeoutWorkItem?.cancel()
           transferActivationTimeoutWorkItem = nil
@@ -6695,73 +5902,14 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
           appendLog("相机已响应，延长等待至 15 秒")
           transferActivationCameraResponded = true
         }
-      } else if awaitingTransferActivationStateChange,
-                (
-                  CameraVendorReferenceAppTransferActivationPlan.legacyTrackedStatusCharacteristicUUIDStrings.contains(characteristicKey)
-                    || characteristicKey == CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString
-                ),
-                previousValue != data {
-        let statusDescription =
-          CameraVendorReferenceAppTransferActivationPlan.debugStatusDescription(
-            uuidString: characteristicKey,
-            value: data
-          )
-        let shouldFinishWaiting: Bool
-
-        if characteristicKey == CameraVendorReferenceAppTransferActivationPlan.apStateCharacteristicUUIDString {
-          shouldFinishWaiting = CameraVendorReferenceAppApState(data: data)?.isReadyToJoinWifi ?? false
-        } else {
-          shouldFinishWaiting = true
-        }
-
-        if shouldFinishWaiting {
-          awaitingTransferActivationStateChange = false
-          awaitingTransferActivationStateChangeSince = nil
-          transferActivationObservedChange = true
-          appendLog(
-            "传图等待阶段进入可连接状态 \(characteristic.uuid.uuidString): " +
-            "\(hexString(previousValue)) -> \(hexString(data))" +
-            (statusDescription.map { " [\($0)]" } ?? "")
-          )
-          finishHandshakeIfPossible()
-        } else {
-          appendLog(
-            "传图等待阶段状态变化 \(characteristic.uuid.uuidString): " +
-            "\(hexString(previousValue)) -> \(hexString(data))" +
-            (statusDescription.map { " [\($0)]" } ?? "") +
-            "，继续等待热点真正就绪"
-          )
-        }
-      }
-      if pendingPostHandshakeProbeReads.contains(characteristic.uuid.uuidString.uppercased()) {
-        let serviceUUID = characteristic.service?.uuid.uuidString ?? "-"
-        appendObservation(
-          "BLE_PROBE_RESULT direction=cameraToApp uuid=\(characteristic.uuid.uuidString) " +
-          "service=\(serviceUUID) bytes=\(data.count)"
-        )
       }
     } else if isMetadataCharacteristic {
       appendLog("元数据特征返回空值 \(characteristic.uuid.uuidString)")
-    } else if pendingPostHandshakeProbeReads.contains(characteristic.uuid.uuidString.uppercased()) {
-      appendLog("探测返回空值 \(characteristic.uuid.uuidString)")
     }
 
     if isMetadataCharacteristic {
       handshakeCoordinator.completeMetadataRead(characteristic.uuid.uuidString)
     }
-
-    let characteristicKey = characteristic.uuid.uuidString.uppercased()
-    if pendingPostHandshakeProbeReads.contains(characteristicKey) {
-      pendingPostHandshakeProbeReads.remove(characteristicKey)
-      if pendingPostHandshakeProbeReads.isEmpty {
-        postHandshakeProbeTimeoutWorkItem?.cancel()
-        isRunningPostHandshakeProbe = false
-        appendLog("握手后 ReferenceApp 探测完成")
-        finishHandshakeIfPossible()
-      }
-    }
-
-    maybeFinishHandshakeAfterReceivingWifiConfiguration()
 
     maybeStartPairing(on: peripheral)
   }
@@ -6771,6 +5919,8 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
     didWriteValueFor characteristic: CBCharacteristic,
     error: Error?
   ) {
+    guard ownsMainlineGattCallback(from: peripheral, event: "write") else { return }
+    if vitalOperation?.handle(peripheral, characteristic, write: true, error: error) == true { return }
     let characteristicKey = characteristic.uuid.uuidString.uppercased()
     let isActivationWriteCallback = isRunningTransferActivation
       && activeActivationDefinition?.writeSteps.contains(where: {
@@ -6839,7 +5989,7 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
           on: peripheral,
           source: "write-error"
         ) {
-          finishHandshakeIfPossible()
+          failPendingActivationIfStopped()
         }
         return
       }
@@ -6897,10 +6047,11 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
         }
       }
       if acknowledgement.postWriteDelaySeconds > 0 {
+        let token = activeActivationAttemptToken
         DispatchQueue.main.asyncAfter(
           deadline: .now() + acknowledgement.postWriteDelaySeconds
         ) { [weak self, weak peripheral] in
-          guard let self, let peripheral else { return }
+          guard let self, let peripheral, let token, self.activeActivationAttemptToken == token else { return }
           self.writeNextTransferActivationStep(on: peripheral)
         }
         return
@@ -6968,6 +6119,7 @@ extension CameraVendorBluetoothService: CBPeripheralDelegate {
   }
 
   func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+    guard ownsMainlineGattCallback(from: peripheral, event: "notification-state") else { return }
     handshakeCoordinator.completeNotificationSubscription(for: characteristic.uuid.uuidString)
     if let error {
       appendLog("订阅失败 \(characteristic.uuid.uuidString): \(error.localizedDescription)")

@@ -307,7 +307,7 @@ struct InitialCatalogStrategyID: RawRepresentable, Codable, Equatable, Hashable 
 
 enum InitialCatalogStrategyAction: String, Codable, Equatable {
   case directSpecifiedCatalog
-  case storeNotAvailableRecovery
+  case listWithoutDateIndex
 }
 
 struct InitialCatalogStrategyDefinition: Codable, Equatable {
@@ -327,7 +327,7 @@ struct InitialCatalogStrategyDefinition: Codable, Equatable {
 }
 
 enum CameraCatalogResponseClassification: String, Codable, Equatable {
-  case storeNotAvailable
+  case dateIndexUnavailable
 }
 
 struct CameraCatalogResponseFacts: Codable, Equatable {
@@ -355,11 +355,12 @@ struct CameraCatalogResponseFacts: Codable, Equatable {
     operationCode: UInt16,
     responseCode: UInt16
   ) -> CameraCatalogResponseFacts? {
-    guard operationCode == 0x9053, responseCode == 0x2013 else { return nil }
+    guard operationCode == CameraVendorPtpOperationCode.cameraVendorGetSpecifiedObjectCountGroupByDate,
+          responseCode == 0x2013 else { return nil }
     return CameraCatalogResponseFacts(
       operationCode: operationCode,
       responseCode: responseCode,
-      classification: .storeNotAvailable
+      classification: .dateIndexUnavailable
     )
   }
 

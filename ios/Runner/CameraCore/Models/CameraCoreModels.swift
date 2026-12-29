@@ -57,7 +57,24 @@ struct IOSCameraRememberedCameraRecord: Equatable, Codable {
   let identity: IOSCameraIdentity
   let wifiCredential: IOSCameraWifiCredential?
   let connectedDeviceName: String?
+  let firmwareVersion: String?
   let systemBluetoothPairingValidatedAt: Date?
+
+  init(
+    peripheralID: UUID,
+    identity: IOSCameraIdentity,
+    wifiCredential: IOSCameraWifiCredential?,
+    connectedDeviceName: String?,
+    firmwareVersion: String? = nil,
+    systemBluetoothPairingValidatedAt: Date?
+  ) {
+    self.peripheralID = peripheralID
+    self.identity = identity
+    self.wifiCredential = wifiCredential
+    self.connectedDeviceName = connectedDeviceName
+    self.firmwareVersion = firmwareVersion
+    self.systemBluetoothPairingValidatedAt = systemBluetoothPairingValidatedAt
+  }
 }
 
 struct IOSCameraGalleryPresentation: Equatable, Codable {

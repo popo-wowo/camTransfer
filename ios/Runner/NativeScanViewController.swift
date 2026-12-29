@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import CoreBluetooth
 
 enum NativeCameraSearchStartupPolicy {
   static let shouldShowManualAddCameraButton = false
@@ -924,18 +923,20 @@ final class NativePairedCameraCard: UIView {
   private let primaryActionTitle: String
   private let showsDisconnectAction: Bool
   private let quickDownloadSummary: String
+  private let onWiredImport: () -> Void
   private let onQuickDownload: () -> Void
   private let onQuickDownloadSettings: () -> Void
   private let onConnect: () -> Void
   private let onDisconnect: () -> Void
   private let onForget: () -> Void
+  private let onInfo: () -> Void
   private let contentView = UIView()
+  private let wiredImportButton = UIButton(type: .system)
+  private let wiredImportIndicator = UIView()
   private let quickDownloadButton = UIButton(type: .system)
   private let quickDownloadSettingsButton = UIButton(type: .system)
   private let connectButton = UIButton(type: .system)
   private let disconnectButton = UIButton(type: .system)
-  private let deleteButton = UIButton(type: .system)
-  private var isDeleteRevealed = false
 
   init(
     record: IOSCameraRememberedCameraRecord,
@@ -943,26 +944,31 @@ final class NativePairedCameraCard: UIView {
     primaryActionTitle: String,
     showsDisconnectAction: Bool,
     quickDownloadSummary: String,
+    onWiredImport: @escaping () -> Void,
     onQuickDownload: @escaping () -> Void,
     onQuickDownloadSettings: @escaping () -> Void,
     onConnect: @escaping () -> Void,
     onDisconnect: @escaping () -> Void,
-    onForget: @escaping () -> Void
+    onForget: @escaping () -> Void,
+    onInfo: @escaping () -> Void
   ) {
     self.record = record
     self.presence = presence
     self.primaryActionTitle = primaryActionTitle
     self.showsDisconnectAction = showsDisconnectAction
     self.quickDownloadSummary = quickDownloadSummary
+    self.onWiredImport = onWiredImport
     self.onQuickDownload = onQuickDownload
     self.onQuickDownloadSettings = onQuickDownloadSettings
     self.onConnect = onConnect
     self.onDisconnect = onDisconnect
     self.onForget = onForget
+    self.onInfo = onInfo
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
     backgroundColor = .clear
     setupSubviews()
+    updateWiredImportAvailability(false)
   }
 
   @available(*, unavailable)
@@ -987,34 +993,48 @@ final class NativePairedCameraCard: UIView {
     menuButton.configuration = .plain()
     menuButton.configuration?.image = UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .bold))
     menuButton.tintColor = NativeLuxuryTheme.ink
-    menuButton.accessibilityLabel = "删除相机"
-    menuButton.addTarget(self, action: #selector(revealDeleteAction), for: .touchUpInside)
+    menuButton.accessibilityLabel = "相机操作"
+    let infoAction = UIAction(title: "相机信息", image: UIImage(systemName: "info.circle")) { [weak self] _ in
+      self?.infoTapped()
+    }
+    let forgetAction = UIAction(title: "删除配对", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+      self?.deleteTapped()
+    }
+    var menuActions = [infoAction]
+    if showsDisconnectAction {
+      menuActions.append(UIAction(title: NativeHomeCameraCardCopyPolicy.disconnectActionTitle, image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
+        self?.disconnectTapped()
+      })
+    }
+    menuActions.append(forgetAction)
+    menuButton.menu = UIMenu(children: menuActions)
+    menuButton.showsMenuAsPrimaryAction = true
+
+    wiredImportButton.translatesAutoresizingMaskIntoConstraints = false
+    wiredImportButton.configuration = .plain()
+    wiredImportButton.configuration?.cornerStyle = .capsule
+    wiredImportButton.configuration?.image = UIImage(
+      systemName: "cable.connector",
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: 21, weight: .semibold)
+    )
+    wiredImportButton.configuration?.baseForegroundColor = NativeLuxuryTheme.ink
+    wiredImportButton.backgroundColor = NativeLuxuryTheme.mutedFill
+    wiredImportButton.layer.cornerRadius = 26
+    wiredImportButton.layer.borderWidth = 1
+    wiredImportButton.layer.borderColor = NativeLuxuryTheme.hairline.cgColor
+    wiredImportButton.accessibilityLabel = NativeHomeAndroidParityCopy.wiredAccessLabel
+    wiredImportButton.addTarget(self, action: #selector(wiredImportTapped), for: .touchUpInside)
+    wiredImportIndicator.translatesAutoresizingMaskIntoConstraints = false
+    wiredImportIndicator.isUserInteractionEnabled = false
+    wiredImportIndicator.layer.cornerRadius = 5
+    wiredImportIndicator.layer.borderWidth = 1
+    wiredImportIndicator.layer.borderColor = NativeLuxuryTheme.secondaryInk.withAlphaComponent(0.38).cgColor
+    wiredImportButton.addSubview(wiredImportIndicator)
 
     let divider = UIView()
     divider.translatesAutoresizingMaskIntoConstraints = false
     divider.backgroundColor = NativeLuxuryTheme.accent.withAlphaComponent(0.10)
     divider.isHidden = !NativeHomePairedCameraCardLayoutPolicy.showsDecorativeProfileHeader
-
-    let badge = UILabel()
-    badge.translatesAutoresizingMaskIntoConstraints = false
-    badge.text = badgeText(for: record.identity.displayName)
-    badge.textAlignment = .center
-    badge.font = .systemFont(ofSize: 14, weight: .heavy)
-    badge.textColor = NativeLuxuryTheme.ink
-    badge.layer.cornerRadius = 26
-    badge.layer.borderWidth = 1
-    badge.layer.borderColor = NativeLuxuryTheme.hairline.cgColor
-    badge.clipsToBounds = true
-
-    let seriesLabel = UILabel()
-    seriesLabel.translatesAutoresizingMaskIntoConstraints = false
-    seriesLabel.text = "X SERIES"
-    seriesLabel.textAlignment = .center
-    seriesLabel.font = .systemFont(ofSize: 9, weight: .black)
-    seriesLabel.textColor = NativeLuxuryTheme.secondaryInk
-    seriesLabel.backgroundColor = NativeLuxuryTheme.ink.withAlphaComponent(0.055)
-    seriesLabel.layer.cornerRadius = 10
-    seriesLabel.clipsToBounds = true
 
     let nameLabel = UILabel()
     nameLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1027,12 +1047,17 @@ final class NativePairedCameraCard: UIView {
 
     let detailLabel = UILabel()
     detailLabel.translatesAutoresizingMaskIntoConstraints = false
-    detailLabel.text = NativeHomeAndroidParityCopy.savedCameraLabel
+    detailLabel.text = NativeHomeCameraCardCopyPolicy.pairedDetailText(for: presence)
     detailLabel.font = .systemFont(ofSize: 12, weight: .medium)
     detailLabel.textColor = NativeLuxuryTheme.secondaryInk
     detailLabel.numberOfLines = 1
     detailLabel.adjustsFontSizeToFitWidth = true
     detailLabel.minimumScaleFactor = 0.82
+
+    let identityStack = UIStackView(arrangedSubviews: [nameLabel, detailLabel])
+    identityStack.translatesAutoresizingMaskIntoConstraints = false
+    identityStack.axis = .vertical
+    identityStack.spacing = 4
 
     quickDownloadButton.translatesAutoresizingMaskIntoConstraints = false
     quickDownloadButton.configuration = primaryActionConfiguration(
@@ -1105,27 +1130,10 @@ final class NativePairedCameraCard: UIView {
       ? NativeLuxuryTheme.hairline.cgColor
       : UIColor.clear.cgColor
 
-    let statusLabel = UILabel()
-    statusLabel.translatesAutoresizingMaskIntoConstraints = false
-    statusLabel.text = NativeHomeCameraCardCopyPolicy.pairedDetailText(for: presence)
-    statusLabel.font = .systemFont(ofSize: 11, weight: .heavy)
-    statusLabel.textColor = NativeLuxuryTheme.accent
-
     let statusDetail = NativeLuxuryTheme.makeCopyLabel(
       NativeHomeAndroidParityCopy.statusPanelDetail(for: presence)
     )
     statusDetail.font = .systemFont(ofSize: 12, weight: .regular)
-
-    deleteButton.translatesAutoresizingMaskIntoConstraints = false
-    deleteButton.configuration = .filled()
-    deleteButton.configuration?.cornerStyle = .capsule
-    deleteButton.configuration?.baseBackgroundColor = UIColor.systemRed
-    deleteButton.configuration?.baseForegroundColor = .white
-    deleteButton.configuration?.image = UIImage(systemName: "trash", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .bold))
-    deleteButton.accessibilityLabel = "删除已配对相机"
-    deleteButton.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
-    deleteButton.alpha = 0
-    deleteButton.isHidden = true
 
     let quickDownloadColumn = UIStackView(arrangedSubviews: [quickDownloadButton, quickDownloadSettingsButton])
     quickDownloadColumn.translatesAutoresizingMaskIntoConstraints = false
@@ -1147,38 +1155,25 @@ final class NativePairedCameraCard: UIView {
     actionStack.distribution = .fill
     actionStack.spacing = 10
 
-    addSubview(deleteButton)
     addSubview(contentView)
     contentView.addSubview(profileHeader)
+    contentView.addSubview(wiredImportButton)
     profileHeader.addSubview(profileLabel)
-    profileHeader.addSubview(menuButton)
+    if NativeHomePairedCameraCardLayoutPolicy.showsDecorativeProfileHeader {
+      profileHeader.addSubview(menuButton)
+    } else {
+      // The compact card hides the decorative header, so keep the local
+      // pairing removal action reachable from the actual card surface.
+      contentView.addSubview(menuButton)
+    }
     contentView.addSubview(divider)
-    contentView.addSubview(badge)
-    contentView.addSubview(seriesLabel)
-    contentView.addSubview(nameLabel)
-    contentView.addSubview(detailLabel)
+    contentView.addSubview(identityStack)
     contentView.addSubview(statusPanel)
-    statusPanel.addSubview(statusLabel)
     statusPanel.addSubview(statusDetail)
     contentView.addSubview(actionStack)
 
-    let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(revealDeleteAction))
-    swipeLeft.direction = .left
-    contentView.addGestureRecognizer(swipeLeft)
-    let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(hideDeleteAction))
-    swipeRight.direction = .right
-    contentView.addGestureRecognizer(swipeRight)
-    let tap = UITapGestureRecognizer(target: self, action: #selector(contentTapped))
-    tap.cancelsTouchesInView = false
-    contentView.addGestureRecognizer(tap)
-
     NSLayoutConstraint.activate([
       heightAnchor.constraint(greaterThanOrEqualToConstant: NativeHomePairedCameraCardLayoutPolicy.cardMinimumHeight),
-
-      deleteButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-      deleteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-      deleteButton.widthAnchor.constraint(equalToConstant: 58),
-      deleteButton.heightAnchor.constraint(equalToConstant: 46),
 
       contentView.topAnchor.constraint(equalTo: topAnchor),
       contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -1195,50 +1190,42 @@ final class NativePairedCameraCard: UIView {
       profileLabel.leadingAnchor.constraint(equalTo: profileHeader.leadingAnchor, constant: 17),
       profileLabel.centerYAnchor.constraint(equalTo: profileHeader.centerYAnchor),
 
-      menuButton.trailingAnchor.constraint(equalTo: profileHeader.trailingAnchor, constant: -12),
-      menuButton.centerYAnchor.constraint(equalTo: profileHeader.centerYAnchor),
+      menuButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+      menuButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
       menuButton.widthAnchor.constraint(equalToConstant: 38),
       menuButton.heightAnchor.constraint(equalToConstant: 38),
+
+      wiredImportButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
+      wiredImportButton.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 16),
+      wiredImportButton.widthAnchor.constraint(equalToConstant: 52),
+      wiredImportButton.heightAnchor.constraint(equalToConstant: 52),
+
+      wiredImportIndicator.topAnchor.constraint(equalTo: wiredImportButton.topAnchor, constant: 2),
+      wiredImportIndicator.trailingAnchor.constraint(equalTo: wiredImportButton.trailingAnchor, constant: -2),
+      wiredImportIndicator.widthAnchor.constraint(equalToConstant: 10),
+      wiredImportIndicator.heightAnchor.constraint(equalToConstant: 10),
 
       divider.topAnchor.constraint(equalTo: profileHeader.bottomAnchor),
       divider.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
       divider.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
       divider.heightAnchor.constraint(equalToConstant: 1),
 
-      badge.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
-      badge.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 16),
-      badge.widthAnchor.constraint(equalToConstant: 52),
-      badge.heightAnchor.constraint(equalToConstant: 52),
-
-      seriesLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 14),
-      seriesLabel.topAnchor.constraint(equalTo: badge.topAnchor),
-      seriesLabel.heightAnchor.constraint(equalToConstant: 20),
-      seriesLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 68),
-
-      nameLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 14),
-      nameLabel.topAnchor.constraint(equalTo: seriesLabel.bottomAnchor, constant: 6),
-      nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -18),
-
-      detailLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-      detailLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 5),
-      detailLabel.trailingAnchor.constraint(equalTo: nameLabel.trailingAnchor),
+      identityStack.leadingAnchor.constraint(equalTo: wiredImportButton.trailingAnchor, constant: 14),
+      identityStack.trailingAnchor.constraint(equalTo: menuButton.leadingAnchor, constant: -6),
+      identityStack.centerYAnchor.constraint(equalTo: wiredImportButton.centerYAnchor),
 
       statusPanel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 17),
       statusPanel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -17),
       statusPanel.topAnchor.constraint(
-        equalTo: detailLabel.bottomAnchor,
+        equalTo: wiredImportButton.bottomAnchor,
         constant: NativeHomePairedCameraCardLayoutPolicy.statusPanelTopSpacingAfterIdentity
       ),
       statusPanel.bottomAnchor.constraint(equalTo: actionStack.topAnchor, constant: -14),
 
-      statusLabel.leadingAnchor.constraint(equalTo: statusPanel.leadingAnchor, constant: 14),
-      statusLabel.topAnchor.constraint(equalTo: statusPanel.topAnchor, constant: 12),
-      statusLabel.trailingAnchor.constraint(equalTo: statusPanel.trailingAnchor, constant: -14),
-
-      statusDetail.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
-      statusDetail.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
-      statusDetail.trailingAnchor.constraint(equalTo: statusLabel.trailingAnchor),
-      statusDetail.bottomAnchor.constraint(equalTo: statusPanel.bottomAnchor, constant: -12),
+      statusDetail.leadingAnchor.constraint(equalTo: statusPanel.leadingAnchor),
+      statusDetail.topAnchor.constraint(equalTo: statusPanel.topAnchor),
+      statusDetail.trailingAnchor.constraint(equalTo: statusPanel.trailingAnchor),
+      statusDetail.bottomAnchor.constraint(equalTo: statusPanel.bottomAnchor),
 
       actionStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 17),
       actionStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -17),
@@ -1289,35 +1276,19 @@ final class NativePairedCameraCard: UIView {
     onForget()
   }
 
-  @objc private func revealDeleteAction() {
-    guard !isDeleteRevealed else { return }
-    isDeleteRevealed = true
-    deleteButton.isHidden = false
-    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-      self.contentView.transform = CGAffineTransform(translationX: -76, y: 0)
-      self.deleteButton.alpha = 1
-    }
+  @objc private func infoTapped() {
+    onInfo()
   }
 
-  @objc private func hideDeleteAction() {
-    guard isDeleteRevealed else { return }
-    isDeleteRevealed = false
-    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-      self.contentView.transform = .identity
-      self.deleteButton.alpha = 0
-    } completion: { _ in
-      self.deleteButton.isHidden = true
-    }
+  @objc private func wiredImportTapped() {
+    onWiredImport()
   }
 
-  @objc private func contentTapped() {
-    if isDeleteRevealed {
-      hideDeleteAction()
-    }
-  }
-
-  private func badgeText(for deviceName: String) -> String {
-    let upper = deviceName.uppercased()
-    return String(upper.filter { $0.isLetter }.prefix(2))
+  func updateWiredImportAvailability(_ isConnected: Bool) {
+    wiredImportIndicator.backgroundColor = isConnected ? .systemGreen : .white
+    wiredImportButton.accessibilityValue = isConnected ? "已连接" : "未连接"
+    wiredImportButton.accessibilityHint = isConnected
+      ? "打开有线相机照片导入"
+      : NativeWiredImportEntryPolicy.noDeviceMessage
   }
 }

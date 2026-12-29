@@ -113,6 +113,7 @@ enum CameraGalleryFormatIntent: Equatable, Sendable {
   case jpg
   case heif
   case raw
+  case video
 }
 
 enum CameraGallerySortIntent: String, Equatable, Codable, Sendable {
@@ -121,23 +122,55 @@ enum CameraGallerySortIntent: String, Equatable, Codable, Sendable {
   case notDownloaded
 }
 
-enum CameraGalleryDownloadStatusIntent: Equatable, Sendable {
-  case all
-  case notDownloaded
+typealias CameraGalleryDownloadStatusIntent = CameraMediaDownloadScope
+
+/// Folder keys are protocol groups from the current card's descriptor. An empty
+/// ratings set is unrestricted, while [0] explicitly selects unrated images.
+struct GalleryCameraConditions: Hashable, Sendable {
+  var folders: Set<String> = []
+  var ratings: Set<Int> = []
+  var subjects: Set<Int> = []
+
+  static let empty = GalleryCameraConditions()
+  var isEmpty: Bool { self == .empty }
+}
+
+enum GalleryCameraMutation: Equatable, Sendable {
+  case apply(GalleryCameraConditions, CameraMediaFormatSelection)
+  case clear
+  case switchSlot(Int)
+}
+
+struct GalleryCameraMembership: Hashable, Sendable {
+  let formats: Set<CameraMediaFormat>
+  let conditions: GalleryCameraConditions
+
+  init(_ formats: CameraMediaFormatSelection, conditions: GalleryCameraConditions) {
+    self.formats = formats.specificFormats
+    self.conditions = conditions
+  }
 }
 
 struct CameraGalleryFilterIntent: Equatable, Codable, Sendable {
   let rule: CameraMediaFilterRule
   let sort: CameraGallerySortIntent
+  // Never replay card-specific camera conditions from a per-camera preference.
+  private(set) var cameraConditions: GalleryCameraConditions = .empty
+  private enum CodingKeys: String, CodingKey { case rule, sort }
 
   static let all = CameraGalleryFilterIntent(
     rule: .galleryDefault,
     sort: .newest
   )
 
-  init(rule: CameraMediaFilterRule, sort: CameraGallerySortIntent) {
+  init(
+    rule: CameraMediaFilterRule,
+    sort: CameraGallerySortIntent,
+    cameraConditions: GalleryCameraConditions = .empty
+  ) {
     self.rule = rule
     self.sort = sort
+    self.cameraConditions = cameraConditions
   }
 
   init(
@@ -158,11 +191,12 @@ struct CameraGalleryFilterIntent: Equatable, Codable, Sendable {
     case .jpg: formatSelection = .selected([.jpg])
     case .heif: formatSelection = .selected([.heif])
     case .raw: formatSelection = .selected([.raw])
+    case .video: formatSelection = .selected([.video])
     }
     rule = CameraMediaFilterRule(
       formats: formatSelection,
       date: dateSelection,
-      downloadScope: downloadStatus == .notDownloaded ? .notDownloaded : .all
+      downloadScope: downloadStatus
     )
     self.sort = sort
   }
@@ -185,21 +219,28 @@ struct CameraGalleryFilterIntent: Equatable, Codable, Sendable {
       return .heif
     case .selected(let formats) where formats == [.raw]:
       return .raw
+    case .selected(let formats)
+      where CameraMediaFormat.canonicalized(formats) == [.mov, .mp4]:
+      return .video
     case .selected:
       return .all
     }
   }
 
   var downloadStatus: CameraGalleryDownloadStatusIntent {
-    rule.downloadScope == .notDownloaded ? .notDownloaded : .all
+    rule.downloadScope
+  }
+
+  var cameraMembership: GalleryCameraMembership {
+    GalleryCameraMembership(rule.formats, conditions: cameraConditions)
   }
 
   var requiresCameraCatalogTransaction: Bool {
-    CameraFilterEngine.plan(for: rule.formats) != .allCatalog
+    cameraMembership != Self.all.cameraMembership
   }
 
   func hasSameCameraMembership(as other: CameraGalleryFilterIntent) -> Bool {
-    rule.formats == other.rule.formats
+    cameraMembership == other.cameraMembership
   }
 }
 
@@ -261,12 +302,18 @@ struct CameraGalleryPresentation: Equatable, @unchecked Sendable {
   let state: CameraGalleryCatalogState
   let intent: CameraGalleryFilterIntent
   let items: [CameraGalleryCatalogItem]
+  /// The complete camera-side membership for this generation. `items` is the
+  /// current UI projection after date/download filters are applied. Keeping
+  /// both prevents format counts from changing just because the user changed
+  /// a local filter.
+  let membershipItems: [CameraGalleryCatalogItem]
   let entries: [CameraGalleryEntryViewState]
 
   static let unavailable = CameraGalleryPresentation(
     state: .unavailable,
     intent: .all,
     items: [],
+    membershipItems: [],
     entries: []
   )
 
@@ -341,6 +388,7 @@ struct CameraGalleryCatalogSnapshot: Equatable, @unchecked Sendable {
   let dateGroups: [CameraGalleryDateGroup]
   let orderedHandles: [UInt32]
   let items: [CameraGalleryCatalogItem]
+  var verifiedCountWithoutDateIndex: UInt32? = nil
 }
 
 struct CameraGalleryChildIdentity: Equatable, Hashable, Sendable {

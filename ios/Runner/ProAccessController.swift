@@ -278,8 +278,18 @@ final class CamTransferProStore {
 
   @discardableResult
   func restorePurchases() async throws -> Bool {
-    try await AppStore.sync()
-    return await refreshPurchasedEntitlements()
+    CamTransferProStoreDiagnostics.log("sync.begin")
+    _ = await refreshPurchasedEntitlements()
+    do {
+      try await AppStore.sync()
+      CamTransferProStoreDiagnostics.log("sync.succeeded")
+    } catch {
+      CamTransferProStoreDiagnostics.log("sync.failed errors=\(CamTransferProStoreDiagnostics.errorCodes(error))")
+      throw error
+    }
+    let restored = await refreshPurchasedEntitlements()
+    CamTransferProStoreDiagnostics.log("sync.finished restored=\(restored)")
+    return restored
   }
 
   @discardableResult
@@ -291,11 +301,19 @@ final class CamTransferProStore {
       guard let transaction = try? verifiedTransaction(from: verificationResult) else {
         continue
       }
+      var environment = "unavailable"
+      if #available(iOS 16.0, *) { environment = transaction.environment.rawValue }
+      CamTransferProStoreDiagnostics.log(
+        "entitlements.transaction revision=\(revision) product=\(transaction.productID) " +
+        "id=\(transaction.id) originalID=\(transaction.originalID) environment=\(environment) " +
+        "purchased=\(transaction.purchaseDate) revoked=\(String(describing: transaction.revocationDate))"
+      )
       if isActiveProTransaction(transaction) {
         activeIDs.insert(transaction.productID)
       }
     }
     guard revision == refreshRevision else { return access.isPurchased(.wired) || access.isPurchased(.wireless) }
+    CamTransferProStoreDiagnostics.log("entitlements.applied revision=\(revision) products=\(activeIDs.sorted())")
     access.replacePurchasedProducts(activeIDs)
     return !activeIDs.isEmpty
   }

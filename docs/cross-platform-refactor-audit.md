@@ -1,5 +1,12 @@
 # Cross Platform Refactor Audit
 
+> Historical audit notice (2026-07-30): this file records the repository shape
+> at the time of the original cross-platform refactor review. It is not the
+> source of truth for the current iOS Gallery/session architecture. Read
+> `docs/ios-current-execution-logic.md` for the implemented iOS flow and
+> `docs/android-current-execution-logic.md` for the Android flow before using
+> findings below.
+
 > Scope: review the current CameraVendor adaptation logic before refactoring iOS and
 > Android. This document separates confirmed behavior, risks, and the proposed
 > staged refactor so the protocol does not regress while files are split.

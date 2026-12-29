@@ -1,8 +1,90 @@
 import Foundation
 import UIKit
 
+struct GalleryCapabilities: Equatable, Sendable {
+  var folderNames: [String]?
+  var ratingMask: UInt16?
+  var subjectMask: UInt32?
+  var formatMask: UInt16?
+  var propertyDataTypes: [UInt16: UInt16] = [:]
+  var writableProperties: Set<UInt16> = []
+  var slotStatus: UInt8?
+  var hasExternalSearchMode = false
+
+  static let empty = Self()
+
+  var folders: [String] {
+    guard writableProperties.contains(0xD602) else { return [] }
+    return Set((folderNames ?? []).compactMap { name -> String? in
+      let suffix = String(name.suffix(5))
+      return CameraVendorFolderPattern(suffixes: [suffix]) == nil ? nil : suffix
+    }).sorted()
+  }
+
+  var ratings: Set<Int> {
+    guard writableProperties.contains(0xD603), let ratingMask else { return [] }
+    return Set((0...5).filter { ratingMask & (1 << $0) != 0 })
+  }
+
+  var subjects: Set<Int> {
+    guard writableProperties.contains(0xD605), let subjectMask else { return [] }
+    return Set((0...6).map { 1 << $0 }.filter { subjectMask & UInt32($0) != 0 })
+  }
+
+  var hasAdvancedFilters: Bool { !folders.isEmpty || !ratings.isEmpty || !subjects.isEmpty }
+
+  /// A descriptor without a format mask is treated as unknown, so it must not
+  /// hide a format before the camera has finished capability negotiation.
+  func supports(format: CameraMediaFormat) -> Bool {
+    guard let formatMask else { return true }
+    let mask: UInt16
+    switch format {
+    case .jpg: mask = CameraVendorSearchModeAllPayload.jpegObjectFormatMask
+    case .heif: mask = CameraVendorSearchModeAllPayload.heifObjectFormatMask
+    case .raw: mask = CameraVendorSearchModeAllPayload.rawObjectFormatMask
+    case .mov: mask = CameraVendorSearchModeAllPayload.movObjectFormatMask
+    case .mp4: mask = CameraVendorSearchModeAllPayload.mp4ObjectFormatMask
+    case .video:
+      return supports(format: .mov) || supports(format: .mp4)
+    }
+    return formatMask & mask != 0
+  }
+
+  func permits(_ selection: GalleryCameraConditions, formats: CameraMediaFormatSelection) -> Bool {
+    (try? CameraVendorGalleryFilterEncoder.conditions(
+      for: selection, formats: formats, capabilities: self
+    )) != nil
+  }
+
+  var currentSlot: Int? {
+    switch slotStatus {
+    case 1, 3, 5: return 1
+    case 2, 4, 6: return 2
+    default: return nil
+    }
+  }
+
+  /// Physical slot transitions are independent of whether the camera currently
+  /// reports an externally-owned SearchMode. The latter only controls whether
+  /// a slot is safe to switch without first explaining the preserved camera
+  /// scope. UI and Runtime use this list to keep the second slot discoverable.
+  var physicalTargetSlots: [Int] { [1, 2].filter { writeValue(for: $0) != nil } }
+
+  /// Kept for callers that need the old "safe without external scope" signal.
+  /// A non-empty value here means the camera-side scope is already known to be
+  /// ours or default. It is not the list shown to the user.
+  var targetSlots: [Int] { hasExternalSearchMode ? [] : physicalTargetSlots }
+
+  func writeValue(for target: Int) -> UInt8? {
+    CameraVendorSlotPolicy.targetStatus(current: slotStatus, slot: target)
+  }
+}
+
 @MainActor
 protocol CameraSessionRuntimeTransport: AnyObject {
+  var galleryCapabilities: GalleryCapabilities { get }
+  func loadGalleryCapabilities() async throws -> GalleryCapabilities
+  func mutateGallery(_ mutation: GalleryCameraMutation) async throws -> CameraVendorCatalogSnapshot
   func beginDownloadLease()
   func endDownloadLease()
   func fetchThumbnailWithInfo(for handle: Int) async throws -> CameraVendorGalleryThumbnail
@@ -14,18 +96,59 @@ protocol CameraSessionRuntimeTransport: AnyObject {
   func fetchExpandedCameraCatalog() async throws -> CameraVendorCatalogSnapshot
   func fetchCameraCatalog(query: CameraVendorCatalogQuery) async throws -> CameraVendorCatalogSnapshot
   func fetchObjectInfo(for handle: Int) async throws -> CameraVendorCameraObjectInfo
+  /// Publishes a PTP-backed catalog evidence record after a validated base
+  /// catalog response or GalleryReady.
+  func markGalleryEnumerationVerified(snapshotID: UUID, itemCount: Int) async
   func beginVisibleThumbnailBatch(handles: [Int])
   func finishVisibleThumbnailBatch(handles: [Int])
   func startTransfer(handle: UInt32, mode: CameraVendorTransferDownloadMode)
+  func startTransfer(
+    handle: UInt32,
+    mode: CameraVendorTransferDownloadMode,
+    captureHandoff: CameraCaptureDownloadHandoff?
+  )
   func cancelActiveTransfer(reason: String)
   /// Stops callbacks and local commit work for an obsolete wrapper without
   /// sending any command to the shared physical PTP service.
   func retireForSessionSupersession()
   func terminateCameraCommunication(reason: String)
-  func executeCountSweepExperiment() async throws -> CameraVendorCountSweepResult
+}
+
+@MainActor
+protocol CameraCaptureRuntimeControlling: AnyObject {
+  func capture(mode: CameraCaptureMode) async throws -> CameraCaptureCompletion
+}
+
+/// Bridges an existing transport primitive into the single production
+/// operation executor. The closure contains only the wire operation. Session
+/// capability admission and resource serialization stay in
+/// CameraSessionOperationExecutor.
+final class CameraRuntimeClosureOperation<Output: Sendable>: CameraOperationEngine, @unchecked Sendable {
+  let kind: CameraOperationKind
+  let resources: Set<CameraOperationResource>
+  private let handler: (CameraOperationLease) async throws -> Output
+
+  init(
+    kind: CameraOperationKind,
+    resources: Set<CameraOperationResource>,
+    handler: @escaping (CameraOperationLease) async throws -> Output
+  ) {
+    self.kind = kind
+    self.resources = resources
+    self.handler = handler
+  }
+
+  func execute(lease: CameraOperationLease) async throws -> Output {
+    try await handler(lease)
+  }
 }
 
 extension CameraSessionRuntimeTransport {
+  var galleryCapabilities: GalleryCapabilities { .empty }
+  func loadGalleryCapabilities() async throws -> GalleryCapabilities { .empty }
+  func mutateGallery(_ mutation: GalleryCameraMutation) async throws -> CameraVendorCatalogSnapshot {
+    throw CameraVendorGalleryError.unsupported
+  }
   func fetchInitialCameraCatalog(
     query: CameraVendorCatalogQuery?
   ) async throws -> CameraVendorCatalogSnapshot {
@@ -71,20 +194,34 @@ extension CameraSessionRuntimeTransport {
     )
   }
 
-  func executeCountSweepExperiment() async throws -> CameraVendorCountSweepResult {
-    throw NSError(
-      domain: "CameraSessionRuntimeTransport",
-      code: NSURLErrorUnsupportedURL,
-      userInfo: [NSLocalizedDescriptionKey: "当前传输层不支持 count sweep 实验"]
-    )
+  func markGalleryEnumerationVerified(snapshotID _: UUID, itemCount _: Int) async {}
+
+  func startTransfer(
+    handle: UInt32,
+    mode: CameraVendorTransferDownloadMode,
+    captureHandoff _: CameraCaptureDownloadHandoff?
+  ) {
+    startTransfer(handle: handle, mode: mode)
   }
 }
 
 @MainActor
-final class CameraSessionRuntimeDeferredTransport: CameraSessionRuntimeTransport {
+final class CameraSessionRuntimeDeferredTransport: CameraSessionRuntimeTransport, CameraCaptureRuntimeControlling {
   private var transport: CameraSessionRuntimeTransport?
   private var unboundTerminationHandler: ((String) -> Void)?
   private var binding: CameraSessionRuntimeBinding?
+
+  var galleryCapabilities: GalleryCapabilities { transport?.galleryCapabilities ?? .empty }
+
+  func loadGalleryCapabilities() async throws -> GalleryCapabilities {
+    guard let transport else { throw CancellationError() }
+    return try await transport.loadGalleryCapabilities()
+  }
+
+  func mutateGallery(_ mutation: GalleryCameraMutation) async throws -> CameraVendorCatalogSnapshot {
+    guard let transport else { throw CancellationError() }
+    return try await transport.mutateGallery(mutation)
+  }
 
   func attach(_ transport: CameraSessionRuntimeTransport) {
     attach(transport, binding: nil)
@@ -111,6 +248,14 @@ final class CameraSessionRuntimeDeferredTransport: CameraSessionRuntimeTransport
 
   func startTransfer(handle: UInt32, mode: CameraVendorTransferDownloadMode) {
     transport?.startTransfer(handle: handle, mode: mode)
+  }
+
+  func startTransfer(
+    handle: UInt32,
+    mode: CameraVendorTransferDownloadMode,
+    captureHandoff: CameraCaptureDownloadHandoff?
+  ) {
+    transport?.startTransfer(handle: handle, mode: mode, captureHandoff: captureHandoff)
   }
 
   func beginDownloadLease() {
@@ -158,6 +303,11 @@ final class CameraSessionRuntimeDeferredTransport: CameraSessionRuntimeTransport
     return try await transport.fetchObjectInfo(for: handle)
   }
 
+  func markGalleryEnumerationVerified(snapshotID: UUID, itemCount: Int) async {
+    await transport?.markGalleryEnumerationVerified(
+      snapshotID: snapshotID, itemCount: itemCount)
+  }
+
   func fetchPreviewImageWithInfo(for handle: Int) async throws -> CameraVendorGalleryPreview {
     guard let transport else { throw CancellationError() }
     return try await transport.fetchPreviewImageWithInfo(for: handle)
@@ -185,6 +335,13 @@ final class CameraSessionRuntimeDeferredTransport: CameraSessionRuntimeTransport
     } else {
       unboundTerminationHandler?(reason)
     }
+  }
+
+  func capture(mode: CameraCaptureMode) async throws -> CameraCaptureCompletion {
+    guard let transport = transport as? CameraCaptureRuntimeControlling else {
+      throw FujifilmCaptureChannelAdapterError.unavailable
+    }
+    return try await transport.capture(mode: mode)
   }
 
 }
@@ -250,12 +407,17 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
     do {
       let snapshot = try await transport.fetchInitialCameraCatalog()
       try generationFence.checkActive()
-      return CameraGalleryCatalogSnapshot(
+      let catalog = CameraGalleryCatalogSnapshot(
         snapshotID: CameraGallerySnapshotID(),
         dateGroups: snapshot.dateGroups,
         orderedHandles: snapshot.orderedHandles,
-        items: snapshot.items
+        items: snapshot.items,
+        verifiedCountWithoutDateIndex: snapshot.verifiedCountWithoutDateIndex
       )
+      await transport.markGalleryEnumerationVerified(
+        snapshotID: catalog.snapshotID.rawValue,
+        itemCount: catalog.items.count)
+      return catalog
     } catch is CancellationError {
       throw CancellationError()
     } catch let failure as CameraGalleryCatalogTransactionFailure {
@@ -264,7 +426,8 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
       throw CameraGalleryCatalogTransactionFailure(
         primaryMessage: error.localizedDescription,
         restorationMessage: nil,
-        provesTransportLost: false
+        provesTransportLost: CameraVendorCatalogTransportEvidencePolicy.provesTransportLost(error),
+        responseEvidence: CameraGalleryCatalogResponseEvidence(error: error)
       )
     }
   }
@@ -275,12 +438,16 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
     do {
       let snapshot = try await transport.fetchInitialCameraCatalog(query: query)
       try generationFence.checkActive()
-      return CameraGalleryCatalogSnapshot(
+      let catalog = CameraGalleryCatalogSnapshot(
         snapshotID: CameraGallerySnapshotID(),
         dateGroups: snapshot.dateGroups,
         orderedHandles: snapshot.orderedHandles,
         items: formatTaggedItems(snapshot.items, format: format)
       )
+      await transport.markGalleryEnumerationVerified(
+        snapshotID: catalog.snapshotID.rawValue,
+        itemCount: catalog.items.count)
+      return catalog
     } catch is CancellationError {
       throw CancellationError()
     } catch let failure as CameraGalleryCatalogTransactionFailure {
@@ -321,7 +488,7 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
 
   func loadSubtractBaselineCatalog(for format: CameraMediaFormat) async throws -> CameraGalleryCatalogSnapshot {
     try generationFence.checkActive()
-    let query = subtractBaselineCatalogQuery(for: format)
+    let query = cameraCatalogQuery(for: format)
     do {
       let snapshot = try await transport.fetchCameraCatalog(query: query)
       try generationFence.checkActive()
@@ -349,7 +516,8 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
     baseline: CameraGalleryCatalogSnapshot
   ) async throws -> CameraGalleryCatalogSnapshot {
     try generationFence.checkActive()
-    let query = subtractBaselineCatalogQuery(for: format)
+    guard format == .heif else { throw CameraVendorGalleryError.unsupported }
+    let query = cameraCatalogQuery(for: format)
     do {
       // The caller already owns a validated baseline in this catalog resolution.
       // Read only the broad format directory; the direct transaction still
@@ -373,7 +541,7 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
         )
       ) else {
         throw NSError(
-          domain: "CameraVendorPtpSession",
+          domain: "FujifilmPtpWireTransport",
           code: NSURLErrorCannotParseResponse,
           userInfo: [NSLocalizedDescriptionKey: "相机返回的格式目录无法证明 subtract-baseline 成员关系"]
         )
@@ -412,16 +580,20 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
     for format: CameraMediaFormat
   ) async throws -> CameraGalleryCatalogSnapshot {
     try generationFence.checkActive()
-    let query = subtractBaselineCatalogQuery(for: format)
+    let query = cameraCatalogQuery(for: format)
     do {
       let snapshot = try await transport.fetchInitialCameraCatalog(query: query)
       try generationFence.checkActive()
-      return CameraGalleryCatalogSnapshot(
+      let catalog = CameraGalleryCatalogSnapshot(
         snapshotID: CameraGallerySnapshotID(),
         dateGroups: snapshot.dateGroups,
         orderedHandles: snapshot.orderedHandles,
         items: formatTaggedItems(snapshot.items, format: format)
       )
+      await transport.markGalleryEnumerationVerified(
+        snapshotID: catalog.snapshotID.rawValue,
+        itemCount: catalog.items.count)
+      return catalog
     } catch is CancellationError {
       throw CancellationError()
     } catch let failure as CameraGalleryCatalogTransactionFailure {
@@ -454,6 +626,8 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
       hint = .raw
     case .heif:
       hint = .heif
+    case .mov, .mp4, .video:
+      hint = .video
     }
     return items.map { item in
       guard item.formatLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -523,24 +697,40 @@ final class CameraSessionGalleryCatalogRuntimeSource: CameraGalleryCatalogRuntim
         label: "format-heif",
         membershipPolicy: .subtractBaseline
       )
-    }
-  }
-
-  private func subtractBaselineCatalogQuery(for format: CameraMediaFormat) -> CameraVendorCatalogQuery {
-    switch format {
-    case .heif:
+    case .mov:
       return CameraVendorCatalogQuery(
         conditions: [
           .uint16(
             propertyCode: CameraVendorSearchModeAllPayload.objectFormatPropertyCode,
-            value: CameraVendorSearchModeAllPayload.heifObjectFormatMask
+            value: CameraVendorSearchModeAllPayload.movObjectFormatMask
           ),
         ],
-        label: "format-heif",
-        membershipPolicy: .subtractBaseline
+        label: "format-mov",
+        membershipPolicy: .direct
       )
-    case .jpg, .raw:
-      return cameraCatalogQuery(for: format)
+    case .mp4:
+      return CameraVendorCatalogQuery(
+        conditions: [
+          .uint16(
+            propertyCode: CameraVendorSearchModeAllPayload.objectFormatPropertyCode,
+            value: CameraVendorSearchModeAllPayload.mp4ObjectFormatMask
+          ),
+        ],
+        label: "format-mp4",
+        membershipPolicy: .direct
+      )
+    case .video:
+      return CameraVendorCatalogQuery(
+        conditions: [
+          .uint16(
+            propertyCode: CameraVendorSearchModeAllPayload.objectFormatPropertyCode,
+            value: CameraVendorSearchModeAllPayload.movObjectFormatMask |
+              CameraVendorSearchModeAllPayload.mp4ObjectFormatMask
+          ),
+        ],
+        label: "format-video",
+        membershipPolicy: .direct
+      )
     }
   }
 }
@@ -627,10 +817,12 @@ enum CameraVendorOriginalDownloadTimingLogPolicy {
 }
 
 @MainActor
-final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTransport {
-  private let galleryService: CameraVendorGalleryService
+final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTransport, CameraCaptureRuntimeControlling {
+  private let galleryService: CameraGalleryTransport
   private let fujifilmSession: FujifilmCameraSession?
+  private let operationExecutor: CameraSessionOperationExecutor?
   private let fileSaver: CameraSessionRuntimeFileSaving
+  private let localAssetStore: CameraLocalMediaAssetStore?
   private let diagnosticHandler: ((String) -> Void)?
   private var onTransferFinished: ((UInt32) -> Void)?
   private var onTransportFailed: ((Error) -> Void)?
@@ -643,13 +835,17 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
   private var activeTransferTask: Task<Void, Never>?
   private var activeTransferID: UUID?
   private var activeTransferCommitGate: CameraSessionRuntimeTransferCommitGate?
+  private var retired = false
+  /// Batch scheduling only. The session executor grants each command lease.
   private var exclusiveDownloadWindowOwnerID: CameraVendorExclusiveDownloadWindowOwnerID?
   private var didNotifyRuntimeTermination = false
 
   init(
-    galleryService: CameraVendorGalleryService,
+    galleryService: CameraGalleryTransport,
     fujifilmSession: FujifilmCameraSession? = nil,
+    runtimeStateStore: CameraRuntimeStateStore? = nil,
     fileSaver: CameraSessionRuntimeFileSaving,
+    localAssetStore: CameraLocalMediaAssetStore? = nil,
     diagnosticHandler: ((String) -> Void)? = nil,
     onTransferFinished: ((UInt32) -> Void)? = nil,
     onTransportFailed: ((Error) -> Void)? = nil,
@@ -659,13 +855,23 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
   ) {
     self.galleryService = galleryService
     self.fujifilmSession = fujifilmSession
+    if let fujifilmSession, let runtimeStateStore {
+      self.operationExecutor = CameraSessionOperationExecutor(
+        session: fujifilmSession.runtimeIdentity,
+        runtimeStateStore: runtimeStateStore
+      )
+    } else {
+      self.operationExecutor = nil
+    }
     self.fileSaver = fileSaver
+    self.localAssetStore = localAssetStore
     self.diagnosticHandler = diagnosticHandler
     self.onTransferFinished = onTransferFinished
     self.onTransportFailed = onTransportFailed
     self.onFileSaveFailed = onFileSaveFailed
     self.onFileSaved = onFileSaved
     self.onRuntimeTermination = onRuntimeTermination
+
   }
 
   func bind(to runtime: CameraSessionRuntime, binding: CameraSessionRuntimeBinding) {
@@ -680,8 +886,54 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
     )
   }
 
+  func capture(mode: CameraCaptureMode) async throws -> CameraCaptureCompletion {
+    guard !retired, let fujifilmSession, let operationExecutor else {
+      throw FujifilmCaptureChannelAdapterError.unavailable
+    }
+    guard let provider = galleryService as? CameraCaptureTransportProviding else {
+      throw FujifilmCaptureChannelAdapterError.unavailable
+    }
+    let session = fujifilmSession.runtimeIdentity
+    let commandChannel = try provider.makeCaptureCommandChannel(session: session)
+    let receiverFactory = try provider.makeCaptureReceiverFactory(session: session)
+    let engine = CameraRemoteCaptureEngine(
+      session: session,
+      mode: mode,
+      commandChannel: commandChannel,
+      receiverFactory: receiverFactory
+    )
+    let result = try await operationExecutor.start(engine, session: session)
+    guard let handle = result.objectHandle else {
+      throw FujifilmCaptureChannelAdapterError.objectUnresolved
+    }
+    let info = try await fetchObjectInfo(for: Int(handle))
+    guard let reliable = info.reliableDownloadMetadata,
+          UInt32(exactly: reliable.handle) == handle else {
+      throw FujifilmCaptureChannelAdapterError.objectInfoUnavailable
+    }
+    let object = CameraCaptureObjectInfo(
+      handle: handle,
+      storageID: reliable.storageID,
+      formatCode: reliable.formatCode,
+      compressedSize: reliable.compressedSize,
+      filename: reliable.filename,
+      captureDate: reliable.captureDate,
+      orientation: reliable.orientation
+    )
+    return try CameraCaptureCoordinator(session: session, operationID: result.operationID)
+      .complete(result: result, objectInfo: object)
+  }
+
   func startTransfer(handle: UInt32, mode: CameraVendorTransferDownloadMode) {
-    guard activeTransferTask == nil else { return }
+    startTransfer(handle: handle, mode: mode, captureHandoff: nil)
+  }
+
+  func startTransfer(
+    handle: UInt32,
+    mode: CameraVendorTransferDownloadMode,
+    captureHandoff: CameraCaptureDownloadHandoff?
+  ) {
+    guard !retired, activeTransferTask == nil else { return }
     let transferID = UUID()
     let commitGate = CameraSessionRuntimeTransferCommitGate()
     activeTransferID = transferID
@@ -690,7 +942,22 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
       guard let self else { return }
       let totalStartedAt = Date()
       do {
-        let file = try await galleryService.downloadOriginalFile(for: Int(handle), mode: mode)
+        if let captureHandoff {
+          guard captureHandoff.session == fujifilmSession?.runtimeIdentity,
+                captureHandoff.object.handle == handle else {
+            throw CameraOperationLeaseError.sessionMismatch
+          }
+          let fresh = try await fetchObjectInfo(for: Int(handle))
+          guard let reliable = fresh.reliableDownloadMetadata,
+                UInt32(exactly: reliable.handle) == handle,
+                reliable.compressedSize > 0,
+                reliable.filename == captureHandoff.object.filename else {
+            throw CameraCaptureCoordinatorError.missingObjectCandidate
+          }
+        }
+        let file = try await withOperationLease(kind: .download, resources: [.ptpCommand, .ptpData]) {
+          try await self.galleryService.downloadOriginalFile(for: Int(handle), mode: mode)
+        }
         defer {
           try? FileManager.default.removeItem(at: file.fileURL)
         }
@@ -743,6 +1010,14 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
           self.finishCancelledTransfer(handle: handle, transferID: transferID)
           return
         }
+        if let captureHandoff, let localAssetStore {
+          do {
+            _ = try await localAssetStore.commit(downloadedFile: file, handoff: captureHandoff)
+            diagnosticHandler?("[OBS] CAPTURE_DARKROOM_ASSET_COMMITTED handle=0x\(String(format: "%08X", handle))")
+          } catch {
+            diagnosticHandler?("[OBS] CAPTURE_DARKROOM_ASSET_FAILED handle=0x\(String(format: "%08X", handle)) error=\(error.localizedDescription)")
+          }
+        }
         if let timing = file.transferTiming {
           diagnosticHandler?(
             CameraVendorOriginalDownloadTimingLogPolicy.completedMessage(
@@ -768,6 +1043,12 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
           return
         }
         self.clearActiveTransfer(transferID)
+        if let conflict = error as? CameraOperationLeaseError,
+           case .resourceConflict(let resource) = conflict,
+           let runtime = boundRuntime, runtime.acceptsTransportCallback(binding) {
+          runtime.send(.downloadResourceBusy(handle: handle, resource: resource))
+          return
+        }
         if let onTransportFailed {
           onTransportFailed(error)
         } else {
@@ -779,7 +1060,7 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
   }
 
   func beginDownloadLease() {
-    guard exclusiveDownloadWindowOwnerID == nil else { return }
+    guard !retired, exclusiveDownloadWindowOwnerID == nil else { return }
     exclusiveDownloadWindowOwnerID =
       (galleryService as? CameraVendorExclusiveDownloadWindowControlling)?
         .beginExclusiveDownloadWindow()
@@ -793,33 +1074,55 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
   }
 
   func fetchThumbnailWithInfo(for handle: Int) async throws -> CameraVendorGalleryThumbnail {
-    try await galleryService.fetchThumbnailWithInfo(for: handle)
+    try await withOperationLease(resources: [.ptpCommand]) { [self] in
+      try await self.galleryService.fetchThumbnailWithInfo(for: handle)
+    }
   }
 
   func fetchPreviewImage(for handle: Int) async throws -> Data {
-    try await galleryService.fetchPreviewImage(for: handle)
+    try await withOperationLease(resources: [.ptpCommand, .ptpData]) { [self] in
+      try await self.galleryService.fetchPreviewImage(for: handle)
+    }
   }
 
   func fetchInitialCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
-    try await galleryService.fetchInitialCameraCatalog()
+    try await withOperationLease(kind: .galleryBootstrap, resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await self.galleryService.fetchInitialCameraCatalog()
+    }
   }
 
   func fetchInitialCameraCatalog(
     query: CameraVendorCatalogQuery?
   ) async throws -> CameraVendorCatalogSnapshot {
-    try await galleryService.fetchInitialCameraCatalog(query: query)
+    try await withOperationLease(kind: .galleryBootstrap, resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await self.galleryService.fetchInitialCameraCatalog(query: query)
+    }
   }
 
   func fetchExpandedCameraCatalog() async throws -> CameraVendorCatalogSnapshot {
-    try await galleryService.fetchExpandedCameraCatalog()
+    try await withOperationLease(resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await self.galleryService.fetchExpandedCameraCatalog()
+    }
+  }
+
+  var galleryCapabilities: GalleryCapabilities { galleryService.galleryCapabilities }
+
+  func loadGalleryCapabilities() async throws -> GalleryCapabilities {
+    try await withOperationLease(resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await galleryService.loadGalleryCapabilities()
+    }
+  }
+
+  func mutateGallery(_ mutation: GalleryCameraMutation) async throws -> CameraVendorCatalogSnapshot {
+    try await withOperationLease(resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await galleryService.mutateGallery(mutation)
+    }
   }
 
   func fetchCameraCatalog(query: CameraVendorCatalogQuery) async throws -> CameraVendorCatalogSnapshot {
-    try await galleryService.fetchCameraCatalog(query: query)
-  }
-
-  func executeCountSweepExperiment() async throws -> CameraVendorCountSweepResult {
-    try await galleryService.executeCountSweepExperiment()
+    try await withOperationLease(resources: [.ptpCommand, .ptpEvent]) { [self] in
+      try await self.galleryService.fetchCameraCatalog(query: query)
+    }
   }
 
   func fetchObjectInfo(for handle: Int) async throws -> CameraVendorCameraObjectInfo {
@@ -830,11 +1133,25 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
         userInfo: [NSLocalizedDescriptionKey: "当前相机服务不支持读取对象信息"]
       )
     }
-    return try await source.fetchObjectInfo(for: handle)
+    return try await withOperationLease(resources: [.ptpCommand]) {
+      try await source.fetchObjectInfo(for: handle)
+    }
+  }
+
+  func markGalleryEnumerationVerified(snapshotID: UUID, itemCount: Int) async {
+    guard let fujifilmSession, let operationExecutor,
+          fujifilmSession.terminationState == .active else { return }
+    let evidence = CameraStageEvidence(
+      key: "gallery-catalog-snapshot-\(snapshotID.uuidString)-g\(fujifilmSession.runtimeIdentity.generation)",
+      source: .ptpResponse,
+      value: Data("items=\(itemCount)".utf8))
+    try? await operationExecutor.markGalleryEnumerationVerified(evidence: evidence)
   }
 
   func fetchPreviewImageWithInfo(for handle: Int) async throws -> CameraVendorGalleryPreview {
-    try await galleryService.fetchPreviewImageWithInfo(for: handle)
+    try await withOperationLease(resources: [.ptpCommand, .ptpData]) { [self] in
+      try await self.galleryService.fetchPreviewImageWithInfo(for: handle)
+    }
   }
 
   func beginVisibleThumbnailBatch(handles: [Int]) {
@@ -865,10 +1182,16 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
     activeTransferTask = nil
     activeTransferID = nil
     activeTransferCommitGate = nil
+    invalidateOperationExecutor()
   }
 
   func terminateCameraCommunication(reason: String) {
-    cancelActiveTransfer(reason: reason)
+    // Interrupting a socket also prevents the lane finalizer from sending CloseSession.
+    // A drained download (or an idle gallery) has nothing left to interrupt.
+    if activeTransferTask != nil {
+      cancelActiveTransfer(reason: reason)
+    }
+    invalidateOperationExecutor()
     if let fujifilmSession {
       if fujifilmSession.terminate(reason: reason) {
         notifyRuntimeTerminationIfNeeded()
@@ -878,6 +1201,12 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
         .terminateCameraCommunication(reason: reason)
       notifyRuntimeTerminationIfNeeded()
     }
+  }
+
+  private func invalidateOperationExecutor() {
+    retired = true
+    guard let operationExecutor else { return }
+    Task { await operationExecutor.invalidate() }
   }
 
   private func notifyRuntimeTerminationIfNeeded() {
@@ -902,6 +1231,41 @@ final class CameraVendorGallerySessionRuntimeTransport: CameraSessionRuntimeTran
     clearActiveTransfer(transferID)
     guard let runtime = boundRuntime, runtime.acceptsTransportCallback(binding) else { return }
     runtime.send(.transferCancelled(handle: handle))
+  }
+
+  private func withOperationLease<T: Sendable>(
+    kind: CameraOperationKind = .gallery,
+    resources: Set<CameraOperationResource>,
+    operation: @escaping () async throws -> T
+  ) async throws -> T {
+    try Task.checkCancellation()
+    guard !retired else { throw CameraOperationLeaseError.sessionInvalidated }
+    if let operationExecutor, let session = fujifilmSession {
+      guard session.terminationState == .active else { throw CameraOperationLeaseError.sessionInvalidated }
+      let engine = CameraRuntimeClosureOperation(
+        kind: kind,
+        resources: resources,
+        handler: { @MainActor [self] _ in
+          guard !retired, session.terminationState == .active else {
+            throw CameraOperationLeaseError.sessionInvalidated
+          }
+          return try await operation()
+        }
+      )
+      let output = try await operationExecutor.start(engine, session: session.runtimeIdentity)
+      guard !retired, session.terminationState == .active else {
+        throw CameraOperationLeaseError.sessionInvalidated
+      }
+      return output
+    }
+    // A transport without a physical session is only used by isolated unit
+    // tests and non-camera preview harnesses.  Production sessions must have
+    // the unified operation executor above and never fall back to a second
+    // lease implementation.
+    guard fujifilmSession == nil else {
+      throw CameraOperationLeaseError.operationExecutorMissing
+    }
+    return try await operation()
   }
 
   private func generateAndCacheThumbnail(handle: UInt32, fileURL: URL) {

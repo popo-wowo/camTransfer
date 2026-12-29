@@ -11,26 +11,18 @@ enum CameraCatalogQueryProgress: Equatable, Sendable {
 }
 
 actor CameraCatalogQueryEngine {
-  private enum MembershipCacheKey: Hashable {
-    case all
-    case selected(Set<CameraMediaFormat>)
-
-    init(_ selection: CameraMediaFormatSelection) {
-      switch selection {
-      case .all:
-        self = .all
-      case .selected(let formats):
-        self = .selected(formats)
-      }
-    }
-  }
+  // One engine belongs to one immutable directory epoch. The same handle can
+  // describe a different object after a slot or persistent search change.
+  private var activeSearch: GalleryCameraMembership?
+  private var isMutatingCamera = false
+  private var mutationGeneration: UInt64 = 0
 
   nonisolated let sessionEpoch: UUID
 
   private let source: CameraCatalogQuerySource
   private let accessGate: CameraCatalogAccessGate
   private var isInvalidated = false
-  private var membershipItemsByCacheKey: [MembershipCacheKey: [CameraGalleryCatalogItem]] = [:]
+  private var membershipItemsByCacheKey: [GalleryCameraMembership: [CameraGalleryCatalogItem]] = [:]
 
   init(
     source: CameraCatalogQuerySource,
@@ -51,15 +43,42 @@ actor CameraCatalogQueryEngine {
     membershipItemsByCacheKey.removeAll(keepingCapacity: false)
   }
 
+  func setCameraMutationInProgress(_ busy: Bool) {
+    guard busy != isMutatingCamera else { return }
+    mutationGeneration &+= 1
+    isMutatingCamera = busy
+  }
+
+  /// Only called on a new directory epoch with the result of the exclusive
+  /// mutation. A cache miss must never trigger an unfiltered query in this mode.
+  @discardableResult
+  func installPostSwitchSnapshot(
+    _ snapshot: CameraGalleryCatalogSnapshot,
+    intent: CameraGalleryFilterIntent
+  ) -> Bool {
+    guard !isInvalidated, !isMutatingCamera else { return false }
+    let key = intent.cameraMembership
+    activeSearch = key.conditions.isEmpty ? nil : key
+    membershipItemsByCacheKey = [key: snapshot.items]
+    return true
+  }
+
   func resolve(
     rule: CameraMediaFilterRule,
     owner: CameraCatalogAccessOwner,
     downloadedHandles: Set<Int>,
+    cameraConditions: GalleryCameraConditions = .empty,
     usesInitialCatalogStrategy: Bool = false,
     onProgress: (@MainActor @Sendable (CameraCatalogQueryProgress) -> Void)? = nil
   ) async throws -> CameraCatalogResolution {
     try checkActive()
-    let cacheKey = MembershipCacheKey(rule.formats)
+    let generation = mutationGeneration
+    let cacheKey = GalleryCameraMembership(rule.formats, conditions: cameraConditions)
+    if let activeSearch {
+      guard owner == .gallery(sessionEpoch), activeSearch == cacheKey else {
+        throw CancellationError()
+      }
+    }
     if let membershipItems = membershipItemsByCacheKey[cacheKey] {
       return makeResolution(
         membershipItems: membershipItems,
@@ -67,11 +86,15 @@ actor CameraCatalogQueryEngine {
         downloadedHandles: downloadedHandles
       )
     }
+    // Advanced changes are admitted as exclusive session mutations by Runtime.
+    // Only the already installed membership may be projected here.
+    guard cameraConditions.isEmpty else { throw CancellationError() }
     let lease = try await accessGate.acquire(owner: owner)
     do {
-      try checkActive()
+      try checkActive(generation)
       if let membershipItems = membershipItemsByCacheKey[cacheKey] {
         await lease.release()
+        try checkActive(generation)
         return makeResolution(
           membershipItems: membershipItems,
           rule: rule,
@@ -79,6 +102,7 @@ actor CameraCatalogQueryEngine {
         )
       }
       await onProgress?(.queryingCatalog)
+      try checkActive(generation)
       let resolution: CameraCatalogResolution
       switch CameraFilterEngine.plan(for: rule.formats) {
       case .allCatalog:
@@ -87,24 +111,18 @@ actor CameraCatalogQueryEngine {
           downloadedHandles: downloadedHandles,
           usesInitialCatalogStrategy: usesInitialCatalogStrategy
         )
-      case .exactFormats(let formats):
-        resolution = try await resolveExactFormats(
+      case .exactFormats(let formats), .subtractBaseline(let formats):
+        resolution = try await resolveSelectedFormats(
           formats,
           rule: rule,
           downloadedHandles: downloadedHandles,
           usesInitialCatalogStrategy: usesInitialCatalogStrategy
         )
-      case .subtractBaseline(let requestedFormats):
-        resolution = try await resolveSubtractBaseline(
-          requestedFormats: requestedFormats,
-          rule: rule,
-          downloadedHandles: downloadedHandles,
-          usesInitialCatalogStrategy: usesInitialCatalogStrategy
-        )
       }
-      try checkActive()
+      try checkActive(generation)
       membershipItemsByCacheKey[cacheKey] = resolution.membershipSnapshot.items
       await lease.release()
+      try checkActive(generation)
       return resolution
     } catch {
       await lease.release()
@@ -120,26 +138,99 @@ actor CameraCatalogQueryEngine {
     let snapshot = try await usesInitialCatalogStrategy
       ? source.loadInitialExpandedCatalog()
       : source.loadExpandedCatalog()
+    let mergedItems: [CameraGalleryCatalogItem]
+    if usesInitialCatalogStrategy, let count = snapshot.verifiedCountWithoutDateIndex {
+      // This base was verified without a date index. HEIF subtraction requires
+      // an indexed baseline and would repeat the rejected query after a write.
+      // Keep exactly the camera's list, without inferring any extra formats.
+      guard snapshot.dateGroups.isEmpty,
+            Int(count) == snapshot.orderedHandles.count,
+            snapshot.items.map(\.handle) == snapshot.orderedHandles.map(Int.init) else {
+        throw CameraVendorGalleryError.malformedDirectory
+      }
+      mergedItems = snapshot.items
+    } else {
+      mergedItems = try await expandedItems(from: snapshot)
+    }
+    return makeResolution(
+      membershipItems: mergedItems,
+      rule: rule,
+      downloadedHandles: downloadedHandles
+    )
+  }
+
+  /// A slot change already supplied the validated base. Use the same three
+  /// enrichment requests as an ordinary gallery without re-reading that base.
+  func expandPostSwitchBaseline(
+    _ snapshot: CameraGalleryCatalogSnapshot
+  ) async throws -> CameraGalleryCatalogSnapshot {
+    try checkActive()
+    guard activeSearch == nil else { throw CancellationError() }
+    let generation = mutationGeneration
+    let lease = try await accessGate.acquire(owner: .gallery(sessionEpoch))
+    do {
+      try checkActive(generation)
+      let items = try await expandedItems(from: snapshot)
+      await lease.release()
+      try checkActive(generation)
+      return makeSnapshot(items: items)
+    } catch {
+      await lease.release()
+      throw error
+    }
+  }
+
+  private func expandedItems(
+    from snapshot: CameraGalleryCatalogSnapshot
+  ) async throws -> [CameraGalleryCatalogItem] {
     // The first 9053/D620/D621 response is the camera's base directory. Some
     // Fujifilm bodies expose only one object-format family through that
     // default view, even though SearchMode advertises all formats. Resolve
     // the remaining format memberships after the base read and merge by
     // handle so "全部" represents the complete camera directory.
     try checkActive()
-    let heifSnapshot = try await source.loadSubtractBaselineCatalog(for: .heif, baseline: snapshot)
+    var optionalItems = snapshot.items
+    if let heifSnapshot = try await loadOptionalFormatCatalog({
+      try await source.loadSubtractBaselineCatalog(for: .heif, baseline: snapshot)
+    }) {
+      optionalItems.append(contentsOf: heifSnapshot.items)
+    }
     try checkActive()
-    let jpgSnapshot = try await source.loadExactCatalog(for: .jpg)
+    if let jpgSnapshot = try await loadOptionalFormatCatalog({
+      try await source.loadExactCatalog(for: .jpg)
+    }) {
+      optionalItems.append(contentsOf: jpgSnapshot.items)
+    }
     try checkActive()
-    let rawSnapshot = try await source.loadExactCatalog(for: .raw)
+    if let rawSnapshot = try await loadOptionalFormatCatalog({
+      try await source.loadExactCatalog(for: .raw)
+    }) {
+      optionalItems.append(contentsOf: rawSnapshot.items)
+    }
     try checkActive()
-    let mergedItems = globallyNewestFirst(
-      mergeCatalogItems(snapshot.items + heifSnapshot.items + jpgSnapshot.items + rawSnapshot.items)
+    return globallyNewestFirst(
+      // The base directory is authoritative for the first GalleryReady. Video
+      // uses an explicit response-driven query when the user selects it, so a
+      // body without MOV/MP4 support never gets an extra transaction here.
+      mergeCatalogItems(optionalItems)
     )
-    return makeResolution(
-      membershipItems: mergedItems,
-      rule: rule,
-      downloadedHandles: downloadedHandles
-    )
+  }
+
+  /// A format query is an optional enrichment of an already verified base
+  /// directory. Only a complete, typed PTP rejection may be isolated. A
+  /// transport, framing, transaction, timeout, or restoration failure remains
+  /// terminal because there is no evidence that the shared session is usable.
+  private func loadOptionalFormatCatalog(
+    _ operation: () async throws -> CameraGalleryCatalogSnapshot
+  ) async throws -> CameraGalleryCatalogSnapshot? {
+    do {
+      return try await operation()
+    } catch {
+      guard CameraCatalogOptionalFormatPolicy.canIsolate(error) else {
+        throw error
+      }
+      return nil
+    }
   }
 
   private func mergeCatalogItems(
@@ -149,7 +240,7 @@ actor CameraCatalogQueryEngine {
     return items.filter { seen.insert($0.handle).inserted }
   }
 
-  private func resolveExactFormats(
+  private func resolveSelectedFormats(
     _ formats: Set<CameraMediaFormat>,
     rule: CameraMediaFilterRule,
     downloadedHandles: Set<Int>,
@@ -158,68 +249,26 @@ actor CameraCatalogQueryEngine {
     var orderedItems: [CameraGalleryCatalogItem] = []
     var seenHandles: Set<Int> = []
     var isFirstCatalogRequest = usesInitialCatalogStrategy
-    for format in [CameraMediaFormat.jpg, .raw] where formats.contains(format) {
+    // A mixed selection consumes the initial strategy exactly once. Only HEIF
+    // has a verified broad directory. Movies may overlap the base directory.
+    for format in CameraMediaFormat.galleryCases where formats.contains(format) {
       let snapshot: CameraGalleryCatalogSnapshot
-      if isFirstCatalogRequest {
+      switch (format, isFirstCatalogRequest) {
+      case (.heif, true):
+        snapshot = try await source.loadInitialSubtractBaselineCatalog(for: format)
+      case (.heif, false):
+        snapshot = try await source.loadSubtractBaselineCatalog(for: format)
+      case (_, true):
         snapshot = try await source.loadInitialExactCatalog(for: format)
-        isFirstCatalogRequest = false
-      } else {
+      case (_, false):
         snapshot = try await source.loadExactCatalog(for: format)
       }
+      isFirstCatalogRequest = false
       try checkActive()
       for item in snapshot.items where seenHandles.insert(item.handle).inserted {
         orderedItems.append(item)
       }
     }
-    return makeResolution(
-      membershipItems: globallyNewestFirst(orderedItems),
-      rule: rule,
-      downloadedHandles: downloadedHandles
-    )
-  }
-
-  private func resolveSubtractBaseline(
-    requestedFormats: Set<CameraMediaFormat>,
-    rule: CameraMediaFilterRule,
-    downloadedHandles: Set<Int>,
-    usesInitialCatalogStrategy: Bool
-  ) async throws -> CameraCatalogResolution {
-    // For HEIF (and video), the camera supports a fast PTP set-difference query:
-    // (D604=format result) minus (ALL baseline) = format-only handles.
-    // This avoids per-handle ObjectInfo and completes in one PTP round-trip.
-    var orderedItems: [CameraGalleryCatalogItem] = []
-    var seenHandles: Set<Int> = []
-    var isFirstCatalogRequest = usesInitialCatalogStrategy
-
-    // Collect exact-format handles for JPG/RAW if also requested
-    for format in [CameraMediaFormat.jpg, .raw] where requestedFormats.contains(format) {
-      let snapshot: CameraGalleryCatalogSnapshot
-      if isFirstCatalogRequest {
-        snapshot = try await source.loadInitialExactCatalog(for: format)
-        isFirstCatalogRequest = false
-      } else {
-        snapshot = try await source.loadExactCatalog(for: format)
-      }
-      try checkActive()
-      for item in snapshot.items where seenHandles.insert(item.handle).inserted {
-        orderedItems.append(item)
-      }
-    }
-
-    // Collect HEIF handles via subtractBaseline
-    if requestedFormats.contains(.heif) {
-      let snapshot: CameraGalleryCatalogSnapshot
-      if isFirstCatalogRequest {
-        snapshot = try await source.loadInitialSubtractBaselineCatalog(for: .heif)
-      } else {
-        snapshot = try await source.loadSubtractBaselineCatalog(for: .heif)
-      }
-      try checkActive()
-      for item in snapshot.items where seenHandles.insert(item.handle).inserted {
-        orderedItems.append(item)
-      }
-    }
-
     return makeResolution(
       membershipItems: globallyNewestFirst(orderedItems),
       rule: rule,
@@ -307,8 +356,32 @@ actor CameraCatalogQueryEngine {
     )
   }
 
-  private func checkActive() throws {
+  private func checkActive(_ generation: UInt64? = nil) throws {
     try Task.checkCancellation()
-    guard !isInvalidated else { throw CancellationError() }
+    guard !isInvalidated, !isMutatingCamera,
+          generation == nil || generation == mutationGeneration else { throw CancellationError() }
+  }
+}
+
+private enum CameraCatalogOptionalFormatPolicy {
+  // This is the existing, response-backed rejection set used by
+  // FujifilmPtpGalleryProtocolAdapter.optionalGalleryRead. It is deliberately
+  // narrower than every nonzero PTP response code.
+  private static let explicitRejectionResponses: Set<UInt16> = [
+    0x2002, // Store_Not_Available / camera-side media rejection
+    0x2005,
+    0x2009,
+    0x2010,
+    0x2019,
+  ]
+
+  static func canIsolate(_ error: Error) -> Bool {
+    guard let failure = error as? CameraGalleryCatalogTransactionFailure,
+          !failure.provesTransportLost,
+          let response = failure.responseEvidence,
+          response.domain == "FujifilmPtpWireTransport" else {
+      return false
+    }
+    return explicitRejectionResponses.contains(response.responseCode)
   }
 }

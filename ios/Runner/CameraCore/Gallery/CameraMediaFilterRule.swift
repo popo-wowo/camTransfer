@@ -4,6 +4,36 @@ enum CameraMediaFormat: String, Codable, Hashable, CaseIterable, Sendable {
   case jpg
   case raw
   case heif
+  // XApp exposes MOV and MP4 as separate file-type filters. Keep `video` as
+  // a compatibility value for older intents that request their union.
+  case mov
+  case mp4
+  case video
+
+  static let galleryCases: [CameraMediaFormat] = [.jpg, .raw, .heif, .mov, .mp4]
+
+  /// `video` was used by an earlier build as a union filter. Keep decoding it
+  /// for old preferences, but make the canonical selection explicit MOV+MP4 so
+  /// the UI and the camera query never have a third, ambiguous video branch.
+  static func canonicalized(_ formats: Set<CameraMediaFormat>) -> Set<CameraMediaFormat> {
+    guard formats.contains(.video) else { return formats }
+    var result = formats
+    result.remove(.video)
+    result.insert(.mov)
+    result.insert(.mp4)
+    return result
+  }
+
+  var displayTitle: String {
+    switch self {
+    case .jpg: return "JPG"
+    case .raw: return "RAW"
+    case .heif: return "HEIF"
+    case .mov: return "MOV"
+    case .mp4: return "MP4"
+    case .video: return "MOV/MP4"
+    }
+  }
 }
 
 enum CameraMediaFormatSelection: Equatable, Codable, Sendable {
@@ -11,7 +41,8 @@ enum CameraMediaFormatSelection: Equatable, Codable, Sendable {
   case selected(Set<CameraMediaFormat>)
 
   static func normalized(_ formats: Set<CameraMediaFormat>) -> CameraMediaFormatSelection {
-    formats.isEmpty ? .all : .selected(formats)
+    let canonical = CameraMediaFormat.canonicalized(formats)
+    return canonical.isEmpty ? .all : .selected(canonical)
   }
 
   func selectingAll() -> CameraMediaFormatSelection {
@@ -23,7 +54,7 @@ enum CameraMediaFormatSelection: Equatable, Codable, Sendable {
     case .all:
       return []
     case .selected(let formats):
-      return formats
+      return CameraMediaFormat.canonicalized(formats)
     }
   }
 
@@ -69,6 +100,7 @@ enum CameraMediaDateSelection: Equatable, Codable, Sendable {
 enum CameraMediaDownloadScope: String, Codable, Equatable, Sendable {
   case all
   case notDownloaded
+  case downloaded
 }
 
 struct CameraMediaFilterRule: Equatable, Codable, Sendable {

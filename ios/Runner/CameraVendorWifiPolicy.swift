@@ -45,15 +45,16 @@ enum CameraVendorWifiHandoffCompletionPolicy {
     didJoinWifiAutomatically: Bool,
     skippedAutoJoinBecauseManual: Bool,
     manualRecoveryNetworkEvidence: Bool,
-    postJoinCameraPtpReachable: Bool
+    postJoinCameraPtpReachable: Bool,
+    hasUsableWifiIPv4Address: Bool = false
   ) -> Bool {
     if skippedAutoJoinBecauseManual {
-      return manualRecoveryNetworkEvidence && postJoinCameraPtpReachable
+      return manualRecoveryNetworkEvidence && hasUsableWifiIPv4Address
     }
     if didJoinWifiAutomatically {
-      return postJoinConfirmedCameraNetwork && postJoinCameraPtpReachable
+      return postJoinConfirmedCameraNetwork && hasUsableWifiIPv4Address
     }
-    return (hasConfirmedCameraNetwork || postJoinConfirmedCameraNetwork) && postJoinCameraPtpReachable
+    return (hasConfirmedCameraNetwork || postJoinConfirmedCameraNetwork) && hasUsableWifiIPv4Address
   }
 }
 
@@ -69,7 +70,25 @@ enum CameraVendorWifiAssociationReadinessPolicy {
       didJoinWifiAutomatically: didJoinWifiAutomatically,
       hasConfirmedCameraNetwork: false,
       hasManualRecoveryNetworkEvidence: false,
-      currentWifiIP: currentWifiIP
+      currentWifiIP: currentWifiIP,
+      baselineWifiIP: nil,
+      isCameraPtpReachable: false
+    )
+  }
+
+  static func shouldWaitForCameraIPv4Address(
+    didJoinWifiAutomatically: Bool,
+    currentWifiIP: String?,
+    baselineWifiIP: String?,
+    isCameraPtpReachable: Bool
+  ) -> Bool {
+    shouldWaitForCameraIPv4Address(
+      didJoinWifiAutomatically: didJoinWifiAutomatically,
+      hasConfirmedCameraNetwork: false,
+      hasManualRecoveryNetworkEvidence: false,
+      currentWifiIP: currentWifiIP,
+      baselineWifiIP: baselineWifiIP,
+      isCameraPtpReachable: isCameraPtpReachable
     )
   }
 
@@ -77,12 +96,25 @@ enum CameraVendorWifiAssociationReadinessPolicy {
     didJoinWifiAutomatically: Bool,
     hasConfirmedCameraNetwork: Bool,
     hasManualRecoveryNetworkEvidence: Bool,
-    currentWifiIP: String?
+    currentWifiIP: String?,
+    baselineWifiIP: String? = nil,
+    isCameraPtpReachable: Bool = false
   ) -> Bool {
     let hasAssociationEvidence = didJoinWifiAutomatically
       || hasConfirmedCameraNetwork
       || hasManualRecoveryNetworkEvidence
-    return hasAssociationEvidence && !CameraVendorPtpConstants.isCameraWifiIPv4Address(currentWifiIP)
+    // The phone address is assigned by the camera AP and can vary between
+    // cameras and firmware versions. A subnet prefix is not protocol
+    // evidence. Also reject a usable address left over from the previous
+    // network until the PTP endpoint proves the new association is live.
+    guard hasAssociationEvidence else { return false }
+    guard CameraVendorNetworkUtils.isUsableWifiIPv4Address(currentWifiIP) else {
+      return true
+    }
+    if let baselineWifiIP, let currentWifiIP, baselineWifiIP == currentWifiIP {
+      return !isCameraPtpReachable
+    }
+    return false
   }
 }
 
@@ -219,35 +251,72 @@ enum CameraVendorWifiAssociationReadiness {
       return true
     }
 
-    // Wi-Fi interface (en0) already has a camera-subnet IP — the physical
-    // association is done even though iOS captive detection hasn't finished
-    // reporting the SSID through NEHotspotNetwork.fetchCurrent.
-    if let ip = CameraVendorNetworkUtils.wifiIPv4Address(),
-       ip.hasPrefix("192.168.0.") {
-      return true
-    }
-
+    // An IPv4 address alone cannot identify the target camera network. The
+    // handover owner waits for the target SSID and then separately waits for
+    // a usable IPv4 before opening the formal PTP socket.
     return false
   }
 }
 
 enum CameraVendorNetworkUtils {
-  /// Returns the IPv4 address of the WiFi (en0) interface, or nil.
-  static func wifiIPv4Address() -> String? {
+  /// Returns the active Wi-Fi interface name together with its IPv4 address.
+  ///
+  /// iOS does not expose Android's `Network` object to a raw Darwin socket.
+  /// The handover owner therefore records the interface that owns the proved
+  /// Wi-Fi IPv4, and the PTP socket binds to that exact interface before
+  /// connecting.  Cellular `pdp_ip*` and loopback interfaces are excluded.
+  static func wifiInterfaceSnapshot() -> (name: String, ipv4: String)? {
     var ifaddr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
     defer { freeifaddrs(ifaddr) }
+    var fallback: (name: String, ipv4: String)?
     for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
+      guard let addr = ptr.pointee.ifa_addr,
+            addr.pointee.sa_family == UInt8(AF_INET) else { continue }
       let name = String(cString: ptr.pointee.ifa_name)
-      guard name == "en0",
-            ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+      guard name.hasPrefix("en") else { continue }
       var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-      if getnameinfo(ptr.pointee.ifa_addr, socklen_t(MemoryLayout<sockaddr_in>.size),
-                     &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
-        return String(cString: hostname)
-      }
+      guard getnameinfo(
+        addr,
+        socklen_t(MemoryLayout<sockaddr_in>.size),
+        &hostname,
+        socklen_t(hostname.count),
+        nil,
+        0,
+        NI_NUMERICHOST
+      ) == 0 else { continue }
+      let ip = String(cString: hostname)
+      guard isUsableWifiIPv4Address(ip) else { continue }
+      let result = (name: name, ipv4: ip)
+      if name == "en0" { return result }
+      fallback = fallback ?? result
     }
-    return nil
+    return fallback
+  }
+
+  /// Returns the IPv4 address of the WiFi (en0) interface, or nil.
+  static func wifiIPv4Address() -> String? {
+    wifiInterfaceSnapshot()?.ipv4
+  }
+
+  /// A camera AP can assign an address from a different private subnet on
+  /// another model or firmware. Readiness must not encode one subnet prefix.
+  static func isUsableWifiIPv4Address(_ ip: String?) -> Bool {
+    guard let ip, !ip.isEmpty else { return false }
+    var address = in_addr()
+    guard inet_pton(AF_INET, ip, &address) == 1 else { return false }
+    let hostOrder = UInt32(bigEndian: address.s_addr)
+    let first = (hostOrder >> 24) & 0xFF
+    let second = (hostOrder >> 16) & 0xFF
+    let third = (hostOrder >> 8) & 0xFF
+    let fourth = hostOrder & 0xFF
+    if first == 0 || first == 127 || first >= 224 { return false }
+    if first == 169 && second == 254 { return false }
+    if first == 192 && second == 0 && (third == 0 || third == 2) { return false }
+    if first == 198 && second == 51 && third == 100 { return false }
+    if first == 203 && second == 0 && third == 113 { return false }
+    if first == 255 && second == 255 && third == 255 && fourth == 255 { return false }
+    return true
   }
 }
 

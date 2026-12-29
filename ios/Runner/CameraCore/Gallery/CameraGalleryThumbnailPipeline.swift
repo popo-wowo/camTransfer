@@ -18,6 +18,9 @@ actor CameraGalleryThumbnailPipeline {
   private var orderedMembership: [Int] = []
   private var thumbnailTask: Task<Void, Never>?
   private var detailsTask: Task<Void, Never>?
+  // Actor methods can re-enter while a cancelled read is still releasing its
+  // physical batch. Every later suspension must join those same reads.
+  private var finishingReads: [UUID: Task<Void, Never>] = [:]
   private var latestVisibleHandles: [Int] = []
   private var latestViewportSubmissionID: UInt64 = 0
   private var latestViewportRevision: UInt64 = 0
@@ -172,13 +175,11 @@ actor CameraGalleryThumbnailPipeline {
   }
 
   func suspendForCatalogChange() async {
-    guard !isCatalogSuspended else { return }
     isCatalogSuspended = true
     await cancelTasksAndJoin()
   }
 
   func suspendForExternalWork() async {
-    guard !isExternalWorkSuspended else { return }
     isExternalWorkSuspended = true
     await cancelTasksAndJoin()
   }
@@ -199,6 +200,7 @@ actor CameraGalleryThumbnailPipeline {
   }
 
   func waitUntilIdle() async {
+    await joinFinishingReads()
     let thumbnailTask = thumbnailTask
     await thumbnailTask?.value
     let detailsTask = detailsTask
@@ -342,21 +344,32 @@ actor CameraGalleryThumbnailPipeline {
   }
 
   private func cancelTasksAndJoin() async {
-    let thumbnailTask = thumbnailTask
-    let detailsTask = detailsTask
-    self.thumbnailTask = nil
-    self.detailsTask = nil
-    thumbnailTask?.cancel()
-    detailsTask?.cancel()
-    await thumbnailTask?.value
-    await detailsTask?.value
+    if let thumbnailTask {
+      self.thumbnailTask = nil
+      thumbnailTask.cancel()
+      finishingReads[UUID()] = thumbnailTask
+    }
+    await cancelDetailsWorkAndJoin()
+    await joinFinishingReads()
   }
 
   private func cancelDetailsWorkAndJoin() async {
-    let detailsTask = detailsTask
+    // Viewport updates wait for the worker they superseded. Directory
+    // changes additionally join every outstanding read, including this one.
+    guard let detailsTask else { return }
     self.detailsTask = nil
-    detailsTask?.cancel()
-    await detailsTask?.value
+    detailsTask.cancel()
+    let id = UUID()
+    finishingReads[id] = detailsTask
+    await detailsTask.value
+    finishingReads[id] = nil
+  }
+
+  private func joinFinishingReads() async {
+    for (id, task) in finishingReads {
+      await task.value
+      finishingReads[id] = nil
+    }
   }
 
   private func clearSessionState() {

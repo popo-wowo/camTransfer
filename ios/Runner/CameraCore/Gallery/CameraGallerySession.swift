@@ -20,6 +20,8 @@ final class CameraGallerySession {
   private var nextSubmissionRawValue: UInt64 = 0
   private var isInvalidated = false
   private var isCatalogSubmissionPending = false
+  private var isMutatingCamera = false
+  var hasPendingCatalogSubmission: Bool { isCatalogSubmissionPending || presentation.isLoading }
   private var pendingCatalogSubmissionID: CameraGalleryIntentSubmissionID?
   private var presentationObservers: [UUID: (CameraGalleryPresentation) -> Void] = [:]
   private var incrementalObservers: [UUID: (CameraGalleryPresentation, CameraGalleryIncrementalDelta) -> Void] = [:]
@@ -34,6 +36,7 @@ final class CameraGallerySession {
     source: CameraGalleryCatalogRuntimeSource,
     sessionEpoch: UUID,
     queryEngine: CameraCatalogQueryEngine,
+    initialIntent: CameraGalleryFilterIntent? = nil,
     filterStore: CameraGalleryFilterStateStore = CameraGalleryFilterStateStore(),
     downloadedHandles: @escaping () -> Set<Int>,
     previewCache: NativeGalleryHighDefinitionPreviewCache = NativeGalleryHighDefinitionPreviewCache(),
@@ -86,25 +89,56 @@ final class CameraGallerySession {
     self.catalogRuntime = catalogRuntime
     self.hdPreviewPipeline = hdPreviewPipeline
     self.previewCache = previewCache
-    filterIntent = filterStore.load(for: identity)
+    filterIntent = initialIntent ?? filterStore.load(for: identity)
     callbacks.owner = self
   }
 
   func enter() async {
-    guard !isInvalidated else { return }
+    guard !isInvalidated, !isMutatingCamera, filterIntent.cameraConditions.isEmpty,
+          case .unavailable = presentation.state else { return }
     await catalogRuntime.updateDownloadedHandles(downloadedHandles())
     await catalogRuntime.start(initial: filterIntent)
   }
 
+  func prepareForCameraMutation() async {
+    guard !isInvalidated, !isMutatingCamera else { return }
+    isMutatingCamera = true
+    await queryEngine.setCameraMutationInProgress(true)
+    await hdPreviewPipeline.suspend()
+    await catalogRuntime.suspendChildWorkForHighDefinitionPreview()
+    await catalogRuntime.waitUntilIdle()
+  }
+
+  func resumeAfterRejectedCameraMutation() async {
+    guard !isInvalidated, isMutatingCamera else { return }
+    await queryEngine.setCameraMutationInProgress(false)
+    isMutatingCamera = false
+    await catalogRuntime.resumeChildWorkAfterHighDefinitionPreview()
+    await hdPreviewPipeline.resume()
+  }
+
+  func installPostSwitchSnapshot(
+    _ snapshot: CameraGalleryCatalogSnapshot,
+    intent: CameraGalleryFilterIntent
+  ) async {
+    guard !isInvalidated, !isMutatingCamera, case .unavailable = presentation.state else { return }
+    await catalogRuntime.installPostSwitchSnapshot(
+      snapshot,
+      intent: intent,
+      downloadedHandles: downloadedHandles()
+    )
+  }
+
   func submitFilter(_ intent: CameraGalleryFilterIntent) async {
-    guard !isInvalidated else { return }
+    guard !isInvalidated, !isMutatingCamera,
+          (intent.cameraConditions.isEmpty && filterIntent.cameraConditions.isEmpty) ||
+            filterIntent.hasSameCameraMembership(as: intent) else { return }
     isCatalogSubmissionPending = true
-    filterIntent = intent
-    filterStore.save(intent, for: identity)
     nextSubmissionRawValue &+= 1
     let submissionID = CameraGalleryIntentSubmissionID(rawValue: nextSubmissionRawValue)
     pendingCatalogSubmissionID = submissionID
     await hdPreviewPipeline.prepareForCatalogChange()
+    guard !isInvalidated, pendingCatalogSubmissionID == submissionID else { return }
     await catalogRuntime.submit(
       intent,
       submissionID: submissionID,
@@ -121,6 +155,7 @@ final class CameraGallerySession {
     submissionID: UInt64,
     expectedCatalogIdentity: CameraGalleryCatalogIdentity
   ) async {
+    guard !isInvalidated, !isMutatingCamera else { return }
     await catalogRuntime.requestVisibleThumbnails(
       handles: handles,
       submissionID: submissionID,
@@ -161,6 +196,7 @@ final class CameraGallerySession {
     case .thumbnail:
       await hdPreviewPipeline.deactivate(resumeThumbnailPipeline: true)
     case .highDefinition:
+      guard !isInvalidated, !isMutatingCamera else { return }
       guard !isCatalogSubmissionPending else { return }
       guard let catalogIdentity, let snapshot else { return }
       await hdPreviewPipeline.activate(
@@ -179,7 +215,7 @@ final class CameraGallerySession {
     _ snapshot: NativeGalleryHDPreviewSnapshot,
     expectedCatalogIdentity: CameraGalleryCatalogIdentity
   ) async {
-    guard !isCatalogSubmissionPending,
+    guard !isInvalidated, !isMutatingCamera, !isCatalogSubmissionPending,
           catalogIdentity == expectedCatalogIdentity else { return }
     await hdPreviewPipeline.updateSnapshot(
       catalogIdentity: expectedCatalogIdentity,
@@ -215,12 +251,13 @@ final class CameraGallerySession {
   }
 
   func reload() async {
-    guard !isInvalidated else { return }
+    guard !isInvalidated, !isMutatingCamera, filterIntent.cameraConditions.isEmpty else { return }
     isCatalogSubmissionPending = true
     nextSubmissionRawValue &+= 1
     let submissionID = CameraGalleryIntentSubmissionID(rawValue: nextSubmissionRawValue)
     pendingCatalogSubmissionID = submissionID
     await hdPreviewPipeline.prepareForCatalogChange()
+    guard !isInvalidated, pendingCatalogSubmissionID == submissionID else { return }
     await queryEngine.clearMembershipCache()
     await catalogRuntime.reload(filterIntent, submissionID: submissionID)
   }
@@ -273,7 +310,15 @@ final class CameraGallerySession {
     submissionID: CameraGalleryIntentSubmissionID
   ) {
     guard !isInvalidated else { return }
+    if let pendingCatalogSubmissionID, submissionID < pendingCatalogSubmissionID,
+       case .ready = presentation.state { return }
     self.presentation = presentation
+    if case .ready = presentation.state {
+      filterIntent = presentation.intent
+      if pendingCatalogSubmissionID == submissionID, filterIntent.cameraConditions.isEmpty {
+        filterStore.save(filterIntent, for: identity)
+      }
+    }
     if !presentation.isLoading,
        submissionID == pendingCatalogSubmissionID {
       isCatalogSubmissionPending = false
@@ -296,7 +341,10 @@ final class CameraGallerySession {
     _ presentation: CameraGalleryPresentation,
     delta: CameraGalleryIncrementalDelta
   ) {
-    guard !isInvalidated else { return }
+    guard !isInvalidated, !isMutatingCamera, !isCatalogSubmissionPending,
+          case .ready(let generation, let snapshotID) = presentation.state,
+          catalogIdentity?.generation == generation,
+          catalogIdentity?.snapshotID == snapshotID else { return }
     self.presentation = presentation
     incrementalObservers.values.forEach { $0(presentation, delta) }
   }

@@ -76,7 +76,7 @@ final class NativeAutoDownloadSettingsViewController: UIViewController {
       contentStack.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
     ])
 
-    let formatIDs = ["all", "jpg", "raw", "heif"]
+    let formatIDs = ["all", "jpg", "raw", "heif", "video"]
     formatChips.allowsMultipleSelection = true
     formatChips.exclusiveSelectionID = "all"
     formatChips.configure(
@@ -140,12 +140,13 @@ final class NativeAutoDownloadSettingsViewController: UIViewController {
     case .all:
       return ["all"]
     case .selected(let formats):
-      return Set(formats.map(\.rawValue))
+      return Set(CameraMediaFormat.canonicalized(formats).map(\.rawValue))
     }
   }
 
   private func formatTitle(for id: String) -> String {
-    id == "all" ? "全部格式" : id.uppercased()
+    if id == "all" { return "全部格式" }
+    return CameraMediaFormat(rawValue: id)?.displayTitle ?? id.uppercased()
   }
 
   private func updateFormats(_ selectedIDs: Set<String>) {

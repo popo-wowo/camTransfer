@@ -96,7 +96,7 @@ struct CameraVendorOriginalReadImageExecutionResult {
   }
 }
 
-final class CameraVendorOriginalTransferWorker {
+final class FujifilmDownloadTransport {
   private final class ResultBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var result: Result<Value, Error>?
@@ -172,6 +172,8 @@ struct CameraVendorOriginalReadImageExecutor {
     expectedByteCount: UInt64?,
     maximumByteCount: UInt64,
     initialReadSize: UInt32,
+    maximumRequestSize: UInt32? = nil,
+    transferWindow: UInt32? = nil,
     fileHandle: FileHandle,
     withSerializedLease: (_ body: () throws -> CameraVendorOriginalReadImageExecutionResult) throws -> CameraVendorOriginalReadImageExecutionResult
   ) throws -> CameraVendorOriginalReadImageExecutionResult {
@@ -204,9 +206,15 @@ struct CameraVendorOriginalReadImageExecutor {
       while offset < maximumByteCount {
         try cancellationCheck()
         let remaining = maximumByteCount - offset
-        let requestSize = CameraVendorTransferChunkProfile.requestSize(
+        let requestedReadSize = CameraVendorTransferChunkProfile.requestSize(
           remaining: remaining,
           selectedReadSize: state.readSize
+        )
+        let requestSize = CameraVendorDownloadWindowPolicy.requestSize(
+          offset: offset,
+          remaining: remaining,
+          selectedReadSize: maximumRequestSize.map { min(requestedReadSize, $0) } ?? requestedReadSize,
+          transferWindow: transferWindow
         )
         let transactionID = nextTransactionID()
         let chunkStartedAt = Date()
@@ -244,7 +252,7 @@ struct CameraVendorOriginalReadImageExecutor {
 
         guard streamedChunk.responseTransactionID == transactionID else {
           throw NSError(
-            domain: "CameraVendorPtpSession",
+            domain: "FujifilmPtpWireTransport",
             code: 12,
             userInfo: [
               NSLocalizedDescriptionKey: "原图 ReadImage 响应 transaction 不匹配，期望 \(transactionID)，实际 \(streamedChunk.responseTransactionID)"
@@ -291,6 +299,9 @@ struct CameraVendorOriginalReadImageExecutor {
           elapsedMs: chunkElapsedMs,
           state: &state
         )
+        if let maximumRequestSize {
+          state.readSize = min(state.readSize, maximumRequestSize)
+        }
 
         if let expectedByteCount, UInt64(totalBytes) >= expectedByteCount {
           break
@@ -299,7 +310,7 @@ struct CameraVendorOriginalReadImageExecutor {
 
       if let expectedByteCount, UInt64(totalBytes) != expectedByteCount {
         throw NSError(
-          domain: "CameraVendorPtpSession",
+          domain: "FujifilmPtpWireTransport",
           code: 14,
           userInfo: [
             NSLocalizedDescriptionKey: "原图 ReadImage 文件长度不完整，期望 \(expectedByteCount)，实际 \(totalBytes)"
@@ -323,6 +334,18 @@ struct CameraVendorOriginalReadImageExecutor {
 }
 
 enum CameraVendorOriginalReadImageExecutorPolicy {
+  private static let unsupportedPropertyResponseCodes: Set<Int> = [
+    0x2005, // OperationNotSupported
+    0x2006, // ParameterNotSupported
+    0x200A, // DevicePropNotSupported
+  ]
+
+  static func isUnsupportedCompressionCutOffError(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    return nsError.domain == "FujifilmPtpWireTransport" &&
+      unsupportedPropertyResponseCodes.contains(nsError.code)
+  }
+
   static func rawReadSize(from data: Data) -> UInt32? {
     guard data.count >= 4 else { return nil }
     return UInt32(data[0]) |

@@ -2,7 +2,9 @@
 
 ## Status
 
-Approved direction: shared filter projection with independent thumbnail and high-definition content loaders.
+Implemented on `main` by `01860748` and covered by the follow-up contract update
+`d3192aba`. The canonical description of the code as it exists now is
+`docs/ios-current-execution-logic.md`; this file remains the design rationale.
 
 ## Goal
 

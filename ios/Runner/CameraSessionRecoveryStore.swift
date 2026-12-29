@@ -91,6 +91,8 @@ protocol CameraSessionRuntimeRecoveryStoring: AnyObject {
 
 @MainActor
 protocol CameraSessionRuntimeSavedHandleStoring: AnyObject {
+  func requiresLocalHistory(for historyKey: String) -> Bool
+  func markMediaChanged(for historyKey: String)
   func savedHandles(identity: CameraSessionIdentity) -> Set<Int>
   func historyItems(identity: CameraSessionIdentity) -> [CameraVendorGalleryItem]
   func recordSaved(handle: Int, item: CameraVendorGalleryItem?, identity: CameraSessionIdentity)
@@ -98,8 +100,29 @@ protocol CameraSessionRuntimeSavedHandleStoring: AnyObject {
   func clear(identity: CameraSessionIdentity)
 }
 
+extension CameraSessionRuntimeSavedHandleStoring {
+  func requiresLocalHistory(for historyKey: String) -> Bool { false }
+  func markMediaChanged(for historyKey: String) {}
+}
+
 @MainActor
 final class CameraSessionRuntimeSavedHandleStore: CameraSessionRuntimeSavedHandleStoring {
+  // A slot number cannot identify the inserted medium. Keep old records intact,
+  // but never reattach them by numeric handle after a known media change.
+  private let defaults: UserDefaults
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+  }
+
+  func requiresLocalHistory(for historyKey: String) -> Bool {
+    defaults.bool(forKey: "gallery.mediaChanged." + historyKey)
+  }
+
+  func markMediaChanged(for historyKey: String) {
+    defaults.set(true, forKey: "gallery.mediaChanged." + historyKey)
+  }
+
   func savedHandles(identity: CameraSessionIdentity) -> Set<Int> {
     CameraVendorDownloadHistoryStore.savedHandles(for: identity.historyKey)
   }

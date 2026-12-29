@@ -145,7 +145,7 @@ final class CameraVendorSessionRuntimeBackgroundMaintainer: CameraSessionRuntime
   private var bleKeepAliveTask: Task<Void, Never>?
 
   init(
-    galleryService: CameraVendorGalleryService,
+    galleryService: CameraGalleryTransport,
     bluetoothKeepAlive: CameraVendorBleBackgroundKeepAlive,
     backgroundActivitySource: CameraVendorBackgroundActivityObserving?
   ) {

@@ -95,7 +95,15 @@ enum CameraVendorHandshakeIdentityPolicy {
     preferredDeviceName: String?,
     fallbackAppName: String?
   ) -> String {
-    referenceAppStyleGenericIPhoneName()
+    if let preferredDeviceName = preferredDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !preferredDeviceName.isEmpty {
+      return preferredDeviceName
+    }
+    if let fallbackAppName = fallbackAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !fallbackAppName.isEmpty {
+      return fallbackAppName
+    }
+    return referenceAppStyleGenericIPhoneName()
   }
 
   private static func referenceAppStyleGenericIPhoneName() -> String {
@@ -106,14 +114,43 @@ enum CameraVendorHandshakeIdentityPolicy {
   }
 
   static func normalizedStoredConnectedDeviceName(_ storedName: String) -> String {
-    referenceAppStyleGenericIPhoneName()
+    let normalized = storedName.trimmingCharacters(in: .whitespacesAndNewlines)
+    return normalized.isEmpty ? referenceAppStyleGenericIPhoneName() : normalized
   }
 }
 
-enum CameraVendorHandshakeMode {
+enum CameraVendorHandshakeMode: Equatable {
   case undetermined
   case legacy
   case secure
+}
+
+enum CameraVendorHandshakeModeResolver {
+  static func resolve(serviceUUIDs: Set<String>) -> CameraVendorHandshakeMode? {
+    let normalized = Set(serviceUUIDs.map {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    })
+    let hasLegacy = normalized.contains(FujiramaCompatibleServiceUUID.legacyPair)
+    let hasSecure = normalized.contains(FujiramaCompatibleServiceUUID.securePair)
+    switch (hasLegacy, hasSecure) {
+    case (true, false): return .legacy
+    case (false, true): return .secure
+    case (false, false), (true, true): return nil
+    }
+  }
+
+  static func isAmbiguous(serviceUUIDs: Set<String>) -> Bool {
+    let normalized = Set(serviceUUIDs.map {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    })
+    return normalized.contains(FujiramaCompatibleServiceUUID.legacyPair)
+      && normalized.contains(FujiramaCompatibleServiceUUID.securePair)
+  }
+}
+
+private enum FujiramaCompatibleServiceUUID {
+  static let legacyPair = "91F1DE68-DFF6-466E-8B65-FF13B0F16FB8"
+  static let securePair = "123D8F06-62A1-4935-9322-833C531EE225"
 }
 
 enum CameraVendorSecureHandshakePhase {

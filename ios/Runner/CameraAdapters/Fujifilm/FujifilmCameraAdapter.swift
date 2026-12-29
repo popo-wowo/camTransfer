@@ -9,7 +9,12 @@ struct FujifilmCameraAdapter: CameraAdapter {
     legalDisclaimer: "FUJIFILM is a trademark of FUJIFILM Corporation. This app is not affiliated with or endorsed by FUJIFILM Corporation."
   )
 
-  func makeGallerySession() -> CameraGalleryTransportSession {
-    CameraVendorRealtimeGalleryService()
+  @MainActor func makeBleService() -> any CameraBleConnectionService {
+    FujifilmBleTransport()
+  }
+
+  func makeEngines() -> CameraProductionEngines {
+    let owner = FujifilmGalleryEngine()
+    return CameraProductionEngines(gallery: owner, connection: owner, wifi: owner.wifiCoordinator)
   }
 }

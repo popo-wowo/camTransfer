@@ -3,9 +3,32 @@ import Foundation
 struct IOSCameraGalleryDestination {
   let rememberedPeripheralID: UUID
   let summary: CameraVendorConnectionSummary
-  let galleryService: CameraGalleryTransportSession
+  let galleryEngine: CameraGalleryEngine
   let bluetoothKeepAliveService: CameraVendorBleBackgroundKeepAlive
   let fujifilmSession: FujifilmCameraSession
+  let capabilities: CameraCapabilitySnapshot?
+  let runtimeFacts: CameraRuntimeFacts?
+  let runtimeStateStore: CameraRuntimeStateStore?
+
+  init(
+    rememberedPeripheralID: UUID,
+    summary: CameraVendorConnectionSummary,
+    galleryEngine: CameraGalleryEngine,
+    bluetoothKeepAliveService: CameraVendorBleBackgroundKeepAlive,
+    fujifilmSession: FujifilmCameraSession,
+    capabilities: CameraCapabilitySnapshot? = nil,
+    runtimeFacts: CameraRuntimeFacts? = nil,
+    runtimeStateStore: CameraRuntimeStateStore? = nil
+  ) {
+    self.rememberedPeripheralID = rememberedPeripheralID
+    self.summary = summary
+    self.galleryEngine = galleryEngine
+    self.bluetoothKeepAliveService = bluetoothKeepAliveService
+    self.fujifilmSession = fujifilmSession
+    self.capabilities = capabilities
+    self.runtimeFacts = runtimeFacts
+    self.runtimeStateStore = runtimeStateStore
+  }
 }
 
 final class CameraVendorRememberedGalleryAttempt {
@@ -90,13 +113,19 @@ final class CameraVendorRuntimeGallerySessionActivator: CameraSessionRuntimeGall
   ) throws -> CameraSessionRuntimeGalleryPresentationPayload {
     guard let rememberedPeripheralID = session.rememberedPeripheralID,
           let destination = bridge.consumeGalleryDestination(for: rememberedPeripheralID),
-          destination.rememberedPeripheralID == rememberedPeripheralID else {
-      throw IOSCameraConnectFlowRuntimeError.invalidRememberedPairing
+          destination.rememberedPeripheralID == rememberedPeripheralID,
+          destination.fujifilmSession === session.fujifilmSession,
+          destination.fujifilmSession.terminationState == .active,
+          destination.runtimeStateStore != nil else {
+      throw CameraSessionRuntimeGalleryActivationError.mismatchedRememberedCamera
     }
     let transport = CameraVendorGallerySessionRuntimeTransport(
-      galleryService: destination.galleryService,
+      galleryService: destination.galleryEngine,
       fujifilmSession: destination.fujifilmSession,
+      runtimeStateStore: destination.runtimeStateStore,
       fileSaver: CameraSessionRuntimePhotoLibraryFileSaver(),
+      localAssetStore: CameraLocalMediaAssetStore(
+        root: Self.darkroomAssetRoot()),
       diagnosticHandler: { CameraVendorGalleryDiagnostics.log($0) },
       onRuntimeTermination: { [weak bridge] in
         bridge?.finishRuntimeCameraTermination()
@@ -114,12 +143,14 @@ final class CameraVendorRuntimeGallerySessionActivator: CameraSessionRuntimeGall
     )
     transport.bind(to: runtime, binding: binding)
     transport.onThumbnailGenerated = { [weak runtime] handle, image in
-      runtime?.onDownloadThumbnailGenerated?(handle, image)
+      guard let runtime, runtime.acceptsTransportCallback(binding),
+            runtime.presentation.inFlightHandle == handle else { return }
+      runtime.onDownloadThumbnailGenerated?(handle, image)
     }
     deferredTransport.attach(transport, binding: binding)
     deferredBackgroundMaintainer.attach(
       CameraVendorSessionRuntimeBackgroundMaintainer(
-        galleryService: destination.galleryService,
+        galleryService: destination.galleryEngine,
         bluetoothKeepAlive: destination.bluetoothKeepAliveService,
         backgroundActivitySource: destination.bluetoothKeepAliveService as? CameraVendorBackgroundActivityObserving
       ),
@@ -130,19 +161,59 @@ final class CameraVendorRuntimeGallerySessionActivator: CameraSessionRuntimeGall
       summary: destination.summary
     )
   }
+
+  private static func darkroomAssetRoot() -> URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    return base.appendingPathComponent("CamTransfer/DarkroomAssets", isDirectory: true)
+  }
+}
+
+@MainActor
+final class CameraRegistrationAttempt {
+  let peripheralID: UUID
+  private var pending: CheckedContinuation<IOSCameraPairingResult, Error>?
+  private var terminal: Result<IOSCameraPairingResult, Error>?
+
+  init(peripheralID: UUID) { self.peripheralID = peripheralID }
+
+  func confirm(start: () -> Void) async throws -> IOSCameraPairingResult {
+    try Task.checkCancellation()
+    if let terminal { return try terminal.get() }
+    guard pending == nil else {
+      throw IOSCameraConnectionIssue(step: .pairingConfirmation, reason: "正在确认配对")
+    }
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        pending = continuation
+        start()
+      }
+    } onCancel: {
+      Task { @MainActor in self.finish(.failure(CancellationError())) }
+    }
+  }
+
+  func finish(_ result: Result<IOSCameraPairingResult, Error>) {
+    guard terminal == nil else { return }
+    terminal = result
+    let waiter = pending
+    pending = nil
+    waiter?.resume(with: result)
+  }
 }
 
 @MainActor
 final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntimeEnvironment {
-  private let service: CameraVendorBluetoothService
-  private let galleryService: CameraGalleryTransportSession
-  private let galleryRuntimeService: CameraVendorRealtimeGalleryService
-  private lazy var gallerySessionLoader = CameraVendorGalleryMainlineSessionLoader(
-    galleryService: galleryRuntimeService
+  private let service: any CameraBleConnectionService
+  private let galleryEngine: CameraGalleryEngine
+  private let connectionEngine: CameraVendorConnectionSessionEngine
+  private let gallerySessionLoader: CameraVendorGalleryMainlineSessionLoader
+  private lazy var pairingPhaseAdapter = FujifilmPairingEngine(transport: service)
+  private lazy var rememberedPairingEngine = FujifilmRememberedPairingEngine(transport: service)
+  private lazy var activationEngine = FujifilmActivationEngine(transport: service)
+  private lazy var pairingFacade = CameraProductionConnectionFacade(
+    coordinator: CameraConnectionCoordinator(freshPairingEngine: pairingPhaseAdapter)
   )
-  private var pendingPairingConfirmation: CheckedContinuation<IOSCameraPairingResult, Error>?
   private var pendingGalleryConnection: CameraVendorRememberedGalleryAttempt?
-  private var pendingPairingPeripheralID: UUID?
   private var pendingGalleryPeripheralID: UUID?
   private var activeGalleryDestinationByPeripheralID: [UUID: IOSCameraGalleryDestination] = [:]
 
@@ -150,15 +221,16 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
   var onLogAppended: ((String) -> Void)?
 
   init(
-    service: CameraVendorBluetoothService = CameraVendorBluetoothService(),
-    galleryService: CameraGalleryTransportSession = NativeCameraAdapterRegistry.defaultAdapter.makeGallerySession()
+    service: (any CameraBleConnectionService)? = nil,
+    engines: CameraProductionEngines = NativeCameraAdapterRegistry.defaultAdapter.makeEngines()
   ) {
-    guard let galleryRuntimeService = galleryService as? CameraVendorRealtimeGalleryService else {
-      fatalError("CameraVendorConnectFlowBridge requires CameraVendorRealtimeGalleryService")
-    }
-    self.service = service
-    self.galleryService = galleryService
-    self.galleryRuntimeService = galleryRuntimeService
+    self.service = service ?? NativeCameraAdapterRegistry.defaultAdapter.makeBleService()
+    self.galleryEngine = engines.gallery
+    self.connectionEngine = engines.connection
+    self.gallerySessionLoader = CameraVendorGalleryMainlineSessionLoader(
+      connectionEngine: engines.connection,
+      wifiEngine: engines.wifi
+    )
     super.init()
     self.service.delegate = self
   }
@@ -190,7 +262,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
       rememberedCameras: serviceRememberedCameras(),
       status: latestStatus,
       isBusy: latestIsBusy,
-      requiresSystemBluetoothPairingCleanup: service.requiresSystemBluetoothPairingCleanup
+      requiresSystemBluetoothPairingCleanup: service.requiresSystemBluetoothPairingCleanup(for: nil)
     )
   }
 
@@ -201,7 +273,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
   }
 
   func publishSystemBluetoothCleanupBlockIfNeeded() -> Bool {
-    let blocked = service.publishSystemBluetoothCleanupBlockIfNeeded()
+    let blocked = service.publishSystemBluetoothCleanupBlockIfNeeded(peripheralID: nil)
     publishSnapshot()
     return blocked
   }
@@ -243,7 +315,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
   }
 
   func cancelPairingProbeAndWait(reason: String) async -> Bool {
-    await service.cancelPairingProbeAndWait(reason: reason)
+    await service.cancelPairingProbeAndWait(reason: reason, timeoutSeconds: 2)
   }
 
   func consumeGalleryDestination(for peripheralID: UUID) -> IOSCameraGalleryDestination? {
@@ -255,11 +327,8 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     discoveredCamera: IOSCameraDiscoveredCamera?,
     rememberedRecord: IOSCameraRememberedCameraRecord?
   ) async -> IOSCameraRegistrationIssue {
-    if service.requiresSystemBluetoothPairingCleanup {
-      let blockedAddress = rememberedRecord?.identity.bleEndpoint.address
-        ?? rememberedRecord?.identity.bleEndpoint.identifier
-        ?? discoveredCamera?.id.uuidString.uppercased()
-        ?? "UNKNOWN"
+    if service.requiresSystemBluetoothPairingCleanup(for: rememberedRecord?.peripheralID ?? discoveredCamera?.id) {
+      let blockedAddress = service.systemBluetoothCleanupPeripheralID?.uuidString.uppercased() ?? "UNKNOWN"
       return .needsSystemBondCleanup(address: blockedAddress)
     }
 
@@ -267,26 +336,24 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     case .freshPairing, .pairingConfirmation:
       return .pass
     case .rememberedGallery:
-      guard let rememberedRecord else {
-        return .pass
-      }
-      guard rememberedRecord.wifiCredential != nil else {
-        return .needsRePairing(cameraID: rememberedRecord.identity.cameraID)
-      }
+      // The BLE mainline refreshes official credentials. A partial local record
+      // does not establish that the Bluetooth bond has been removed.
       return .pass
     }
   }
 
   func startPairing(camera: IOSCameraDiscoveredCamera) async throws {
-    pendingPairingPeripheralID = camera.id
-    service.startFreshPairingConnection(cameraID: camera.id)
+    try Task.checkCancellation()
+    await pairingFacade.cancelPairing()
+    try await pairingFacade.beginPairing(cameraID: camera.id)
   }
 
   func confirmPairing() async throws -> IOSCameraPairingResult {
-    try await withCheckedThrowingContinuation { continuation in
-      pendingPairingConfirmation = continuation
-      service.confirmPendingPairing()
+    let result = try await pairingFacade.confirmPairing()
+    guard let record = result.pairingRecord else {
+      throw IOSCameraConnectFlowRuntimeError.invalidRememberedPairing
     }
+    return IOSCameraPairingResult(record: record)
   }
 
   func enterRememberedGallery(record: IOSCameraRememberedCameraRecord) async throws -> IOSCameraConnectionContext {
@@ -310,7 +377,7 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
     publishStep: @escaping (IOSCameraConnectionStep) -> Void
   ) async throws -> IOSCameraGallerySession {
     guard let rememberedPeripheralID = context.rememberedPeripheralID else {
-      throw IOSCameraConnectFlowRuntimeError.invalidRememberedPairing
+      throw IOSCameraConnectFlowRuntimeError.missingRememberedCamera
     }
     let galleryLoadResult = try await gallerySessionLoader.loadGallerySession(
       context: context,
@@ -322,22 +389,40 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
           activationResolver: activationResolver
         )
       },
+      performTransferActivation: { [weak self] session in
+        guard let self else { throw CancellationError() }
+        guard UUID(uuidString: session.id) != nil else {
+          throw CameraStageFailure(
+            stage: .wifiActivation,
+            code: "ble-binding-missing",
+            retryOwner: .wifiHandover,
+            session: session
+          )
+        }
+        // BLE activation is owned by FujifilmActivationEngine. The bridge
+        // only forwards the already verified runtime session and never calls
+        // CoreBluetooth activation primitives directly.
+        return try await self.activationEngine.activate(session: session)
+      },
       compatibilityLabReset: { [weak self] _ in
         guard let self else { return .failed }
-        guard await self.galleryRuntimeService.terminateCameraCommunicationAndWait(
-          reason: "compatibility-lab-full-connection-reset"
+        guard await self.connectionEngine.terminateCameraCommunicationAndWait(
+          reason: "compatibility-lab-full-connection-reset",
+          timeoutSeconds: 3
         ) == .succeeded else { return .failed }
-        return await self.service.resetWirelessCameraFlowAndWait()
+        return await self.service.resetWirelessCameraFlowAndWait(timeoutSeconds: 3)
       }
     )
     let summary = galleryLoadResult.connectionSummary
-    let gallerySessionPreparedSummary = galleryService.gallerySessionPreparedConnectionSummary(
+    let activePeripheralID = summary.runtimeFacts
+      .flatMap { UUID(uuidString: $0.session.id) } ?? rememberedPeripheralID
+    let gallerySessionPreparedSummary = galleryEngine.gallerySessionPreparedConnectionSummary(
       from: summary,
       confirmedSteps: galleryLoadResult.confirmedSteps
     )
     let session = IOSCameraGallerySession(
       cameraID: context.cameraID,
-      rememberedPeripheralID: rememberedPeripheralID,
+      rememberedPeripheralID: activePeripheralID,
       ptpSessionID: galleryLoadResult.ptpSessionID,
       presentation: IOSCameraGalleryPresentation(
         deviceName: gallerySessionPreparedSummary.deviceName,
@@ -345,14 +430,18 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
         connectedDeviceName: gallerySessionPreparedSummary.connectedDeviceName,
         preferCompressedDownloads: gallerySessionPreparedSummary.preferCompressedDownloads
       ),
-      fujifilmSession: galleryLoadResult.fujifilmSession
+      fujifilmSession: galleryLoadResult.fujifilmSession,
+      capabilities: galleryLoadResult.capabilities
     )
-    activeGalleryDestinationByPeripheralID[rememberedPeripheralID] = IOSCameraGalleryDestination(
-      rememberedPeripheralID: rememberedPeripheralID,
+    activeGalleryDestinationByPeripheralID[activePeripheralID] = IOSCameraGalleryDestination(
+      rememberedPeripheralID: activePeripheralID,
       summary: gallerySessionPreparedSummary,
-      galleryService: galleryService,
+      galleryEngine: galleryEngine,
       bluetoothKeepAliveService: service,
-      fujifilmSession: galleryLoadResult.fujifilmSession
+      fujifilmSession: galleryLoadResult.fujifilmSession,
+      capabilities: galleryLoadResult.capabilities,
+      runtimeFacts: galleryLoadResult.runtimeFacts,
+      runtimeStateStore: galleryLoadResult.runtimeStateStore
     )
     return session
   }
@@ -372,55 +461,53 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
         pendingGalleryPeripheralID = nil
       }
     }
-    return try await attempt.wait { [weak self] fail in
-      guard let self else { return false }
-      return self.service.startRememberedCameraConnection(
-        peripheralID: peripheralID,
-        activationResolver: activationResolver,
-        onRememberedGalleryFailure: fail
-      )
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await attempt.wait { [weak self] fail in
+        guard let self else { return false }
+        return self.rememberedPairingEngine.beginRememberedConnection(
+          peripheralID: peripheralID,
+          activationResolver: activationResolver,
+          onBleReady: { [weak attempt] summary in attempt?.succeed(summary) },
+          onFailure: fail
+        )
+      }
+    } onCancel: {
+      attempt.fail(CancellationError())
     }
   }
 
   func cancelActiveFlow() {
-    if let pendingPairingConfirmation {
-      self.pendingPairingConfirmation = nil
-      pendingPairingConfirmation.resume(throwing: CancellationError())
-    }
     if let pendingGalleryConnection {
       self.pendingGalleryConnection = nil
       pendingGalleryConnection.fail(CancellationError())
     }
-    pendingPairingPeripheralID = nil
+    Task { await pairingFacade.cancelPairing() }
     pendingGalleryPeripheralID = nil
-    service.resetWirelessCameraFlow()
+    service.resetWirelessCameraFlow(force: true)
     publishSnapshot()
   }
 
   func disconnectActiveCameraSession(reason: String) {
-    if let pendingPairingConfirmation {
-      self.pendingPairingConfirmation = nil
-      pendingPairingConfirmation.resume(throwing: CancellationError())
-    }
     if let pendingGalleryConnection {
       self.pendingGalleryConnection = nil
       pendingGalleryConnection.fail(CancellationError())
     }
-    pendingPairingPeripheralID = nil
+    Task { await pairingFacade.cancelPairing() }
     pendingGalleryPeripheralID = nil
     activeGalleryDestinationByPeripheralID.removeAll()
-    galleryRuntimeService.terminateCameraCommunication(reason: reason)
-    service.resetWirelessCameraFlow()
+    connectionEngine.performPhysicalSessionTermination(reason: reason)
+    service.resetWirelessCameraFlow(force: true)
     publishSnapshot()
   }
 
   /// Runtime has already terminated the PTP session.  This performs only the
   /// paired BLE/connect-flow cleanup so Home never bypasses runtime ownership.
   func finishRuntimeCameraTermination() {
-    pendingPairingPeripheralID = nil
+    Task { await pairingFacade.cancelPairing() }
     pendingGalleryPeripheralID = nil
     activeGalleryDestinationByPeripheralID.removeAll()
-    service.resetWirelessCameraFlow()
+    service.resetWirelessCameraFlow(force: true)
     publishSnapshot()
   }
 
@@ -472,17 +559,25 @@ final class CameraVendorConnectFlowBridge: NSObject, IOSCameraConnectFlowRuntime
       ),
       wifiCredential: wifiCredential,
       connectedDeviceName: record.connectedDeviceName,
+      firmwareVersion: record.firmwareVersion,
       systemBluetoothPairingValidatedAt: record.systemBluetoothPairingValidatedAt
     )
   }
 
 }
 
-extension CameraVendorConnectFlowBridge: CameraSessionRuntimeConnectionControlling {}
+extension CameraVendorConnectFlowBridge: CameraSessionRuntimeConnectionControlling, CameraVitalReading {
+  func readVitalStatistics(for record: IOSCameraRememberedCameraRecord) async throws -> CameraVitalStatistics {
+    guard pendingGalleryConnection == nil, activeGalleryDestinationByPeripheralID.isEmpty else {
+      throw CameraVitalError.busy
+    }
+    return try await service.readVitalStatistics(for: record)
+  }
+}
 
-extension CameraVendorConnectFlowBridge: CameraVendorBluetoothServiceDelegate {
-  nonisolated func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+extension CameraVendorConnectFlowBridge: FujifilmBleTransportDelegate {
+  nonisolated func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didUpdateStatus status: String,
     isBusy: Bool
   ) {
@@ -496,8 +591,8 @@ extension CameraVendorConnectFlowBridge: CameraVendorBluetoothServiceDelegate {
     }
   }
 
-  nonisolated func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+  nonisolated func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didUpdateDiscoveredCameras cameras: [CameraVendorDiscoveredCamera]
   ) {
     DispatchQueue.main.async { [weak self] in
@@ -509,8 +604,8 @@ extension CameraVendorConnectFlowBridge: CameraVendorBluetoothServiceDelegate {
     }
   }
 
-  nonisolated func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
+  nonisolated func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
     didAppendLog message: String
   ) {
     DispatchQueue.main.async { [weak self] in
@@ -521,62 +616,45 @@ extension CameraVendorConnectFlowBridge: CameraVendorBluetoothServiceDelegate {
     }
   }
 
-  nonisolated func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
-    didCompletePairing summary: CameraVendorConnectionSummary
+  nonisolated func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
+    didFailPairing issue: IOSCameraConnectionIssue
   ) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      MainActor.assumeIsolated {
-        let rememberedRecords = self.service.rememberedCameraRecords
-        guard let continuation = self.pendingPairingConfirmation,
-              let pendingPairingPeripheralID = self.pendingPairingPeripheralID,
-              let record = rememberedRecords.first(where: { $0.peripheralID == pendingPairingPeripheralID }) else {
-          return
-        }
-        self.pendingPairingConfirmation = nil
-        self.pendingPairingPeripheralID = nil
-        let coreRecord = self.makeCoreRememberedCameraRecord(from: record)
-        guard let wifiCredential = coreRecord.wifiCredential else {
-          continuation.resume(throwing: IOSCameraConnectFlowRuntimeError.invalidRememberedPairing)
-          return
-        }
-        continuation.resume(
-          returning: IOSCameraPairingResult(
-            record: IOSCameraPairingRecord(
-              identity: coreRecord.identity,
-              wifiCredential: wifiCredential
-            )
-          )
-        )
-        _ = summary
-        self.publishSnapshot()
-      }
+    // CoreBluetooth delivers on the main queue. Bind the event before yielding.
+    MainActor.assumeIsolated {
+      guard self.service === service else { return }
+      pairingPhaseAdapter.finish(.failure(issue))
+      publishSnapshot()
     }
   }
 
-  nonisolated func cameraVendorBluetoothService(
-    _ service: CameraVendorBluetoothService,
-    didCompleteHandshake summary: CameraVendorConnectionSummary
+  nonisolated func fujifilmBleTransport(
+    _ service: any CameraBleConnectionService,
+    didCompletePairing summary: CameraVendorConnectionSummary
   ) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      MainActor.assumeIsolated {
-        let rememberedRecords = self.service.rememberedCameraRecords
-        guard let attempt = self.pendingGalleryConnection,
-              let pendingGalleryPeripheralID = self.pendingGalleryPeripheralID,
-              let record = rememberedRecords.first(where: { $0.peripheralID == pendingGalleryPeripheralID }) else {
-          return
-        }
-        self.pendingGalleryConnection = nil
-        self.pendingGalleryPeripheralID = nil
-        guard self.makeCoreRememberedCameraRecord(from: record).wifiCredential != nil else {
-          attempt.fail(IOSCameraConnectFlowRuntimeError.invalidRememberedPairing)
-          return
-        }
-        attempt.succeed(summary)
-        self.publishSnapshot()
+    MainActor.assumeIsolated {
+      guard self.service === service, let pendingPairingPeripheralID = pairingPhaseAdapter.peripheralID else { return }
+      if let physical = summary.runtimeFacts?.session,
+         UUID(uuidString: physical.id) != pendingPairingPeripheralID { return }
+      let rememberedRecords = service.rememberedCameraRecords
+      guard let record = rememberedRecords.first(where: { $0.peripheralID == pendingPairingPeripheralID }),
+            CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
+              record: record, summary: summary, peripheralID: pendingPairingPeripheralID
+            ) else {
+        pairingPhaseAdapter.finish(.failure(IOSCameraConnectFlowRuntimeError.invalidRememberedPairing))
+        return
       }
+      let coreRecord = makeCoreRememberedCameraRecord(from: record)
+      guard let wifiCredential = coreRecord.wifiCredential else {
+        pairingPhaseAdapter.finish(.failure(IOSCameraConnectFlowRuntimeError.invalidRememberedPairing))
+        return
+      }
+      pairingPhaseAdapter.finish(.success(IOSCameraPairingResult(record: IOSCameraPairingRecord(
+        identity: coreRecord.identity, wifiCredential: wifiCredential
+      ))))
+      publishSnapshot()
     }
   }
+
+
 }

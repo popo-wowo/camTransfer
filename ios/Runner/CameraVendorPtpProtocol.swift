@@ -43,7 +43,7 @@ enum CameraVendorPtpResponsePolicy {
   ) throws {
     guard response == expected else {
       throw NSError(
-        domain: "CameraVendorPtpSession",
+        domain: "FujifilmPtpWireTransport",
         code: 15,
         userInfo: [
           NSLocalizedDescriptionKey:
@@ -73,7 +73,7 @@ enum CameraVendorPtpResponsePolicy {
         userInfo["transactionID"] = NSNumber(value: transactionID)
       }
       throw NSError(
-        domain: "CameraVendorPtpSession",
+        domain: "FujifilmPtpWireTransport",
         code: Int(responseCode),
         userInfo: userInfo
       )
@@ -202,7 +202,7 @@ enum CameraVendorPtpConstants {
     var words = initGuidBaseWords
     var ipWord: UInt32 = 0
     if let ip = clientIP,
-       isCameraWifiIPv4Address(ip) {
+       CameraVendorNetworkUtils.isUsableWifiIPv4Address(ip) {
       var addr = in_addr()
       if inet_pton(AF_INET, ip, &addr) == 1 {
         ipWord = UInt32(bigEndian: addr.s_addr)
@@ -212,9 +212,6 @@ enum CameraVendorPtpConstants {
     return words
   }
 
-  static func isCameraWifiIPv4Address(_ ip: String?) -> Bool {
-    ip?.hasPrefix("192.168.0.") == true
-  }
 }
 
 
@@ -402,39 +399,79 @@ enum CameraVendorPtpPacketBuilder {
 }
 
 
+/// Reads only within one PTP record. Data slices may have non-zero startIndex.
+struct CameraVendorRecordReader {
+  private var bytes: Data
+
+  init(_ bytes: Data) {
+    self.bytes = bytes
+  }
+
+  var remaining: Int { bytes.count }
+
+  mutating func take(_ length: Int) -> Data? {
+    guard length >= 0, length <= remaining else { return nil }
+    let result = bytes.prefix(length)
+    bytes = bytes.dropFirst(length)
+    return result
+  }
+
+  mutating func byte() -> UInt8? {
+    guard let value = bytes.first else { return nil }
+    bytes = bytes.dropFirst()
+    return value
+  }
+
+  mutating func word() -> UInt16? {
+    guard let low = byte(), let high = byte() else { return nil }
+    return UInt16(low) | (UInt16(high) << 8)
+  }
+
+  mutating func dword() -> UInt32? {
+    guard let low = word(), let high = word() else { return nil }
+    return UInt32(low) | (UInt32(high) << 16)
+  }
+
+  mutating func record() -> Self? {
+    guard let length = dword(), length >= 4, let body = take(Int(length) - 4) else { return nil }
+    return Self(body)
+  }
+
+  mutating func string() -> String? {
+    guard let units = byte() else { return nil }
+    guard units > 0 else { return "" }
+    guard let body = take((Int(units) - 1) * 2), word() == 0,
+          let value = String(data: body, encoding: .utf16LittleEndian),
+          !value.utf16.contains(0) else { return nil }
+    return value
+  }
+}
+
 enum CameraVendorPtpDataParser {
   static func uint32Array(from data: Data) -> [UInt32] {
-    guard data.count >= 4 else { return [] }
-    let count = Int(uint32(from: data, offset: 0))
-    var values: [UInt32] = []
-    for index in 0..<count {
-      let offset = 4 + (index * 4)
-      guard offset + 4 <= data.count else { break }
-      values.append(uint32(from: data, offset: offset))
-    }
-    return values
+    completeUInt32Array(from: data) ?? []
+  }
+
+  static func completeUInt32Array(from data: Data) -> [UInt32]? {
+    guard data.count >= 4 else { return nil }
+    let start = data.startIndex
+    let count = Int(uint32(from: data, offset: start))
+    guard count <= (data.count - 4) / 4 else { return nil }
+    return (0..<count).map { uint32(from: data, offset: start + 4 + ($0 * 4)) }
   }
 
   static func specifiedObjectDateGroups(from data: Data) -> [CameraVendorSpecifiedObjectDateGroup] {
-    guard data.count >= 4 else { return [] }
-    let count = Int(uint32(from: data, offset: 0))
-    var offset = 4
+    completeSpecifiedObjectDateGroups(from: data) ?? []
+  }
+
+  static func completeSpecifiedObjectDateGroups(from data: Data) -> [CameraVendorSpecifiedObjectDateGroup]? {
+    var reader = CameraVendorRecordReader(data)
+    guard let count = reader.dword(), Int(count) <= reader.remaining / 9 else { return nil }
     var groups: [CameraVendorSpecifiedObjectDateGroup] = []
     for _ in 0..<count {
-      guard offset + 4 <= data.count else { break }
-      let entryLength = Int(uint32(from: data, offset: offset))
-      guard entryLength >= 8 else { break }
-      let entryEnd = offset + entryLength
-      guard entryEnd <= data.count else { break }
-      let dateOffset = offset + 4
-      let dateText = ptpString(from: data, offset: dateOffset)
-      let objectCountOffset = dateOffset + ptpStringByteLength(from: data, offset: dateOffset)
-      guard objectCountOffset + 4 <= entryEnd else { break }
-      groups.append(CameraVendorSpecifiedObjectDateGroup(
-        dateText: dateText,
-        objectCount: uint32(from: data, offset: objectCountOffset)
-      ))
-      offset = entryEnd
+      guard var record = reader.record(), let date = record.string(),
+            let objects = record.dword() else { return nil }
+      groups.append(CameraVendorSpecifiedObjectDateGroup(dateText: date, objectCount: objects))
     }
     return groups
   }
@@ -481,6 +518,21 @@ enum CameraVendorPtpDataParser {
       captureDate: captureDate,
       orientation: cameraVendorOrientation(in: data, offset: orientationOffset)
     )
+  }
+
+  // D212 consists of a little-endian event count followed by (code, value)
+  // records. Only a complete, aligned event can influence a directory read.
+  static func galleryObjectCountEvent(in data: Data) -> UInt32? {
+    guard data.count >= 2 else { return nil }
+    let count = Int(uint16(from: data, offset: data.startIndex))
+    guard count <= (data.count - 2) / 6 else { return nil }
+    for index in (0..<count).reversed() {
+      let offset = data.startIndex + 2 + index * 6
+      if UInt32(uint16(from: data, offset: offset)) == CameraVendorDevicePropCode.referenceAppGalleryReadyMarker {
+        return uint32(from: data, offset: offset + 2)
+      }
+    }
+    return nil
   }
 
   static func cameraVendorGalleryContextValue(for code: UInt32, in data: Data) -> UInt32? {

@@ -166,7 +166,8 @@ enum NativeGalleryHDDownloadRequestPolicy {
       guard let requestHandle = UInt32(exactly: item.handle) else { continue }
       result.append(CameraSessionQueuedDownload(
         handle: requestHandle,
-        mode: isRaw(item) || !preferCompressedDisplay ? .original : .compressed
+        mode: isRaw(item) || CameraVendorGalleryDownloadPolicy.mediaType(for: item) == .video ||
+          !preferCompressedDisplay ? .original : .compressed
       ))
     }
     for handle in rawHandles where seen.insert(handle).inserted {

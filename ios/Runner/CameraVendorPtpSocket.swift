@@ -123,6 +123,89 @@ enum CameraVendorDebugPtpTcpNoDelayPolicy {
   }
 }
 
+/// The iOS equivalent of XApp's Android `Network.getSocketFactory()` boundary.
+///
+/// A normal Darwin socket is selected by the system route table.  That is not
+/// enough evidence for a camera AP because the phone can still have a cellular
+/// or another Wi-Fi route at the same time.  When the handover phase supplies
+/// the concrete Wi-Fi interface, bind the socket before `connect()` with
+/// `IP_BOUND_IF`, then verify the kernel kept the requested binding and that
+/// the connected socket owns the IPv4 address proved during handover.
+enum CameraVendorPtpSocketNetworkBinding {
+  static func normalizedInterfaceName(_ name: String?) -> String? {
+    guard let name else { return nil }
+    let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return value.isEmpty ? nil : value
+  }
+
+  static func interfaceIndex(named name: String?) throws -> UInt32? {
+    guard let name = normalizedInterfaceName(name) else { return nil }
+    let index = if_nametoindex(name)
+    guard index != 0 else {
+      throw NSError(
+        domain: "CameraVendorPtpSocket",
+        code: 11,
+        userInfo: [NSLocalizedDescriptionKey: "Wi-Fi 接口不存在: (name)"]
+      )
+    }
+    return index
+  }
+
+  @discardableResult
+  static func bind(socket: Int32, interfaceName: String?) throws -> UInt32? {
+    guard let index = try interfaceIndex(named: interfaceName) else { return nil }
+    var requested = index
+    let length = socklen_t(MemoryLayout<UInt32>.size)
+    guard setsockopt(socket, IPPROTO_IP, IP_BOUND_IF, &requested, length) == 0 else {
+      let err = String(cString: strerror(errno))
+      throw NSError(
+        domain: "CameraVendorPtpSocket",
+        code: 11,
+        userInfo: [NSLocalizedDescriptionKey: "绑定 Wi-Fi 接口失败: (err)"]
+      )
+    }
+
+    var applied: UInt32 = 0
+    var appliedLength = length
+    guard getsockopt(socket, IPPROTO_IP, IP_BOUND_IF, &applied, &appliedLength) == 0,
+          applied == requested else {
+      throw NSError(
+        domain: "CameraVendorPtpSocket",
+        code: 11,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "绑定 Wi-Fi 接口校验失败: requested=\(requested) applied=\(applied)"
+        ]
+      )
+    }
+    return applied
+  }
+
+  static func localIPv4(on descriptor: Int32) -> String? {
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let result = withUnsafeMutablePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketPointer in
+        getsockname(descriptor, socketPointer, &length)
+      }
+    }
+    guard result == 0 else { return nil }
+    var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    let hostResult = withUnsafePointer(to: &address.sin_addr) { pointer in
+      inet_ntop(AF_INET, pointer, &host, socklen_t(host.count))
+    }
+    return hostResult == nil ? nil : String(cString: host)
+  }
+
+  static func matchesExpectedLocalIPv4(actual: String?, expected: String?) -> Bool {
+    guard let expected = expected?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !expected.isEmpty else {
+      return true
+    }
+    return actual == expected
+  }
+}
+
 typealias CameraVendorPtpReceiveFunction = (
   Int32,
   UnsafeMutableRawPointer?,
@@ -176,9 +259,15 @@ final class CameraVendorPtpSocket {
     diagnosticHandler: ((String) -> Void)? = nil,
     networkServiceProfile: CameraVendorPtpNetworkServiceProfile = .current,
     socketBufferProfile: CameraVendorPtpSocketBufferProfile = .kernelAutotuning,
-    tcpNoDelayPolicy: CameraVendorPtpTcpNoDelayPolicy = .enabled
+    tcpNoDelayPolicy: CameraVendorPtpTcpNoDelayPolicy = .enabled,
+    boundInterfaceName: String? = nil,
+    expectedLocalIPv4: String? = nil
   ) throws {
-    CameraVendorFileLogger.log("CameraVendorPtpSocket.connect 开始: \(host):\(port) bufferProfile=\(socketBufferProfile) tcpNoDelay=\(tcpNoDelayPolicy)")
+    CameraVendorFileLogger.log(
+      "CameraVendorPtpSocket.connect 开始: \(host):\(port) " +
+      "bufferProfile=\(socketBufferProfile) tcpNoDelay=\(tcpNoDelayPolicy) " +
+      "boundInterface=\(boundInterfaceName ?? "none") expectedLocalIPv4=\(expectedLocalIPv4 ?? "none")"
+    )
     diagnosticHandler?("PTP socket 连接 \(host):\(port)")
 
     let sock = socket(AF_INET, SOCK_STREAM, 0)
@@ -228,6 +317,17 @@ final class CameraVendorPtpSocket {
 
     do {
       try applyNetworkServiceProfile(networkServiceProfile, to: sock)
+      let boundInterfaceIndex = try CameraVendorPtpSocketNetworkBinding.bind(
+        socket: sock,
+        interfaceName: boundInterfaceName
+      )
+      if let boundInterfaceIndex {
+        CameraVendorFileLogger.log(
+          "[OBS] PTP_NETWORK_BIND interface=\(boundInterfaceName ?? "unknown") index=\(boundInterfaceIndex) verified=true"
+        )
+      } else {
+        CameraVendorFileLogger.log("[OBS] PTP_NETWORK_BIND interface=none verified=false")
+      }
     } catch {
       Darwin.close(sock)
       throw error
@@ -295,6 +395,25 @@ final class CameraVendorPtpSocket {
       throw NSError(domain: "CameraVendorPtpSocket", code: 2, userInfo: [NSLocalizedDescriptionKey: "连接相机失败: \(err)"])
     }
 
+    let actualLocalIPv4 = CameraVendorPtpSocketNetworkBinding.localIPv4(on: sock)
+    guard CameraVendorPtpSocketNetworkBinding.matchesExpectedLocalIPv4(
+      actual: actualLocalIPv4,
+      expected: expectedLocalIPv4
+    ) else {
+      Darwin.close(sock)
+      CameraVendorFileLogger.log(
+        "PTP_NETWORK_BIND_LOCAL_MISMATCH expected=\(expectedLocalIPv4 ?? "none") actual=\(actualLocalIPv4 ?? "nil")"
+      )
+      throw NSError(
+        domain: "CameraVendorPtpSocket",
+        code: 11,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "PTP socket 本地地址与 Wi-Fi handover 证据不一致: expected=\(expectedLocalIPv4 ?? "none") actual=\(actualLocalIPv4 ?? "nil")"
+        ]
+      )
+    }
+
     // Restore blocking mode for read/write
     guard fcntl(sock, F_SETFL, flags & ~O_NONBLOCK) == 0 else {
       let err = String(cString: strerror(errno))
@@ -316,8 +435,33 @@ final class CameraVendorPtpSocket {
       _ = Darwin.shutdown(previousDescriptor, SHUT_RDWR)
       Darwin.close(previousDescriptor)
     }
+    diagnosticHandler?(
+      "[OBS] PTP_SOCKET_CONNECTED local=\(endpointDescription(sock, peer: false)) " +
+      "remote=\(endpointDescription(sock, peer: true)) " +
+      "networkInterface=\(boundInterfaceName ?? "none") " +
+      "localIPv4Evidence=\(actualLocalIPv4 ?? "nil")"
+    )
     CameraVendorFileLogger.log("CameraVendorPtpSocket: 连接成功 \(host):\(port) fd=\(sock)")
     diagnosticHandler?("PTP socket 已连接 \(host):\(port)")
+  }
+
+  private func endpointDescription(_ descriptor: Int32, peer: Bool) -> String {
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let result = withUnsafeMutablePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketPointer in
+        peer
+          ? getpeername(descriptor, socketPointer, &length)
+          : getsockname(descriptor, socketPointer, &length)
+      }
+    }
+    guard result == 0 else { return "unknown" }
+    var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    let hostResult = withUnsafePointer(to: &address.sin_addr) { pointer in
+      inet_ntop(AF_INET, pointer, &host, socklen_t(host.count))
+    }
+    guard hostResult != nil else { return "unknown" }
+    return "\(String(cString: host)):\(Int(UInt16(bigEndian: address.sin_port)))"
   }
 
   private func applyNetworkServiceProfile(

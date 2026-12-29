@@ -102,7 +102,8 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   private let summary: CameraVendorConnectionSummary
   private let rememberedPeripheralID: UUID?
   private let runtime: CameraSessionRuntime
-  private let hdPreviewCache: NativeGalleryHighDefinitionPreviewCache?
+  private var renderedCatalogIdentity: CameraGalleryCatalogIdentity?
+  private var hdPreviewCache: NativeGalleryHighDefinitionPreviewCache?
   private var galleryRenderState = NativeGalleryRenderState(
     presentation: .unavailable
   )
@@ -125,7 +126,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   private var galleryPreviewObserverID: UUID?
   private var previousIdleTimerDisabled: Bool?
   private var wifiPromptOverlay: NativeWifiPromptOverlay?
-  private var selectAllButtonItem: UIBarButtonItem?
   private var isShowingExitConfirmation = false
   private var isExitingAfterConfirmation = false
   private var previousInteractivePopGestureEnabled: Bool?
@@ -357,6 +357,20 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   private let formatChips = NativeChipBarControl()
   private let downloadScopeChips = NativeChipBarControl()
   private let sortChips = NativeChipBarControl()
+  private let gallerySlotButton: UIButton = {
+    let button = UIButton(type: .system)
+    button.translatesAutoresizingMaskIntoConstraints = false
+    var configuration = UIButton.Configuration.plain()
+    configuration.image = UIImage(systemName: "sdcard")
+    configuration.imagePlacement = .leading
+    configuration.imagePadding = 6
+    configuration.baseForegroundColor = NativeLuxuryTheme.ink
+    configuration.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+    button.configuration = configuration
+    button.contentHorizontalAlignment = .leading
+    button.isHidden = true
+    return button
+  }()
   private let filterHeaderView: UIView = {
     let view = UIView()
     view.translatesAutoresizingMaskIntoConstraints = false
@@ -469,16 +483,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     return button
   }()
 
-  private let reservedReceiveProbeButton: UIButton = {
-    let button = UIButton(type: .system)
-    button.translatesAutoresizingMaskIntoConstraints = false
-    button.setTitle("HEIF Count Sweep", for: .normal)
-    NativeLuxuryTheme.styleSecondaryButton(button)
-    NativeLuxuryTheme.setIcon("sparkle.magnifyingglass", on: button)
-    button.isHidden = true
-    return button
-  }()
-
   private let toastLabel: UILabel = {
     let label = UILabel()
     label.translatesAutoresizingMaskIntoConstraints = false
@@ -582,7 +586,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     self.summary = summary
     self.rememberedPeripheralID = rememberedPeripheralID
     self.runtime = runtime
-    self.hdPreviewCache = runtime.galleryPreviewCache
     self.currentPreferCompressedDownloads = summary.preferCompressedDownloads
     super.init(nibName: nil, bundle: nil)
   }
@@ -591,14 +594,8 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     currentPreferCompressedDownloads ? .compressed : .original
   }
 
-  private var selectionProjectionState: CameraVendorGalleryState {
-    var state = CameraVendorGalleryState(items: catalogPresentation.items)
-    state.setSelection(handles: selectedHandles)
-    return state
-  }
-
-  private var hasVerifiedConnectionHandoff: Bool {
-    !summary.wifiConfigurations.isEmpty
+  private func selectableHandles(in items: [CameraVendorGalleryItem]) -> Set<Int> {
+    NativeGalleryDownloadSelectionPolicy.selectableHandles(in: items, state: runtime.downloadState(for:))
   }
 
   var activeRememberedPeripheralID: UUID? {
@@ -650,6 +647,9 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
         self.collectionView.reloadData()
         self.refreshGalleryEmptyState()
       }
+      if self.isFilterPanelExpanded {
+        self.refreshFormatFilterItems()
+      }
       // Decode new thumbnail data to UIImage cache for changed handles
       var rehydrateRequests: [(handle: Int, data: Data)] = []
       for handle in handles {
@@ -669,20 +669,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
         self.scheduleVisibleThumbnailRefresh(after: 0.25)
       }
     }
-    galleryPreviewObserverID = runtime.observeGalleryPreview { [weak self] publication in
-      guard let self else { return }
-      switch publication {
-      case .state(let catalogIdentity, let state):
-        guard catalogIdentity == self.runtime.galleryCatalogIdentity else { return }
-        self.applyHDPreviewState(state)
-      case .preview(let mediaIdentity, let state):
-        guard mediaIdentity.catalog == self.runtime.galleryCatalogIdentity else { return }
-        self.applyHDPreviewState(state)
-      }
-    }
-    hdCacheEvictionObserverID = hdPreviewCache?.observeEvictions { [weak self] handle in
-      self?.removeDecodedHDPreview(for: handle)
-    }
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(appDidBecomeActive),
@@ -697,8 +683,29 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     )
   }
 
+  private func bindGalleryPreview() {
+    if let galleryPreviewObserverID { runtime.removeObserver(galleryPreviewObserverID) }
+    if let hdCacheEvictionObserverID { hdPreviewCache?.removeEvictionObserver(hdCacheEvictionObserverID) }
+    hdPreviewCache = runtime.galleryPreviewCache
+    galleryPreviewObserverID = runtime.observeGalleryPreview { [weak self] publication in
+      guard let self else { return }
+      switch publication {
+      case .state(let catalogIdentity, let state):
+        guard catalogIdentity == self.runtime.galleryCatalogIdentity else { return }
+        self.applyHDPreviewState(state)
+      case .preview(let mediaIdentity, let state):
+        guard mediaIdentity.catalog == self.runtime.galleryCatalogIdentity else { return }
+        self.applyHDPreviewState(state)
+      }
+    }
+    hdCacheEvictionObserverID = hdPreviewCache?.observeEvictions { [weak self] handle in
+      self?.removeDecodedHDPreview(for: handle)
+    }
+  }
+
   deinit {
     NotificationCenter.default.removeObserver(self)
+    capabilityLoadTask?.cancel()
     let observerID = runtimePresentationObserverID
     let incrementalObserverID = incrementalCatalogObserverID
     let previewObserverID = galleryPreviewObserverID
@@ -774,7 +781,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     navigationItem.hidesBackButton = true
     copyLabel.text = "准备加载图库"
     titleLabel.isHidden = true
-    self.selectAllButtonItem = nil
 
     let headerBar = UIView()
     headerBar.translatesAutoresizingMaskIntoConstraints = false
@@ -804,10 +810,13 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       .init(id: "jpg", title: "JPG"),
       .init(id: "raw", title: "RAW"),
       .init(id: "heif", title: "HEIF"),
+      .init(id: "mov", title: "MOV"),
+      .init(id: "mp4", title: "MP4"),
     ], selectedIDs: ["all"])
     downloadScopeChips.configure(items: [
       .init(id: "all", title: "全部下载状态"),
       .init(id: "notDownloaded", title: "未下载"),
+      .init(id: "downloaded", title: "已下载"),
     ], selectedID: "all")
     sortChips.configure(items: [
       .init(id: "newest", title: NativeGalleryChromeCopy.sortOptionTitles[0]),
@@ -823,6 +832,12 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     filterContentStack.addArrangedSubview(formatChips)
     filterContentStack.addArrangedSubview(downloadScopeChips)
     filterContentStack.addArrangedSubview(sortChips)
+    gallerySlotButton.addTarget(self, action: #selector(gallerySlotButtonTapped), for: .touchUpInside)
+    filterContentStack.addArrangedSubview(gallerySlotButton)
+    advancedFilterButton.tintColor = NativeLuxuryTheme.ink
+    advancedFilterButton.contentHorizontalAlignment = .leading
+    advancedFilterButton.addTarget(self, action: #selector(presentAdvancedFilter), for: .touchUpInside)
+    filterContentStack.addArrangedSubview(advancedFilterButton)
 
     view.addSubview(galleryToolRow)
     view.addSubview(filterContentStack)
@@ -840,7 +855,6 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     galleryBackButton.addTarget(self, action: #selector(exitGalleryTapped), for: .touchUpInside)
     galleryFilterButton.addTarget(self, action: #selector(toggleFilterPanel), for: .touchUpInside)
     configureGalleryToolsMenu()
-    reservedReceiveProbeButton.addTarget(self, action: #selector(reservedReceiveProbeTapped), for: .touchUpInside)
     bottomSelectAllButton.addTarget(self, action: #selector(selectAllTapped), for: .touchUpInside)
     bottomCompressionSwitch.addTarget(self, action: #selector(bottomTransferSizeChanged), for: .valueChanged)
     bottomCompressionSwitch.accessibilityLabel = "下载尺寸"
@@ -1271,7 +1285,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     }
     let selectedFormats = Set(formatChips.selectedIDs.compactMap(CameraMediaFormat.init(rawValue:)))
     filterState.formats = CameraMediaFormatSelection.normalized(selectedFormats)
-    filterState.downloadScope = downloadScopeChips.selectedID == "notDownloaded" ? .notDownloaded : .all
+    filterState.downloadScope = downloadScopeChips.selectedID.flatMap(CameraMediaDownloadScope.init(rawValue:)) ?? .all
 
     appendDiagnostic(
       "[OBS] GALLERY_FILTER_UI_APPLIED " +
@@ -1294,7 +1308,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   }
 
   private func configureGalleryToolsMenu() {
-    galleryToolsButton.menu = UIMenu(children: [
+    var actions: [UIMenuElement] = [
       UIAction(title: "现场分享", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
         self?.localProofingTapped()
       },
@@ -1304,7 +1318,223 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       UIAction(title: "下载中心", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
         self?.showDownloadListForCurrentTasks()
       },
-    ])
+    ]
+    configureCameraActions(&actions)
+    galleryToolsButton.menu = UIMenu(children: actions)
+  }
+
+  private var isChangingGallery = false
+  private var capabilityLoadTask: Task<Void, Never>?
+  private let advancedFilterButton = UIButton(type: .system)
+
+  private func refreshGallerySlotControl() {
+    let capabilities = runtime.galleryCapabilities
+    guard let current = capabilities.currentSlot else {
+      gallerySlotButton.isHidden = true
+      gallerySlotButton.menu = nil
+      return
+    }
+    gallerySlotButton.isHidden = false
+    // Keep the second physical slot discoverable even when the camera reports
+    // an external SearchMode. In that state the confirmation copy explains
+    // that the camera-owned scope is preserved while rebuilding the new card.
+    let targets = capabilities.physicalTargetSlots
+    let title = targets.isEmpty
+      ? "存储卡 \(current)"
+      : "存储卡 \(current) · 切换到 \(targets.map(String.init).joined(separator: " / "))"
+    gallerySlotButton.configuration?.attributedTitle = AttributedString(title, attributes: AttributeContainer([
+      .font: UIFont.systemFont(ofSize: 14, weight: .semibold),
+      .foregroundColor: NativeLuxuryTheme.ink,
+    ]))
+    gallerySlotButton.isEnabled = !targets.isEmpty && !isChangingGallery
+    gallerySlotButton.menu = targets.isEmpty ? nil : UIMenu(children: targets.map { target in
+      UIAction(title: "切换到卡槽 \(target)", image: UIImage(systemName: "arrow.right.circle")) { [weak self] _ in
+        self?.confirmSlotChange(to: target)
+      }
+    })
+  }
+
+  @objc private func gallerySlotButtonTapped() {
+    guard let target = runtime.galleryCapabilities.physicalTargetSlots.first else {
+      showToast("当前相机没有可切换的卡槽")
+      return
+    }
+    confirmSlotChange(to: target)
+  }
+
+  private func loadGalleryCapabilitiesIfNeeded() {
+    refreshGallerySlotControl()
+    guard runtime.canRequestGalleryCapabilities, capabilityLoadTask == nil else { return }
+    capabilityLoadTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.capabilityLoadTask = nil }
+      do {
+        _ = try await self.runtime.loadGalleryCapabilities()
+        self.refreshGallerySlotControl()
+        self.configureGalleryToolsMenu()
+        self.refreshFormatFilterItems()
+      } catch {
+        self.refreshGallerySlotControl()
+      }
+    }
+  }
+
+  private func configureCameraActions(_ actions: inout [UIMenuElement]) {
+    // Capture and Live View have no verified production capability snapshot in
+    // the gallery controller yet. Keep the boundary visible without exposing
+    // a command or opening an unverified channel.
+    let unavailableCapture = UIAction(
+      title: "远程拍摄（能力未验证）",
+      image: UIImage(systemName: "camera.badge.questionmark")) { [weak self] _ in
+        self?.showToast("当前连接尚未验证远程拍摄能力")
+      }
+    unavailableCapture.attributes = [.disabled]
+    actions.append(unavailableCapture)
+    let unavailableLiveView = UIAction(
+      title: "Live View（能力未验证）",
+      image: UIImage(systemName: "viewfinder")) { [weak self] _ in
+        self?.showToast("当前连接尚未验证 Live View 能力")
+      }
+    unavailableLiveView.attributes = [.disabled]
+    actions.append(unavailableLiveView)
+
+    let capabilities = runtime.galleryCapabilities
+    refreshGallerySlotControl()
+    let applied = catalogPresentation.intent.cameraConditions
+    advancedFilterButton.isHidden = !capabilities.hasAdvancedFilters && applied.isEmpty
+    advancedFilterButton.setTitle(applied.isEmpty ? "相机筛选" : "相机筛选 · 已应用", for: .normal)
+    if !advancedFilterButton.isHidden {
+      actions.append(UIAction(title: "相机筛选", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in
+        self?.presentAdvancedFilter()
+      })
+    }
+    if runtime.canRequestGalleryCapabilities {
+      actions.append(UIAction(title: "读取相机筛选与卡槽选项", image: UIImage(systemName: "camera")) { [weak self] _ in
+        self?.performCameraAction("正在读取相机选项…") { runtime in
+          let result = try await runtime.loadGalleryCapabilities()
+          return result.hasAdvancedFilters || !result.targetSlots.isEmpty ? "已更新相机选项" : "当前没有可用的相机选项"
+        }
+      })
+    }
+    if let slot = capabilities.currentSlot {
+      for target in capabilities.physicalTargetSlots {
+        let title = "存储卡 \(slot) · 切换到卡槽 \(target)"
+        actions.append(UIAction(title: title, image: UIImage(systemName: "sdcard")) { [weak self] _ in
+          self?.confirmSlotChange(to: target)
+        })
+      }
+    }
+  }
+
+  @objc private func presentAdvancedFilter() {
+    guard let identity = runtime.galleryCatalogIdentity, !runtime.isDownloading, !isChangingGallery else {
+      showToast("相机正忙，请稍后再试")
+      return
+    }
+    let sheet = NativeCameraFilterSheet(capabilities: runtime.galleryCapabilities, intent: catalogPresentation.intent) {
+      [weak self] conditions, formats in
+      guard let self, self.runtime.galleryCatalogIdentity == identity else { return }
+      self.applyCameraSelection(conditions, formats: formats)
+    }
+    let navigation = UINavigationController(rootViewController: sheet)
+    navigation.overrideUserInterfaceStyle = .light
+    navigation.navigationBar.tintColor = NativeLuxuryTheme.ink
+    present(navigation, animated: true)
+  }
+
+  private func applyCameraSelection(
+    _ conditions: GalleryCameraConditions,
+    formats: CameraMediaFormatSelection
+  ) {
+    var next = filterState
+    next.formats = formats
+    let intent = CameraGalleryFilterIntent(rule: next.rule, sort: next.sortIntent, cameraConditions: conditions)
+    performCameraAction("正在更新筛选…") { runtime in
+      try await runtime.applyGalleryFilter(intent)
+      return nil
+    }
+  }
+
+  private func confirmSlotChange(to target: Int) {
+    guard let identity = runtime.galleryCatalogIdentity, !runtime.isDownloading, !isChangingGallery else {
+      showToast("相机正忙，请稍后再试")
+      return
+    }
+    let selection = selectedHandles
+    let intent = catalogPresentation.intent
+    let needsCameraScopeClear = !intent.cameraConditions.isEmpty
+    let needsLocalFormatReset = !intent.rule.formats.specificFormats.isEmpty
+    let needsClear = needsCameraScopeClear || needsLocalFormatReset
+    let confirm = { [weak self] in
+      guard let self else { return }
+      guard self.runtime.galleryCatalogIdentity == identity,
+            self.catalogPresentation.intent == intent, self.selectedHandles == selection else {
+        self.showToast("图库或选择已变化，请重新操作")
+        return
+      }
+      self.performCameraAction(needsClear ? "正在清除当前筛选并切换存储卡…" : "正在切换存储卡…") { runtime in
+        if needsClear {
+          // Camera conditions are cleared through the camera transaction. A
+          // format-only selection is a local catalog projection and must be
+          // reset through the same runtime API before the slot write.
+          try await runtime.applyGalleryFilter(.init(
+            rule: .galleryDefault,
+            sort: intent.sort
+          ))
+        }
+        try await runtime.switchGallerySlot(to: target)
+        return "已切换到卡槽 \(target)"
+      }
+    }
+    guard needsClear || !selection.isEmpty else { confirm(); return }
+    let alert = UIAlertController(
+      title: needsClear ? "切卡前请先清除相机筛选" : "切换到卡槽 \(target)？",
+      message: needsClear
+        ? "切换前会清除当前格式和相机条件，并取消已选照片。相机仍保留的机内筛选范围会按新卡重新读取。"
+        : "切换后将清除已选的 \(selection.count) 项。",
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+    alert.addAction(UIAlertAction(title: needsClear ? "清除并切换" : "切换", style: .default) { _ in confirm() })
+    present(alert, animated: true)
+  }
+
+  private func performCameraAction(
+    _ message: String,
+    action: @escaping @MainActor (CameraSessionRuntime) async throws -> String?
+  ) {
+    guard !isChangingGallery, !runtime.isDownloading, let identity = runtime.galleryCatalogIdentity else {
+      showToast("相机正忙，请稍后再试")
+      return
+    }
+    isChangingGallery = true
+    let controls: [UIView] = [
+      galleryToolRow, filterContentStack, collectionView, hdCollectionView, bottomDownloadBar, filteredEmptyContainer,
+    ]
+    controls.forEach { $0.isUserInteractionEnabled = false }
+    showToast(message)
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        self.isChangingGallery = false
+        controls.forEach { $0.isUserInteractionEnabled = true }
+        self.configureGalleryToolsMenu()
+        self.refreshStatusText()
+        self.refreshFormatFilterItems()
+        if self.browseMode == .highDefinition {
+          self.startHDPreviewLoading()
+        } else if self.runtime.galleryCatalogIdentity != identity {
+          self.scheduleVisibleThumbnailRefresh(after: 0)
+        }
+      }
+      guard self.runtime.galleryCatalogIdentity == identity else { return }
+      do {
+        if let result = try await action(self.runtime) { self.showToast(result) }
+      } catch {
+        self.restoreFilterControls(from: self.catalogPresentation.intent)
+        self.showToast(error is CancellationError ? "相机正忙或图库已变化，请稍后重试" : error.localizedDescription)
+      }
+    }
   }
 
   private func submitGalleryIntent() {
@@ -1323,12 +1553,19 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     guard NativeGalleryDownloadModePresentationPolicy.canInteractWithGallery(
       isDownloading: runtime.isDownloading
     ) else { return }
+    if !catalogPresentation.intent.cameraConditions.isEmpty {
+      let intent = CameraGalleryFilterIntent(rule: .galleryDefault, sort: filterState.sortIntent)
+      performCameraAction("正在清除筛选…") { runtime in
+        try await runtime.applyGalleryFilter(intent)
+        return nil
+      }
+      return
+    }
     filterState = NativeGalleryFilterState(sort: filterState.sort)
     applyFilterStateToControls()
     filteredEmptyContainer.isHidden = true
     submitGalleryIntent()
     refreshFilterSummary()
-    showToast("已显示全部照片")
   }
 
   @objc private func toggleFilterPanel() {
@@ -1336,6 +1573,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       return
     }
     isFilterPanelExpanded.toggle()
+    if isFilterPanelExpanded { refreshFormatFilterItems() }
     updateFilterPanelLayout(animated: true)
   }
 
@@ -1422,7 +1660,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     hdCollectionView.layoutIfNeeded()
     let visibleHandles = hdVisibleHandles()
     enqueueHDTransition { [weak self] in
-      guard let self else { return }
+      guard let self, self.runtime.galleryCatalogIdentity == catalogIdentity else { return }
       await self.runtime.switchGalleryPreviewMode(
         .highDefinition,
         snapshot: snapshot,
@@ -1605,7 +1843,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
         target: target,
         diagnosticHandle: handle
       )
-      guard let self else { return }
+      guard let self, !Task.isCancelled else { return }
       self.hdPreviewDecodeTasks.removeValue(forKey: handle)
       guard !Task.isCancelled,
             self.browseMode == .highDefinition,
@@ -1714,8 +1952,9 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       cell.setAspectRatio(width: 3, height: 2)
     }
 
+    let displayedIdentity = renderedCatalogIdentity
     cell.onQueueTapped = { [weak self] in
-      guard let self else { return }
+      guard let self, self.runtime.galleryCatalogIdentity == displayedIdentity else { return }
       if case .failed = state {
         self.retryHDPreviewDecode(for: handle)
         return
@@ -1729,7 +1968,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       self.refreshHDCell(for: handle)
     }
     cell.onQueueRawTapped = { [weak self] in
-      guard let self else { return }
+      guard let self, self.runtime.galleryCatalogIdentity == displayedIdentity else { return }
       if case .failed = state {
         self.retryHDPreviewDecode(for: handle)
         return
@@ -1746,7 +1985,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       self.refreshHDCell(for: handle)
     }
     cell.onImageTapped = { [weak self] in
-      guard let self else { return }
+      guard let self, self.runtime.galleryCatalogIdentity == displayedIdentity else { return }
       if case .loaded = state {
         if let flatIndex = self.catalogPresentation.items.firstIndex(where: { $0.handle == handle }) {
           self.presentPreview(startingAt: flatIndex)
@@ -1913,21 +2152,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     guard NativeGalleryDownloadModePresentationPolicy.canInteractWithGallery(isDownloading: runtime.isDownloading) else {
       return
     }
-    let selectableHandles = Set(runtime.downloadableHandles(from: catalogPresentation.items.map(\.handle)))
-    let previousSelection = selectedHandles
-    if selectedHandles == selectableHandles, !selectableHandles.isEmpty {
-      selectedHandles.removeAll()
-    } else {
-      selectedHandles = selectableHandles
-    }
-
-    let changedHandles = NativeGalleryUIInvalidationPolicy.changedHandles(
-      before: previousSelection,
-      after: selectedHandles
-    )
-    refreshStatusText()
-    refreshVisibleCells(forHandles: changedHandles)
-    refreshVisibleSectionHeaders()
+    toggleBatchSelection(in: catalogPresentation.items)
   }
 
   @objc private func downloadSelectedTapped() {
@@ -1940,16 +2165,15 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     let downloadableItems = selectedItems.filter { CameraVendorGalleryDownloadPolicy.canDownloadOriginal($0) }
     let handles = downloadableItems
       .map(\.handle)
-      .sorted()
     guard !handles.isEmpty else {
       let message = unsupportedItems.isEmpty
         ? "先勾选要下载的照片"
-        : "当前只支持下载照片原图，视频暂不支持下载"
+        : "选中的媒体格式暂不支持下载"
       presentNotice(title: unsupportedItems.isEmpty ? "还没选择" : "暂不支持", message: message)
       return
     }
     if !unsupportedItems.isEmpty {
-      appendDiagnostic("已跳过 \(unsupportedItems.count) 个暂不支持的视频下载。")
+      appendDiagnostic("已跳过 \(unsupportedItems.count) 个无法确认格式的媒体。")
     }
     openDownloadCenter(for: handles)
   }
@@ -2005,13 +2229,55 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     showToast(clearedCount > 0 ? "已清理 \(clearedCount) 张缓存，可重新下载" : "没有可清理的下载缓存")
   }
 
+  private func restoreFilterControls(from intent: CameraGalleryFilterIntent) {
+    let sort: NativeGallerySortMode
+    switch intent.sort {
+    case .newest: sort = .newest
+    case .oldest: sort = .oldest
+    case .notDownloaded: sort = .notDownloaded
+    }
+    filterState = NativeGalleryFilterState(
+      formats: intent.rule.formats,
+      date: intent.rule.date,
+      downloadScope: intent.rule.downloadScope,
+      sort: sort
+    )
+    applyFilterStateToControls()
+  }
 
-  @objc private func reservedReceiveProbeTapped() {
-    appendDiagnostic("[HEIF实验] 启动 XApp Count Sweep 实验...")
-    runtime.runCountSweepExperiment()
+  private func replaceGalleryScopeIfNeeded() {
+    let identity = runtime.galleryCatalogIdentity
+    let previousEpoch = renderedCatalogIdentity?.sessionEpoch
+    renderedCatalogIdentity = identity
+    guard previousEpoch != identity?.sessionEpoch else { return }
+    selectedHandles.removeAll()
+    dragSelectionMode = nil
+    dragSelectionStartHandle = nil
+    dragSelectionLastEndHandle = nil
+    visibleThumbnailRefreshWorkItem?.cancel()
+    visibleThumbnailRefreshWorkItem = nil
+    lastSubmittedThumbnailViewportIdentity = nil
+    cancelThumbnailRehydrateTasks()
+    thumbnailImageCache.removeAllObjects()
+    thumbnailCacheKeysByHandle.removeAll()
+    hdPreviewSnapshotRefreshWorkItem?.cancel()
+    hdPreviewSnapshotRefreshWorkItem = nil
+    pendingHDPreviewSnapshotCatalogIdentity = nil
+    cancelHDPreviewDecodeTasks()
+    hdPreviewImageCache.removeAllObjects()
+    hdPreviewImageCacheKeysByHandle.removeAll()
+    hdDecodeFailureLoggedKeys.removeAll()
+    hdPresentationState = nil
+    hdRenderedSectionDisplayHandles.removeAll()
+    hdCollectionView.reloadData()
+    bindGalleryPreview()
+    formatCounts.removeAll()
+    catalogTotal = nil
+    refreshFormatOptions()
   }
 
   private func applyCatalogPresentation(_ presentation: CameraGalleryPresentation) {
+    replaceGalleryScopeIfNeeded()
     let previousPresentation = catalogPresentation
     let previousItems = catalogPresentation.items
     guard let nextRenderState = galleryRenderState.replacingPresentation(presentation) else {
@@ -2022,19 +2288,9 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     let isCatalogReplacement = previousPresentation.generation != presentation.generation ||
       previousPresentation.intent != presentation.intent
     galleryRenderState = nextRenderState
-    let sort: NativeGallerySortMode
-    switch presentation.intent.sort {
-    case .newest: sort = .newest
-    case .oldest: sort = .oldest
-    case .notDownloaded: sort = .notDownloaded
-    }
-    filterState = NativeGalleryFilterState(
-      formats: presentation.intent.rule.formats,
-      date: presentation.intent.rule.date,
-      downloadScope: presentation.intent.rule.downloadScope,
-      sort: sort
-    )
-    applyFilterStateToControls()
+    restoreFilterControls(from: presentation.intent)
+    configureGalleryToolsMenu()
+    refreshFormatFilterItems()
     selectedHandles.formIntersection(presentation.items.map(\.handle))
     let handlesNeedingReDecode = NativeGalleryOrientationRefreshPolicy.handlesNeedingThumbnailReDecode(
       existingItems: previousItems,
@@ -2066,6 +2322,8 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     refreshGalleryEmptyState()
 
     if case .ready = presentation.state {
+      loadGalleryCapabilitiesIfNeeded()
+      if isChangingGallery { return }
       if browseMode == .highDefinition {
         startHDPreviewLoading()
       } else {
@@ -2089,9 +2347,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     case .selected(let formats):
       formatChips.setSelectedIDs(Set(formats.map(\.rawValue)))
     }
-    downloadScopeChips.setSelected(
-      filterState.downloadScope == .notDownloaded ? "notDownloaded" : "all"
-    )
+    downloadScopeChips.setSelected(filterState.downloadScope.rawValue)
     switch filterState.sort {
     case .newest:
       sortChips.setSelected("newest")
@@ -2100,6 +2356,93 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     case .notDownloaded:
       sortChips.setSelected("notDownloaded")
     }
+  }
+
+  /// Membership is scoped to a format query, even before date/download
+  /// projection. Never relabel the full directory with a filtered subtotal.
+  private var formatCounts: [CameraMediaFormat: Int] = [:]
+  private var catalogTotal: Int?
+  private var countsEpoch: UUID?
+
+  private func refreshFormatFilterItems() {
+    guard case .ready = catalogPresentation.state else { return }
+    let membership = catalogPresentation.membershipItems
+    let epoch = runtime.galleryCatalogIdentity?.sessionEpoch
+    if !catalogPresentation.intent.cameraConditions.isEmpty || runtime.galleryCapabilities.hasExternalSearchMode {
+      formatCounts.removeAll()
+      catalogTotal = nil
+      refreshFormatOptions()
+      return
+    }
+    if countsEpoch != epoch {
+      countsEpoch = epoch
+      formatCounts.removeAll()
+      catalogTotal = nil
+    }
+    switch catalogPresentation.intent.rule.formats {
+    case .all:
+      catalogTotal = membership.count
+      var counts: [CameraMediaFormat: Int] = [:]
+      for item in membership {
+        guard let format = detectedMediaFormat(for: item) else { break }
+        counts[format, default: 0] += 1
+      }
+      if counts.values.reduce(0, +) == membership.count {
+        // Videos can be queried separately from the default still catalog.
+        formatCounts = counts
+      }
+    case .selected(let formats):
+      if formats.count == 1, let format = formats.first {
+        formatCounts[format] = membership.count
+      }
+    }
+    refreshFormatOptions()
+  }
+
+  private func refreshFormatOptions() {
+    var title = catalogTotal.map { "全部格式 \($0)" } ?? "全部格式"
+    let capabilities = runtime.galleryCapabilities
+    let conditions = catalogPresentation.intent.cameraConditions
+    if capabilities.hasExternalSearchMode && conditions.isEmpty { title = "相机原筛选范围" }
+    var options: [NativeChipBarControl.Item] = [.init(id: "all", title: title)]
+    for format in CameraMediaFormat.galleryCases {
+      if !runtime.galleryCapabilities.supports(format: format) { continue }
+      if conditions.isEmpty && capabilities.hasExternalSearchMode { continue }
+      if !conditions.isEmpty && !capabilities.permits(conditions, formats: .selected([format])) {
+        continue
+      }
+      let count = formatCounts[format].map { " \($0)" } ?? ""
+      options.append(.init(id: format.rawValue, title: format.displayTitle + count))
+    }
+    formatChips.updateItems(options)
+    if case .selected(let formats) = filterState.formats,
+       formatChips.selectedIDs != Set(formats.map(\.rawValue)) {
+      formatChips.setSelectedIDs(Set(formats.map(\.rawValue)))
+    }
+  }
+
+  private func detectedMediaFormat(for item: CameraVendorGalleryItem) -> CameraMediaFormat? {
+    let label = item.formatLabel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    switch label {
+    case "JPG", "JPEG": return .jpg
+    case "RAW", "RAF": return .raw
+    case "HEIF", "HEIC", "HIF": return .heif
+    case "VIDEO": return .video
+    case "MOV": return .mov
+    case "MP4": return .mp4
+    default: break
+    }
+    if item.formatHints.contains(.jpg) { return .jpg }
+    if item.formatHints.contains(.raw) { return .raw }
+    if item.formatHints.contains(.heif) { return .heif }
+    if item.formatHints.contains(.video) { return .video }
+    let filename = item.filename.uppercased()
+    if [".JPG", ".JPEG"].contains(where: filename.hasSuffix) { return .jpg }
+    if [".RAF", ".RAW"].contains(where: filename.hasSuffix) { return .raw }
+    if [".HEIF", ".HEIC", ".HIF"].contains(where: filename.hasSuffix) { return .heif }
+    if filename.hasSuffix(".MOV") { return .mov }
+    if filename.hasSuffix(".MP4") { return .mp4 }
+    return nil
   }
 
   private func invalidateThumbnailDecodes(forHandles handles: Set<Int>) {
@@ -2131,6 +2474,10 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
   }
 
   private func openDownloadCenter(for handles: [Int]) {
+    guard let identity = renderedCatalogIdentity, identity == runtime.galleryCatalogIdentity else {
+      showToast("图库已变化，请重新选择")
+      return
+    }
     guard CamTransferProAccessController.shared.canModify(.wireless) else {
       presentCamTransferPaywall(connection: .wireless, reason: .trialEnded(.wireless))
       return
@@ -2139,6 +2486,7 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
       showDownloadListForCurrentTasks()
       return
     }
+    let itemsByHandle = Dictionary(uniqueKeysWithValues: catalogPresentation.items.map { ($0.handle, $0) })
     let candidateRequests: [CameraSessionQueuedDownload]
     if browseMode == .highDefinition, let snapshot = hdPresentationState?.snapshot {
       let selected = Set(handles)
@@ -2154,29 +2502,20 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
     } else {
       candidateRequests = handles.compactMap { handle in
         UInt32(exactly: handle).map {
-          CameraSessionQueuedDownload(handle: $0, mode: currentTransferDownloadMode)
+          let video = itemsByHandle[handle].map { CameraVendorGalleryDownloadPolicy.mediaType(for: $0) == .video } ?? false
+          return CameraSessionQueuedDownload(handle: $0, mode: video ? .original : currentTransferDownloadMode)
         }
       }
     }
-    let downloadableHandles = Set(
-      candidateRequests.map { Int($0.handle) }.filter {
-        switch runtime.downloadState(for: $0) {
-        case .idle, .failed, .saved:
-          return true
-        case .queued, .downloading:
-          return false
-        }
-      }
-    )
     let requestsToDownload = candidateRequests.filter {
-      downloadableHandles.contains(Int($0.handle))
+      DownloadEligibility.canStartDownload(state: runtime.downloadState(for: Int($0.handle)))
     }
     let handlesToDownload = requestsToDownload.map { Int($0.handle) }
     guard !handlesToDownload.isEmpty else {
       showToast("选中的照片正在下载中")
       return
     }
-    let itemsToDownload = catalogPresentation.items.filter { handlesToDownload.contains($0.handle) }
+    let itemsToDownload = handlesToDownload.compactMap { itemsByHandle[$0] }
     let previousSelection = selectedHandles
     let startDownload = { [weak self] in
       guard let self else { return }
@@ -2184,7 +2523,8 @@ final class NativeGalleryViewController: UIViewController, UIGestureRecognizerDe
         id: UUID(),
         requests: requestsToDownload,
         origin: .gallery,
-        completionPolicy: .returnToGallery
+        completionPolicy: .returnToGallery,
+        catalogIdentity: identity
       )) else {
         self.showToast("下载未启动，请重新进入相册后重试")
         return
@@ -2265,7 +2605,6 @@ extension NativeGalleryViewController {
 
   private func downloadListItems() -> [CameraVendorGalleryItem] {
     let historyItems = runtime.downloadHistoryItems()
-    let historyHandles = Set(historyItems.map(\.handle))
     let activeItems = catalogPresentation.items.filter { item in
       switch runtime.downloadState(for: item.handle) {
       case .idle: return false
@@ -2273,29 +2612,20 @@ extension NativeGalleryViewController {
       }
     }
     let activeHandles = Set(activeItems.map(\.handle))
-    let mergedItems = activeItems + historyItems.filter { !activeHandles.contains($0.handle) }
-    func displayState(for handle: Int) -> CameraVendorDownloadState {
-      let state = runtime.downloadState(for: handle)
-      if state == .idle, historyHandles.contains(handle) {
-        return .saved
+    let historyOnlyItems = historyItems.filter { !activeHandles.contains($0.handle) }
+    let activeByHandle = Dictionary(uniqueKeysWithValues: activeItems.map { ($0.handle, $0) })
+    let submissionOrder = runtime.downloadSubmissionOrder()
+    var renderedHandles = Set<Int>()
+    let orderedActiveItems = submissionOrder.compactMap { handle -> CameraVendorGalleryItem? in
+      guard let item = activeByHandle[handle], renderedHandles.insert(handle).inserted else {
+        return nil
       }
-      return state
+      return item
     }
-    func priority(_ state: CameraVendorDownloadState) -> Int {
-      switch state {
-      case .saved: return 0
-      case .downloading: return 1
-      case .queued: return 2
-      case .failed: return 3
-      case .idle: return 4
-      }
-    }
-    return mergedItems.sorted { lhs, rhs in
-      let lp = priority(displayState(for: lhs.handle))
-      let rp = priority(displayState(for: rhs.handle))
-      if lp != rp { return lp < rp }
-      return lhs.handle < rhs.handle
-    }
+    let remainingActiveItems = activeItems.filter { renderedHandles.insert($0.handle).inserted }
+    // Keep the accepted submission order. Sorting by handle or state can put
+    // a later photo above the photo that will actually transfer first.
+    return orderedActiveItems + remainingActiveItems + historyOnlyItems
   }
 
   private func clearDownloadCache(for item: CameraVendorGalleryItem) {
@@ -2340,6 +2670,11 @@ extension NativeGalleryViewController {
     }
 
     let total = catalogPresentation.items.count
+    galleryHeaderTitleLabel.text = NativeCameraFilterSheet.scopeTitle(
+      capabilities: runtime.galleryCapabilities,
+      intent: catalogPresentation.intent
+    )
+    galleryFilterButton.configuration?.title = catalogPresentation.intent.cameraConditions.isEmpty ? "筛选" : "已筛选"
     galleryHeaderCountLabel.text = total > 0 ? "\(total) 张" : nil
     galleryHeaderCountLabel.isHidden = total == 0
     galleryStatusRow.isHidden = true
@@ -2350,6 +2685,14 @@ extension NativeGalleryViewController {
   }
 
   private func refreshGalleryEmptyState() {
+    if case .ready = catalogPresentation.state, catalogPresentation.items.isEmpty {
+      let hasFilters = filterState.rule != .galleryDefault || !catalogPresentation.intent.cameraConditions.isEmpty
+      filteredEmptyTitleLabel.text = hasFilters ? NativeGalleryEmptyStatePolicy.title : "当前目录没有照片"
+      filteredEmptyMessageLabel.text = hasFilters ? NativeGalleryEmptyStatePolicy.message : nil
+      showAllPhotosButton.isHidden = !hasFilters
+      filteredEmptyContainer.isHidden = false
+      return
+    }
     filteredEmptyContainer.isHidden = !NativeGalleryEmptyStatePolicy.shouldShow(
       itemCount: catalogPresentation.items.count,
       isLoading: catalogPresentation.isLoading,
@@ -2373,7 +2716,8 @@ extension NativeGalleryViewController {
     case .all:
       formatText = "全部格式"
     case .selected(let formats):
-      formatText = CameraMediaFormat.allCases.filter(formats.contains).map(\.displayTitle).joined(separator: "+")
+      let canonical = CameraMediaFormat.canonicalized(formats)
+      formatText = CameraMediaFormat.galleryCases.filter(canonical.contains).map(\.displayTitle).joined(separator: "+")
     }
     let sortText: String
     switch filterState.sort {
@@ -2384,7 +2728,12 @@ extension NativeGalleryViewController {
     case .notDownloaded:
       sortText = "未下载优先"
     }
-    let downloadScopeText = filterState.downloadScope == .notDownloaded ? "未下载" : "全部下载状态"
+    let downloadScopeText: String
+    switch filterState.downloadScope {
+    case .all: downloadScopeText = "全部下载状态"
+    case .notDownloaded: downloadScopeText = "未下载"
+    case .downloaded: downloadScopeText = "已下载"
+    }
     filterSummaryLabel.text = "\(dateText) · \(formatText) · \(downloadScopeText) · \(sortText)"
     galleryFilterButton.accessibilityValue = filterSummaryLabel.text
   }
@@ -2402,9 +2751,15 @@ extension NativeGalleryViewController {
       bottomCompressionSwitch.isEnabled = !runtime.isDownloading
       return
     }
+    let selectable = selectableHandles(in: catalogPresentation.items)
     let summary = NativeGallerySelectionSummaryPolicy.summary(
-      items: catalogPresentation.items,
-      state: selectionProjectionState
+      selectableHandles: selectable, selectedHandles: selectedHandles
+    )
+    let allSelected = !selectable.isEmpty && selectable.isSubset(of: selectedHandles)
+    bottomSelectAllButton.accessibilityLabel = allSelected ? "取消全选" : "全选"
+    bottomSelectAllButton.configuration?.image = UIImage(
+      systemName: allSelected ? "checkmark.circle.fill" : "checkmark.circle",
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
     )
     bottomDownloadBar.isHidden = false
     bottomSelectAllButton.isHidden = false
@@ -2425,18 +2780,6 @@ extension NativeGalleryViewController {
     galleryBackButton.isEnabled = true
     isModalInPresentation = !canLeave
     galleryToolsButton.isEnabled = true
-    let selectableCount = NativeGallerySelectionSummaryPolicy.summary(
-      items: catalogPresentation.items,
-      state: selectionProjectionState
-    )
-      .totalSelectableCount
-    selectAllButtonItem?.isEnabled = NativeGalleryDownloadBarPolicy.canToggleSelectAll(
-      totalSelectableCount: selectableCount,
-      isDownloading: runtime.isDownloading
-    )
-    if !canLeave {
-      reservedReceiveProbeButton.isEnabled = false
-    }
   }
 
   private func galleryEntryViewState(for handle: Int) -> CameraGalleryEntryViewState? {
@@ -2532,7 +2875,7 @@ extension NativeGalleryViewController {
           diagnosticHandle: handle
         )
         await MainActor.run { [weak self] in
-          guard let self else { return }
+          guard let self, !Task.isCancelled else { return }
           self.thumbnailRehydrateTasks.removeValue(forKey: handle)
           guard !Task.isCancelled,
                 let decodedImage,
@@ -2621,8 +2964,11 @@ extension NativeGalleryViewController {
       return
     }
     guard gallerySections.indices.contains(sectionIndex) else { return }
-    let handles = runtime.downloadableHandles(from: gallerySections[sectionIndex].items.map(\.handle))
-    let selectableHandles = Set(handles)
+    toggleBatchSelection(in: gallerySections[sectionIndex].items)
+  }
+
+  private func toggleBatchSelection(in items: [CameraVendorGalleryItem]) {
+    let selectableHandles = selectableHandles(in: items)
     guard !selectableHandles.isEmpty else { return }
     prioritizeGalleryInteraction()
     let previousSelection = selectedHandles
@@ -2633,6 +2979,7 @@ extension NativeGalleryViewController {
       selection.formUnion(selectableHandles)
     }
     selectedHandles = selection
+    appendDiagnostic("[OBS] GALLERY_BATCH_SELECTION eligible=\(selectableHandles.count) selected=\(selection.count)")
     refreshStatusText()
     refreshVisibleSelectionStates(
       forHandles: NativeGalleryUIInvalidationPolicy.changedHandles(
@@ -2711,7 +3058,7 @@ extension NativeGalleryViewController {
   private func configureGalleryHeader(_ header: NativeGallerySectionHeaderView, at indexPath: IndexPath) {
     guard gallerySections.indices.contains(indexPath.section) else { return }
     let section = gallerySections[indexPath.section]
-    let selectableHandles = Set(runtime.downloadableHandles(from: section.items.map(\.handle)))
+    let selectableHandles = selectableHandles(in: section.items)
     let allSelected = !selectableHandles.isEmpty && selectableHandles.isSubset(of: selectedHandles)
     let isCollapsed = collapsedSections.contains(indexPath.section)
     header.configure(
@@ -2835,19 +3182,23 @@ extension NativeGalleryViewController {
           )
         },
         cachedThumbnailImageProvider: { [weak self] handle in
-          self?.cachedThumbnailImage(for: handle)
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity else { return nil }
+          return self.cachedThumbnailImage(for: handle)
         },
         displayStateProvider: { [weak self] handle in
-          self?.galleryEntryViewState(for: handle)
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity else { return nil }
+          return self.galleryEntryViewState(for: handle)
         },
         isSelected: { [weak self] handle in
-          self?.selectedHandles.contains(handle) ?? false
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity else { return false }
+          return self.selectedHandles.contains(handle)
         },
         downloadStateProvider: { [weak self] handle in
-          self?.runtime.downloadState(for: handle) ?? .idle
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity else { return .idle }
+          return self.runtime.downloadState(for: handle)
         },
         onSelectionToggle: { [weak self] item in
-          guard let self,
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity,
                 NativeGalleryDownloadModePresentationPolicy.canInteractWithGallery(isDownloading: self.runtime.isDownloading),
                 NativeGalleryDownloadSelectionPolicy.canSelect(
                   downloadState: self.runtime.downloadState(for: item.handle)
@@ -2855,7 +3206,7 @@ extension NativeGalleryViewController {
           self.toggleSelection(for: item)
         },
         onDownload: { [weak self] item in
-          guard let self else { return }
+          guard let self, self.runtime.galleryCatalogIdentity == previewCatalogIdentity else { return }
           if NativeGalleryPreviewDownloadPolicy.shouldDismissAfterStartingDownload {
             self.navigationController?.popViewController(animated: false)
           }
@@ -2896,7 +3247,8 @@ extension NativeGalleryViewController {
       ),
       runtime: runtime,
       cachedThumbnailImageProvider: { [weak self] handle in
-        self?.cachedThumbnailImage(for: handle)
+        guard let self, self.runtime.galleryCatalogIdentity == catalogIdentity else { return nil }
+        return self.cachedThumbnailImage(for: handle)
       },
       onClosed: { [weak self] currentHandle, openingCatalogIdentity in
         guard let self,
@@ -3560,6 +3912,7 @@ final class NativeDownloadListViewController: UIViewController {
       item: item,
       isSelected: false,
       downloadState: stateProvider(item.handle),
+      downloadProgressText: progressProvider(item.handle),
       thumbnailImage: cachedImage,
       showsSelection: false,
       dimsUndownloaded: true
@@ -3600,7 +3953,7 @@ final class NativeDownloadListViewController: UIViewController {
     thumbnailRehydrateTasks[handle] = Task { [weak self] in
       CameraPhotoLibraryProvider.thumbnail(forFilename: filename, targetSize: CGSize(width: 200, height: 200)) { [weak self] image in
         Task { @MainActor [weak self] in
-          guard let self else { return }
+          guard let self, !Task.isCancelled else { return }
           self.thumbnailRehydrateTasks.removeValue(forKey: handle)
           if let image {
             CameraVendorFileLogger.log("[PHOTO_LIB_THUMB] loaded handle=\(handle) filename=\(filename)")
@@ -3633,7 +3986,7 @@ final class NativeDownloadListViewController: UIViewController {
           diagnosticHandle: handle
         )
         await MainActor.run { [weak self] in
-          guard let self else { return }
+          guard let self, !Task.isCancelled else { return }
           self.thumbnailRehydrateTasks.removeValue(forKey: handle)
           guard !Task.isCancelled, let decodedImage else { return }
           self.thumbnailImageCache.setObject(decodedImage, forKey: NSNumber(value: handle))
@@ -4204,6 +4557,7 @@ final class NativeGalleryGridCell: UICollectionViewCell {
     viewState: CameraGalleryEntryViewState? = nil,
     isSelected: Bool,
     downloadState: CameraVendorDownloadState,
+    downloadProgressText: String? = nil,
     thumbnailImage: UIImage? = nil,
     showsSelection: Bool = true,
     dimsUndownloaded: Bool = false
@@ -4230,7 +4584,11 @@ final class NativeGalleryGridCell: UICollectionViewCell {
       imageView.tintColor = NativeLuxuryTheme.secondaryInk.withAlphaComponent(0.4)
       imageView.contentMode = .center
     }
-    updateDownloadAppearance(downloadState, dimsUndownloaded: dimsUndownloaded)
+    updateDownloadAppearance(
+      downloadState,
+      progressText: downloadProgressText,
+      dimsUndownloaded: dimsUndownloaded
+    )
     updateSelection(isSelected, downloadState: downloadState, showsSelection: showsSelection)
   }
 
@@ -4306,10 +4664,7 @@ final class NativeGalleryGridCell: UICollectionViewCell {
   }
 
   private func updateSelection(_ isSelected: Bool, downloadState: CameraVendorDownloadState, showsSelection: Bool) {
-    let canSelect = canSelectForDownload(downloadState)
-    // Hide the selection circle entirely for photos that already have a
-    // download status (saved / queued / downloading). Those cells already
-    // show a status badge, so a redundant empty circle just adds noise.
+    let canSelect = NativeGalleryDownloadSelectionPolicy.canSelect(downloadState: downloadState)
     selectionButton.isHidden = !showsSelection || !canSelect
     guard !selectionButton.isHidden else { return }
     selectionButton.isEnabled = true
@@ -4327,7 +4682,11 @@ final class NativeGalleryGridCell: UICollectionViewCell {
     selectionButton.alpha = 1
   }
 
-  private func updateDownloadAppearance(_ state: CameraVendorDownloadState, dimsUndownloaded: Bool) {
+  private func updateDownloadAppearance(
+    _ state: CameraVendorDownloadState,
+    progressText: String?,
+    dimsUndownloaded: Bool
+  ) {
     switch state {
     case .idle:
       imageView.alpha = dimsUndownloaded ? 0.58 : 1
@@ -4344,7 +4703,7 @@ final class NativeGalleryGridCell: UICollectionViewCell {
       downloadActivityIndicator.stopAnimating()
     case .queued:
       imageView.alpha = 0.86
-      statusBadgeLabel.text = " 排队 "
+      statusBadgeLabel.text = progressText.map { " 等待 \($0) " } ?? " 排队 "
       statusBadgeLabel.backgroundColor = NativeLuxuryTheme.ink.withAlphaComponent(0.78)
       statusBadgeLabel.textColor = NativeLuxuryTheme.cardBackground
       statusBadgeLabel.isHidden = false
@@ -4352,7 +4711,7 @@ final class NativeGalleryGridCell: UICollectionViewCell {
       downloadActivityIndicator.stopAnimating()
     case .downloading:
       imageView.alpha = 0.86
-      statusBadgeLabel.text = " 下载中 "
+      statusBadgeLabel.text = progressText.map { " 下载中 \($0) " } ?? " 下载中 "
       statusBadgeLabel.backgroundColor = NativeLuxuryTheme.ink.withAlphaComponent(0.78)
       statusBadgeLabel.textColor = NativeLuxuryTheme.cardBackground
       statusBadgeLabel.isHidden = false
@@ -4366,15 +4725,6 @@ final class NativeGalleryGridCell: UICollectionViewCell {
       statusBadgeLabel.isHidden = false
       clearCacheButton.isHidden = true
       downloadActivityIndicator.stopAnimating()
-    }
-  }
-
-  private func canSelectForDownload(_ state: CameraVendorDownloadState) -> Bool {
-    switch state {
-    case .idle, .failed, .saved:
-      return true
-    case .queued, .downloading:
-      return false
     }
   }
 
@@ -4399,5 +4749,136 @@ final class NativeGalleryGridCell: UICollectionViewCell {
 
   @objc private func clearCacheTapped() {
     onClearCacheTapped?()
+  }
+}
+
+/// Edits a local draft. Leaving the sheet never writes to the camera.
+final class NativeCameraFilterSheet: UITableViewController {
+  private enum Option {
+    case rating(Int)
+    case subject(Int)
+    case folder(String)
+    case format(CameraMediaFormat)
+
+    var title: String {
+      switch self {
+      case .rating(let value): return value == 0 ? "未评分（0 星）" : "\(value) 星"
+      case .folder(let key): return "后缀 \(key)"
+      case .subject(let bit):
+        return [1: "人物", 2: "狗", 4: "鸟", 8: "汽车", 16: "两轮车", 32: "飞机", 64: "火车"][bit] ?? ""
+      case .format(let format): return format.displayTitle
+      }
+    }
+  }
+
+  static func scopeTitle(capabilities: GalleryCapabilities, intent: CameraGalleryFilterIntent) -> String {
+    if capabilities.hasExternalSearchMode && intent.cameraConditions.isEmpty { return "相机原筛选范围" }
+    return capabilities.currentSlot.map { "图库 · 卡槽 \($0)" } ?? NativeGalleryChromeCopy.title
+  }
+
+  private var sections: [(String, [Option])] = []
+  private var draft: GalleryCameraConditions
+  private var formats: Set<CameraMediaFormat>
+  private let capabilities: GalleryCapabilities
+  private let onApply: (GalleryCameraConditions, CameraMediaFormatSelection) -> Void
+
+  init(
+    capabilities: GalleryCapabilities,
+    intent: CameraGalleryFilterIntent,
+    onApply: @escaping (GalleryCameraConditions, CameraMediaFormatSelection) -> Void
+  ) {
+    self.capabilities = capabilities
+    self.draft = intent.cameraConditions
+    self.formats = intent.rule.formats.specificFormats
+    self.onApply = onApply
+    super.init(style: .insetGrouped)
+    title = "相机筛选"
+    sections = [
+      ("评分", capabilities.ratings.sorted().map(Option.rating)),
+      ("主体", capabilities.subjects.sorted().map(Option.subject)),
+      ("文件夹", capabilities.folders.map(Option.folder)),
+      ("格式", CameraMediaFormat.galleryCases.map(Option.format)),
+    ].filter { !$0.1.isEmpty }
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    tableView.tintColor = NativeLuxuryTheme.ink
+    navigationItem.leftBarButtonItem = .init(barButtonSystemItem: .cancel, target: self, action: #selector(cancel))
+    navigationItem.rightBarButtonItems = [
+      .init(title: "应用", style: .done, target: self, action: #selector(apply)),
+      .init(title: "清空", style: .plain, target: self, action: #selector(clear)),
+    ]
+    refresh()
+  }
+
+  @objc private func cancel() { dismiss(animated: true) }
+
+  @objc private func clear() {
+    draft = .empty
+    formats = []
+    refresh()
+  }
+
+  @objc private func apply() {
+    let selection = CameraMediaFormatSelection.normalized(formats)
+    guard navigationItem.rightBarButtonItems?.first?.isEnabled == true else { return }
+    let apply = onApply
+    let conditions = draft
+    dismiss(animated: true) { apply(conditions, selection) }
+  }
+
+  private func refresh() {
+    let valid = draft.isEmpty
+      ? formats.isEmpty || !capabilities.hasExternalSearchMode
+      : capabilities.permits(draft, formats: .normalized(formats))
+    navigationItem.rightBarButtonItems?.first?.isEnabled = valid
+    navigationItem.prompt = valid ? "同类可多选，不选则不限" : "当前组合不可用，请调整格式或条件"
+    tableView.reloadData()
+  }
+
+  override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
+
+  override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+    sections[section].1.count
+  }
+
+  override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+    sections[section].0
+  }
+
+  override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+    let option = sections[indexPath.section].1[indexPath.row]
+    let cell = tableView.dequeueReusableCell(withIdentifier: "option")
+      ?? UITableViewCell(style: .default, reuseIdentifier: "option")
+    var enabled = true
+    let selected: Bool
+    switch option {
+    case .rating(let value): selected = draft.ratings.contains(value)
+    case .subject(let value): selected = draft.subjects.contains(value)
+    case .folder(let value): selected = draft.folders.contains(value)
+    case .format(let value):
+      selected = formats.contains(value)
+      enabled = selected || (draft.isEmpty
+        ? !capabilities.hasExternalSearchMode
+        : capabilities.permits(draft, formats: .selected([value])))
+    }
+    cell.textLabel?.text = option.title
+    cell.textLabel?.isEnabled = enabled
+    cell.isUserInteractionEnabled = enabled
+    cell.accessoryType = selected ? .checkmark : .none
+    return cell
+  }
+
+  override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+    switch sections[indexPath.section].1[indexPath.row] {
+    case .rating(let value): draft.ratings.formSymmetricDifference([value])
+    case .subject(let value): draft.subjects.formSymmetricDifference([value])
+    case .folder(let value): draft.folders.formSymmetricDifference([value])
+    case .format(let value): formats.formSymmetricDifference([value])
+    }
+    refresh()
   }
 }

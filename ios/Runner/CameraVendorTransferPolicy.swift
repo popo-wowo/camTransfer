@@ -1,5 +1,86 @@
 import Foundation
 
+/// The only resume facts currently supported by the reference-app evidence.
+/// Fujirama probes the object from offset zero, compares the probe with the
+/// existing partial file, and resumes only at a camera transfer-window
+/// boundary.  This policy deliberately does not use a filename, date, format,
+/// or model as an object identity signal.
+enum CameraVendorDownloadResumePolicy {
+  static let zeroOffsetProbeByteCount = 64 * 1024
+
+  enum Decision: Equatable {
+    case startOver(String)
+    case resume(resumeFrom: Int, retainedPrefixLength: Int)
+  }
+
+  static func decide(
+    partialFile: Data,
+    zeroOffsetProbe: Data,
+    expectedSize: UInt64?,
+    transferWindow: UInt32?
+  ) -> Decision {
+    guard !partialFile.isEmpty else {
+      return .startOver("no-partial-file")
+    }
+    if let expectedSize, expectedSize > 0, UInt64(partialFile.count) >= expectedSize {
+      return .startOver("partial-file-is-complete")
+    }
+    guard let transferWindow, transferWindow > 0 else {
+      return .startOver("missing-d235-transfer-window")
+    }
+
+    let probeLength = min(zeroOffsetProbeByteCount, partialFile.count)
+    guard zeroOffsetProbe.count >= probeLength else {
+      return .startOver("incomplete-zero-offset-probe")
+    }
+    guard partialFile.prefix(probeLength) == zeroOffsetProbe.prefix(probeLength) else {
+      return .startOver("zero-offset-probe-does-not-match")
+    }
+
+    let window = Int(transferWindow)
+    let resumeFrom = (partialFile.count / window) * window
+    guard resumeFrom > 0 else {
+      return .startOver("partial-file-before-window-boundary")
+    }
+    return .resume(
+      resumeFrom: resumeFrom,
+      retainedPrefixLength: min(resumeFrom, partialFile.count)
+    )
+  }
+}
+
+enum CameraVendorDownloadWindowPolicy {
+  static func requestSize(
+    offset: UInt64, remaining: UInt64, selectedReadSize: UInt32, transferWindow: UInt32?
+  ) -> UInt32 {
+    let selected = min(remaining, UInt64(selectedReadSize))
+    guard let transferWindow, transferWindow > 0 else {
+      return UInt32(selected)
+    }
+    let window = UInt64(transferWindow)
+    let offsetInWindow = offset % window
+    let remainingInWindow = window - offsetInWindow
+    return UInt32(min(selected, remainingInWindow))
+  }
+}
+
+enum CameraVendorPtpRecoveryNetworkPolicy {
+  static func canReuseObservedBinding(
+    expectedInterface: String,
+    expectedIPv4: String,
+    currentInterface: String?,
+    currentIPv4: String?
+  ) -> Bool {
+    guard !expectedInterface.isEmpty,
+          CameraVendorNetworkUtils.isUsableWifiIPv4Address(expectedIPv4),
+          currentInterface == expectedInterface,
+          currentIPv4 == expectedIPv4 else {
+      return false
+    }
+    return true
+  }
+}
+
 enum CameraVendorPartialObjectRequestPolicy {
   /// Conservative default for formats/modes not yet verified against XApp.
   static let referenceAppInitialReadSize: UInt32 = 1 * 1_048_576
@@ -255,7 +336,7 @@ enum CameraVendorTransferChunkProfile {
   static func shouldFallback(after error: Error, sessionIsConnected: Bool) -> Bool {
     guard sessionIsConnected else { return false }
     let error = error as NSError
-    return error.domain == "CameraVendorPtpSession" && (0x2000...0x2FFF).contains(error.code)
+    return error.domain == "FujifilmPtpWireTransport" && (0x2000...0x2FFF).contains(error.code)
   }
 }
 

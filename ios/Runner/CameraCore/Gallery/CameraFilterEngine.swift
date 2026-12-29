@@ -22,8 +22,9 @@ enum CameraFilterEngine {
         return .allCatalog
       }
       if requestedFormats.contains(.heif) {
-        // HEIF uses subtractBaseline: camera PTP set difference is fast,
-        // no per-handle ObjectInfo needed.
+        // HEIF retains the verified set-difference transaction. Fujirama and
+        // XApp consume MOV/MP4 as the camera-returned filtered directory, so
+        // movie formats must remain direct queries.
         return .subtractBaseline(requestedFormats)
       }
       return .exactFormats(requestedFormats)
@@ -82,6 +83,8 @@ enum CameraFilterEngine {
       return true
     case .notDownloaded:
       return !downloadedHandles.contains(handle)
+    case .downloaded:
+      return downloadedHandles.contains(handle)
     }
   }
 

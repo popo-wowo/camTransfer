@@ -5,6 +5,7 @@ struct CameraVendorPairedCameraRecord: Codable, Equatable {
   let deviceName: String
   let serialNumber: String
   let connectedDeviceName: String?
+  let firmwareVersion: String?
   let appVariant: CameraVendorAppVariant
   let preferredWifiNetwork: CameraVendorWifiNetworkConfiguration?
   let systemBluetoothPairingValidatedAt: Date?
@@ -14,6 +15,7 @@ struct CameraVendorPairedCameraRecord: Codable, Equatable {
     deviceName: String,
     serialNumber: String,
     connectedDeviceName: String? = nil,
+    firmwareVersion: String? = nil,
     appVariant: CameraVendorAppVariant,
     preferredWifiNetwork: CameraVendorWifiNetworkConfiguration?,
     systemBluetoothPairingValidatedAt: Date? = nil
@@ -22,6 +24,7 @@ struct CameraVendorPairedCameraRecord: Codable, Equatable {
     self.deviceName = deviceName
     self.serialNumber = serialNumber
     self.connectedDeviceName = connectedDeviceName
+    self.firmwareVersion = firmwareVersion
     self.appVariant = appVariant
     self.preferredWifiNetwork = preferredWifiNetwork
     self.systemBluetoothPairingValidatedAt = systemBluetoothPairingValidatedAt
@@ -29,11 +32,42 @@ struct CameraVendorPairedCameraRecord: Codable, Equatable {
 
   var connectionSummary: CameraVendorConnectionSummary {
     CameraVendorConnectionSummary(
-      deviceName: deviceName,
+      deviceName: CameraVendorCameraNamePolicy.resolve(
+        observedName: deviceName,
+        serialNumber: serialNumber,
+        peripheralID: peripheralID
+      ),
       serialNumber: serialNumber,
       connectedDeviceName: connectedDeviceName ?? CameraVendorHandshakeIdentityPolicy.currentConnectedDeviceName(),
       preferredWifiNetwork: preferredWifiNetwork
     )
+  }
+
+  var resolvedDisplayName: String {
+    CameraVendorCameraNamePolicy.resolve(
+      observedName: deviceName,
+      serialNumber: serialNumber,
+      peripheralID: peripheralID
+    )
+  }
+}
+
+enum CameraVendorCameraNamePolicy {
+  static func resolve(observedName: String?, serialNumber: String?, peripheralID: UUID?) -> String {
+    if let observedName = normalized(observedName), !observedName.isEmpty {
+      return observedName
+    }
+    if let serialNumber = normalized(serialNumber), !serialNumber.isEmpty, serialNumber != "-" {
+      return "相机 \(serialNumber.suffix(6))"
+    }
+    if let peripheralID {
+      return "相机 \(peripheralID.uuidString.prefix(8))"
+    }
+    return "相机"
+  }
+
+  private static func normalized(_ value: String?) -> String? {
+    value?.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
 
@@ -42,8 +76,12 @@ enum CameraVendorStoredPairingPolicy {
     guard let wifi = record.preferredWifiNetwork else {
       return false
     }
-    return !wifi.ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !wifi.passphrase.isEmpty
+    return IOSCameraWifiCredential.official(
+      ssid: wifi.ssid,
+      passphrase: wifi.passphrase,
+      bssid: wifi.bssid,
+      source: .bleHandshake
+    ) != nil
   }
 
   static func hasVerifiedSystemBluetoothPairing(record: CameraVendorPairedCameraRecord) -> Bool {
@@ -176,10 +214,33 @@ final class CameraVendorPairedCameraStore {
     return [legacyRecord]
   }
 
-  func save(_ record: CameraVendorPairedCameraRecord) {
-    var records = loadAll().filter { !isSameCamera($0, record) }
+  @discardableResult
+  func save(_ record: CameraVendorPairedCameraRecord) -> Bool {
+    let savedRecords = loadAll()
+    if let existing = savedRecords.first(where: { isSameCamera($0, record) }) {
+      // A failed metadata read is not evidence that the stored credentials or
+      // camera identity changed. Keep the last complete record across retries.
+      if CameraVendorStoredPairingPolicy.canEnterGallery(record: existing),
+         !CameraVendorStoredPairingPolicy.canEnterGallery(record: record) { return false }
+      let savedSerial = existing.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !savedSerial.isEmpty, savedSerial != "-" {
+        let newSerial = record.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newSerial.isEmpty, newSerial != "-",
+              CameraVendorStoredPairingPolicy.matchesRememberedIdentity(
+                record: existing,
+                summary: record.connectionSummary,
+                peripheralID: record.peripheralID
+              ) else { return false }
+      } else {
+        // An interrupted earlier read may have saved Wi-Fi but no serial.
+        // Enrich that record only on the same remembered BLE endpoint.
+        guard existing.peripheralID == record.peripheralID else { return false }
+      }
+    }
+    var records = savedRecords.filter { !isSameCamera($0, record) }
     records.insert(record, at: 0)
     saveAll(records)
+    return true
   }
 
   func remove(peripheralID: UUID) {
@@ -247,11 +308,43 @@ enum CameraVendorRememberedPairingPolicy {
     return rememberedPeripheralID == selectedPeripheralID
   }
 
+  /// A CoreBluetooth peripheral identifier can change after the camera's
+  /// advertising endpoint is recreated. Once the active GATT session has read
+  /// the same non-empty serial number as the remembered record, that serial is
+  /// the identity evidence used for the reconnect decision.
+  static func shouldSkipManualPairingConfirmation(
+    rememberedPeripheralID: UUID?,
+    selectedPeripheralID: UUID?,
+    rememberedSerialNumber: String?,
+    selectedSerialNumber: String?
+  ) -> Bool {
+    if shouldSkipManualPairingConfirmation(
+      rememberedPeripheralID: rememberedPeripheralID,
+      selectedPeripheralID: selectedPeripheralID
+    ) {
+      return true
+    }
+
+    guard let rememberedSerialNumber, let selectedSerialNumber else {
+      return false
+    }
+    let remembered = normalizedIdentity(rememberedSerialNumber)
+    let selected = normalizedIdentity(selectedSerialNumber)
+    guard !remembered.isEmpty, remembered != "-", !selected.isEmpty, selected != "-" else {
+      return false
+    }
+    return remembered == selected
+  }
+
   static func shouldBypassManualConfirmation(
     isRememberedPeripheral: Bool,
     isAlreadyPairedIdentificationNumber: Bool
   ) -> Bool {
     isRememberedPeripheral
+  }
+
+  private static func normalizedIdentity(_ value: String) -> String {
+    value.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
   }
 }
 
@@ -319,6 +412,20 @@ enum CameraVendorRememberedRedReconnectIdentityRejectionReason: String, Equatabl
   case missingRememberedSerial = "missing-remembered-serial"
   case missingConnectedSerial = "missing-connected-serial"
   case serialMismatch = "serial-mismatch"
+
+  var terminalFailure: CameraVendorRememberedGalleryTerminalFailure {
+    switch self {
+    case .missingRememberedSerial, .missingConnectedSerial:
+      return .incompleteHandshake
+    case .endpointMismatch, .serialMismatch:
+      return .identityMismatch
+    }
+  }
+
+  var userFacingStatus: String {
+    if terminalFailure == .incompleteHandshake { return terminalFailure.issue.reason }
+    return "相机身份校验失败，请重新配对"
+  }
 }
 
 enum CameraVendorRememberedRedReconnectIdentityDecision: Equatable {
@@ -339,12 +446,6 @@ enum CameraVendorRememberedRedReconnectIdentityPolicy {
       return .notRequired
     }
 
-    guard let rememberedPeripheralID,
-          let connectedPeripheralID,
-          rememberedPeripheralID == connectedPeripheralID else {
-      return .rejected(reason: .endpointMismatch)
-    }
-
     let rememberedSerial = normalizedSerial(rememberedSerialNumber)
     guard !rememberedSerial.isEmpty, rememberedSerial != "-" else {
       return .rejected(reason: .missingRememberedSerial)
@@ -358,6 +459,8 @@ enum CameraVendorRememberedRedReconnectIdentityPolicy {
     guard rememberedSerial == connectedSerial else {
       return .rejected(reason: .serialMismatch)
     }
+    // CoreBluetooth endpoint identifiers can rotate while the camera identity
+    // remains the same. Serial-number equality is the identity proof here.
     return .accepted
   }
 

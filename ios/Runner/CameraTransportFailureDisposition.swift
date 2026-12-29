@@ -79,7 +79,7 @@ enum CameraTransportFailureDispositionPolicy {
     if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
       return .cancelled
     }
-    if nsError.domain == "CameraVendorPtpSession", nsError.code == 15 {
+    if nsError.domain == "FujifilmPtpWireTransport", nsError.code == 15 {
       // A response transaction mismatch means the command stream is no longer
       // aligned with the physical PTP session. Reusing the lane can send later
       // commands against stale framing, so recovery must create a new session.
@@ -124,7 +124,7 @@ enum CameraTransportFailureDispositionPolicy {
   }
 
   private static func isGenericRetryableOperation(_ nsError: NSError) -> Bool {
-    nsError.domain == "CameraVendorPtpSession"
+    nsError.domain == "FujifilmPtpWireTransport"
   }
 
   private static func errorChain(_ error: NSError) -> [NSError] {

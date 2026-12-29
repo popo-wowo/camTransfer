@@ -100,6 +100,22 @@ actor CameraGalleryCatalogRuntime {
     await submit(intent, forceCameraTransaction: true, sourceOperation: .initial)
   }
 
+  /// The mutation already fetched and validated the directory. Never bootstrap
+  /// a second time or merge old metadata into an epoch with remapped handles.
+  func installPostSwitchSnapshot(
+    _ snapshot: CameraGalleryCatalogSnapshot,
+    intent: CameraGalleryFilterIntent,
+    downloadedHandles: Set<Int>
+  ) async {
+    guard !isShuttingDown, case .unavailable = currentPresentation.state,
+          activeTransactionTask == nil, repository.snapshotID == nil else { return }
+    self.downloadedHandles = downloadedHandles
+    let generation = allocateGeneration()
+    guard await queryEngine.installPostSwitchSnapshot(snapshot, intent: intent),
+          !isShuttingDown, !isTransportLost, nextGenerationRawValue == generation.rawValue else { return }
+    await install(snapshot, generation: generation, intent: intent, objectInfos: [:])
+  }
+
   func reload(
     _ intent: CameraGalleryFilterIntent,
     submissionID: CameraGalleryIntentSubmissionID
@@ -258,6 +274,7 @@ actor CameraGalleryCatalogRuntime {
       state: .transportLost(message),
       intent: currentIntent,
       items: sort(repository.items, by: currentIntent.sort),
+      membershipItems: repository.items,
       entries: repository.entries
     )
     await publishCurrentPresentation()
@@ -282,18 +299,13 @@ actor CameraGalleryCatalogRuntime {
     guard !isTransportLost, !isShuttingDown else { return }
 
     if !forceCameraTransaction,
-       repository.snapshotID != nil,
-       currentIntent.hasSameCameraMembership(as: intent) {
+       case .ready(let generation, let snapshotID) = currentPresentation.state,
+       generation.rawValue == nextGenerationRawValue,
+       repository.generation == generation,
+       repository.snapshotID == snapshotID,
+       let installedMembershipIntent,
+       installedMembershipIntent.hasSameCameraMembership(as: intent) {
       currentIntent = intent
-      guard case .ready(let generation, let snapshotID) = currentPresentation.state,
-            repository.generation == generation,
-            repository.snapshotID == snapshotID,
-            let installedMembershipIntent,
-            installedMembershipIntent.hasSameCameraMembership(as: intent) else {
-        currentPresentation = preservingCurrentState(for: intent)
-        await publishCurrentPresentation()
-        return
-      }
       currentPresentation = makeReadyPresentation()
       await publishCurrentPresentation()
       return
@@ -303,6 +315,7 @@ actor CameraGalleryCatalogRuntime {
     currentIntent = intent
     isAcceptingChildWork = false
     await thumbnailPipeline.suspendForCatalogChange()
+    guard !isShuttingDown, !isTransportLost, nextGenerationRawValue == generation.rawValue else { return }
 
     if let unsupportedReason = unsupportedReason(for: intent) {
       pendingTransaction = nil
@@ -311,6 +324,7 @@ actor CameraGalleryCatalogRuntime {
         state: .unsupported(generation: generation, reason: unsupportedReason),
         intent: intent,
         items: [],
+        membershipItems: repository.items,
         entries: []
       )
       await publishCurrentPresentation()
@@ -322,10 +336,12 @@ actor CameraGalleryCatalogRuntime {
       state: .loading(generation: generation, intent: intent),
       intent: intent,
       items: sort(repository.items, by: intent.sort),
+      membershipItems: repository.items,
       entries: repository.entries
     )
     if shouldPublishLoading {
       await publishCurrentPresentation()
+      guard !isShuttingDown, !isTransportLost, nextGenerationRawValue == generation.rawValue else { return }
     }
 
     let transaction = PendingTransaction(
@@ -355,6 +371,7 @@ actor CameraGalleryCatalogRuntime {
         rule: transaction.intent.rule,
         owner: queryOwner,
         downloadedHandles: downloadedHandles,
+        cameraConditions: transaction.intent.cameraConditions,
         usesInitialCatalogStrategy: transaction.sourceOperation == .initial
       )
       let snapshot = resolution.membershipSnapshot
@@ -364,45 +381,32 @@ actor CameraGalleryCatalogRuntime {
         "elapsedMs=\(Int(Date().timeIntervalSince(queryStartedAt) * 1000))"
       )
       guard !isShuttingDown,
+            transaction.generation.rawValue == nextGenerationRawValue,
             transaction.generation == currentPresentation.generation else {
         await finishTransactionAndStartPendingIfNeeded()
         return
       }
-      let repositoryInstallStartedAt = Date()
-      repository.install(snapshot, generation: transaction.generation)
-      CameraVendorFileLogger.log(
-        "[OBS] CATALOG_REPOSITORY_INSTALL_END generation=\(transaction.generation.rawValue) " +
-        "items=\(repository.items.count) elapsedMs=\(Int(Date().timeIntervalSince(repositoryInstallStartedAt) * 1000))"
+      await install(
+        snapshot,
+        generation: transaction.generation,
+        intent: transaction.intent,
+        objectInfos: resolution.authoritativeObjectInfos
       )
-      installedMembershipIntent = transaction.intent
-      currentIntent = transaction.intent
-      currentPresentation = makeReadyPresentation()
-      downloadedProjectionNeedsPublish = false
-      await thumbnailPipeline.install(
-        catalogIdentity: CameraGalleryCatalogIdentity(
-          cameraID: cameraID,
-          sessionEpoch: queryEngine.sessionEpoch,
-          generation: transaction.generation,
-          snapshotID: snapshot.snapshotID
-        ),
-        membership: snapshot.items.map(\.handle),
-        reusableObjectInfos: resolution.authoritativeObjectInfos
-      )
-      isAcceptingChildWork = hdPreviewSuspensionCount == 0 && downloadSuspensionCount == 0
-      await publishCurrentPresentation()
     } catch is CancellationError {
       // A cancelled transaction may still finish mandatory transport cleanup.
       // It never publishes and the latest pending intent is started below.
     } catch let failure as CameraGalleryCatalogTransactionFailure {
       guard !isShuttingDown,
+            transaction.generation.rawValue == nextGenerationRawValue,
             transaction.generation == currentPresentation.generation else {
         await finishTransactionAndStartPendingIfNeeded()
         return
       }
       currentPresentation = CameraGalleryPresentation(
         state: .failed(generation: transaction.generation, failure: failure.catalogFailure),
-        intent: transaction.intent,
+        intent: installedMembershipIntent ?? transaction.intent,
         items: [],
+        membershipItems: repository.items,
         entries: []
       )
       await publishCurrentPresentation()
@@ -417,6 +421,7 @@ actor CameraGalleryCatalogRuntime {
         return
       }
       guard !isShuttingDown,
+            transaction.generation.rawValue == nextGenerationRawValue,
             transaction.generation == currentPresentation.generation else {
         await finishTransactionAndStartPendingIfNeeded()
         return
@@ -428,14 +433,47 @@ actor CameraGalleryCatalogRuntime {
       )
       currentPresentation = CameraGalleryPresentation(
         state: .failed(generation: transaction.generation, failure: failure),
-        intent: transaction.intent,
+        intent: installedMembershipIntent ?? transaction.intent,
         items: [],
+        membershipItems: repository.items,
         entries: []
       )
       await publishCurrentPresentation()
       await reportTransportEvidence(failure)
     }
     await finishTransactionAndStartPendingIfNeeded()
+  }
+
+  private func install(
+    _ snapshot: CameraGalleryCatalogSnapshot,
+    generation: CameraGalleryGenerationID,
+    intent: CameraGalleryFilterIntent,
+    objectInfos: [Int: CameraGalleryObjectInfoResult]
+  ) async {
+    let repositoryInstallStartedAt = Date()
+    repository.install(snapshot, generation: generation)
+    CameraVendorFileLogger.log(
+      "[OBS] CATALOG_REPOSITORY_INSTALL_END generation=\(generation.rawValue) " +
+      "items=\(repository.items.count) elapsedMs=\(Int(Date().timeIntervalSince(repositoryInstallStartedAt) * 1000))"
+    )
+    installedMembershipIntent = intent
+    currentIntent = intent
+    currentPresentation = makeReadyPresentation()
+    downloadedProjectionNeedsPublish = false
+    await thumbnailPipeline.install(
+      catalogIdentity: CameraGalleryCatalogIdentity(
+        cameraID: cameraID,
+        sessionEpoch: queryEngine.sessionEpoch,
+        generation: generation,
+        snapshotID: snapshot.snapshotID
+      ),
+      membership: snapshot.items.map(\.handle),
+      reusableObjectInfos: objectInfos
+    )
+    guard !isShuttingDown, !isTransportLost,
+          generation.rawValue == nextGenerationRawValue else { return }
+    isAcceptingChildWork = hdPreviewSuspensionCount == 0 && downloadSuspensionCount == 0
+    await publishCurrentPresentation()
   }
 
   private func finishTransactionAndStartPendingIfNeeded() async {
@@ -590,31 +628,8 @@ actor CameraGalleryCatalogRuntime {
       state: .ready(generation: generation, snapshotID: snapshotID),
       intent: currentIntent,
       items: items,
+      membershipItems: repository.items,
       entries: items.compactMap { entriesByHandle[$0.handle] }
-    )
-  }
-
-  private func preservingCurrentState(
-    for intent: CameraGalleryFilterIntent
-  ) -> CameraGalleryPresentation {
-    let state: CameraGalleryCatalogState
-    switch currentPresentation.state {
-    case .loading(let generation, _):
-      state = .loading(generation: generation, intent: intent)
-    case .unsupported(let generation, let reason):
-      state = .unsupported(generation: generation, reason: reason)
-    case .failed(let generation, let failure):
-      state = .failed(generation: generation, failure: failure)
-    case .transportLost(let message):
-      state = .transportLost(message)
-    case .ready, .unavailable:
-      return currentPresentation
-    }
-    return CameraGalleryPresentation(
-      state: state,
-      intent: intent,
-      items: [],
-      entries: []
     )
   }
 
@@ -644,5 +659,73 @@ actor CameraGalleryCatalogRuntime {
       "submission=\(submissionID.rawValue) items=\(presentation.items.count) " +
       "loading=\(presentation.isLoading) elapsedMs=\(Int(Date().timeIntervalSince(startedAt) * 1000))"
     )
+  }
+}
+
+
+/// Owns catalog epoch, object-info cache and capability publication for one
+/// physical PTP session.  Gallery composition delegates state invalidation here
+/// so download and transport code cannot accidentally retain stale handles.
+struct CameraGalleryDownloadObjectMetadata: Equatable, Sendable {
+  let handle: Int
+  let storageID: UInt32
+  let formatCode: UInt16
+  let compressedSize: UInt32
+  let thumbCompressedSize: UInt32
+  let filename: String
+  let captureDate: String
+  let orientation: Int?
+}
+
+final class FujifilmGalleryCatalogState {
+  private let lock = NSLock()
+  private var currentEpoch = UUID()
+  private var objectInfoCache: [Int: CameraGalleryDownloadObjectMetadata] = [:]
+  private var currentCapabilities = GalleryCapabilities.empty
+
+  var epoch: UUID { lock.withLock { currentEpoch } }
+  var capabilities: GalleryCapabilities { lock.withLock { currentCapabilities } }
+
+  func resetForPhysicalSession() {
+    lock.withLock {
+      currentEpoch = UUID()
+      objectInfoCache.removeAll(keepingCapacity: false)
+      currentCapabilities = .empty
+    }
+  }
+
+  func setCapabilities(_ value: GalleryCapabilities) {
+    lock.withLock { currentCapabilities = value }
+  }
+
+  func setCapabilities(_ value: GalleryCapabilities, ifCurrentEpoch epoch: UUID) {
+    lock.withLock {
+      guard currentEpoch == epoch else { return }
+      currentCapabilities = value
+    }
+  }
+
+  func compressedSize(for handle: Int) -> UInt32? {
+    lock.withLock { objectInfoCache[handle]?.compressedSize.nonzero }
+  }
+
+  func epochAndCompressedSize(for handle: Int) -> (UUID, UInt32?) {
+    lock.withLock { (currentEpoch, objectInfoCache[handle]?.compressedSize.nonzero) }
+  }
+
+  func epochAndDownloadMetadata(for handle: Int) -> (UUID, CameraGalleryDownloadObjectMetadata?) {
+    lock.withLock {
+      guard let info = objectInfoCache[handle] else {
+        return (currentEpoch, nil)
+      }
+      return (currentEpoch, info)
+    }
+  }
+
+  func store(_ info: CameraGalleryDownloadObjectMetadata, ifCurrentEpoch epoch: UUID) {
+    lock.withLock {
+      guard currentEpoch == epoch else { return }
+      objectInfoCache[info.handle] = info
+    }
   }
 }
