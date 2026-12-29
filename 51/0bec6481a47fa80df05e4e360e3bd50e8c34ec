@@ -1,0 +1,356 @@
+ios/Runner/FujifilmGalleryEngine.swift
+  0e721a9e45f03d8c 3-17,34,36,132,138,147,153,168,177,283-288,290-329,334-336,346-350,352-355,361-368,380,398-412,415-418,469-472,479,481-483,486-495,513-516,553-556,561-573,686,691,697,701,705,709,713,726,729,737,748-758,776,785,795-796,815-822,824-825,827,829,831-832,861,910,918,922-925,1013,1035,1040,1045,1048,1058,1061,1083-1084,1091-1093,1098,1113-1115,1120,1128,1135,1137,1144-1157,1199-1200
+  ae020be75dbd3bb8 289,333
+  b5f23dfb675582b7 137
+ios/Runner/CameraVendorPairingProbe.swift
+  b5f23dfb675582b7 6,12-15,29-30
+ios/Runner/CameraCore/Connection/CameraCaptureEvidence.swift
+  b5f23dfb675582b7 1-50
+ios/Runner/NativeCameraInformationViewController.swift
+  b5f23dfb675582b7 1-235
+ios/Runner/CameraCore/Gallery/CameraGalleryModule.swift
+  b5f23dfb675582b7 3-28,35,42-43,50,58
+ios/Runner/FujifilmDownloadTransport.swift
+  0e721a9e45f03d8c 99,175-176,209,213-218,255,302-304,313,337-348
+ios/Runner/NativeGalleryViewController.swift
+  b5f23dfb675582b7 105-106,360-373,597-598,650-652,672-689,708,813-814,819,835-840,1288,1311,1321-1537,1556-1563,1576,1663,1846,1955,1957,1971,1988,2155,2171,2176,2232-2246,2248-2276,2280,2291-2293,2325-2326,2350,2361-2447,2477-2480,2489,2505-2506,2511,2518,2526-2527,2615-2621,2623,2625-2628,2673-2677,2688-2695,2719-2720,2731-2736,2754,2756-2762,2878,2967-2971,2982,3061,3185-3186,3189-3190,3193-3194,3197-3198,3201,3209,3250-3251,3915,3956,3989,4560,4587-4591,4667,4685-4689,4706,4714,4754-4882
+ios/Runner/NativeConnectViewController.swift
+  b5f23dfb675582b7 287-301,673-697,775-776,823-875,1044,1063-1067,1192-1193,1196-1199,1214-1215,1219,1221-1227,1233,1243-1248,1399-1403,1414,1501-1523,1530-1534,1663-1665,1801-1804,1823,1935-1941,1950,2004-2013,2338,2414-2418,2500,2503-2544,2560-2562,2588-2590,2593-2601,2603-2604,2609-2634,2731,2745-2753
+ios/Runner/NativeGalleryPolicies.swift
+  b5f23dfb675582b7 1572-1578,1766-1768,1770
+docs/superpowers/specs/2026-07-30-ios-gallery-shared-filter-dual-loader-design.md
+  6bdfebe595ff64e5 5-7
+ios/Runner/CameraCore/Connection/CameraRuntimeCompatibilityModels.swift
+  b5f23dfb675582b7 1-220
+ios/Runner/CameraVitalTransfer.swift
+  b5f23dfb675582b7 1-261
+ios/Runner/CameraVitalStatistics.swift
+  b5f23dfb675582b7 1-153
+ios/Runner/CameraSessionTransferExecutor.swift
+  b5f23dfb675582b7 4-82,85-87,99-101,105-109,115-143,147-151,197-204,209,214-225,253-260,306-310,340-346,410,414-415,417-420,429-430,441,447-450,491,519-520,544,583,587,593-596,629-630,700,705,708-732,820-821,823,825,838-839,844,846,848,858-865,867,874,889-926,928-936,945-960,1013-1020,1046-1051,1063,1077-1079,1083-1085,1089-1091,1097-1099,1103-1105,1108-1113,1116-1125,1136-1148,1152-1154,1185,1189-1194,1206-1211,1236-1268
+ios/Runner/CameraSessionBackgroundSupervisor.swift
+  b5f23dfb675582b7 148
+ios/Runner/CameraCore/Download/CameraDownloadModule.swift
+  b5f23dfb675582b7 13-235
+ios/Runner/CameraVendorGalleryMainlineSessionLoader.swift
+  b5f23dfb675582b7 7-27,54-55,60-61,65-66,77,85,95,107,112-113,123-124,128,164-168,170,172-218,220-253,255-288,290-346,348-364,366-369,371,375-376,381-388,392-393,401-402,411-416,418,422-429,447-454,458-461,516,582,604
+ios/Runner/CameraCore/Gallery/CameraCatalogQueryEngine.swift
+  b5f23dfb675582b7 14-18,25,46-65,70,75-81,89-91,94,97,105,114-115,122,125,141-185,192-197,199-203,205-209,211-215,219-235,243,252-254,256-261,263,266,359,361-385
+ios/Runner/CameraCore/Gallery/CameraDarkroomModels.swift
+  b5f23dfb675582b7 1-45
+ios/Runner/CameraCore/Gallery/CameraLocalMediaAsset.swift
+  b5f23dfb675582b7 1-33
+ios/Runner/NativeGalleryHDPreviewSession.swift
+  b5f23dfb675582b7 169-170
+ios/RunnerTests/CameraRemoteCaptureProductionTests.swift
+  b5f23dfb675582b7 1-277
+ios/RunnerTests/CameraRuntimeCompatibilityModelsTests.swift
+  b5f23dfb675582b7 1-1506
+ios/Runner/CameraCore/Connection/CameraVendorPtpPhaseAdapter.swift
+  b5f23dfb675582b7 1-121
+ios/Runner/CameraVendorPtpProtocol.swift
+  b5f23dfb675582b7 46,76,205,402-449,452-460,464-469,472-474,523-535
+ios/Runner/CameraCore/Connection/CameraCompatibility.swift
+  b5f23dfb675582b7 310,330,358-359,363
+ios/Runner/NativeScanViewController.swift
+  b5f23dfb675582b7 926,932,934-935,947,952-953,960,966,971,996-1032,1050,1057-1061,1160,1162-1168,1170,1193-1194,1198-1207,1213-1215,1220,1225-1228,1279-1280,1283-1284,1287-1292
+ios/Runner/CameraCore/Gallery/CameraFilterEngine.swift
+  b5f23dfb675582b7 25-27,86-87
+ios/Runner/CameraVendorConnectFlowBridge.swift
+  b5f23dfb675582b7 6,9-31,116-120,123,125,127-128,146-148,153,164-201,206-214,224-225,227-233,265,276,318,330-331,339-340,346-348,352-354,356,380,392-406,409-411,413,417-419,425,433-434,436-437,439,441-444,464-476,485,487,496,499-500,507,510,562,569-576,578-580,594-595,607-608,619-621,623-627,631-633,635-645,647-655,658-659
+ios/Runner/CameraCore/Connection/CameraCaptureOperations.swift
+  b5f23dfb675582b7 1-205
+ios/Runner/CameraVendorTransferPolicy.swift
+  b5f23dfb675582b7 3-83,339
+ios/Runner/CameraAdapters/Core/CameraAdapter.swift
+  b5f23dfb675582b7 9,15-94,97-98,100-145
+ios/Runner/CameraCore/Gallery/CameraMediaFilterRule.swift
+  b5f23dfb675582b7 7-36,44-45,57,103
+docs/cross-platform-refactor-audit.md
+  6bdfebe595ff64e5 3-9
+ios/RunnerTests/CameraDarkroomTests.swift
+  b5f23dfb675582b7 1-262
+ios/Runner/CameraCore/Connection/FujifilmPairingEngine.swift
+  b5f23dfb675582b7 3-9,11-13,15-16,19-21,23-25,27-30,32-42,44-54,56-76,78-80,83-110,112,114-124,127
+ios/Runner/CameraAdapters/Fujifilm/FujifilmProtocolEngine.swift
+  b5f23dfb675582b7 17,31-49,58-61,78,87-90,175,199,229,306-307,314-315,318-319,333,351,360-364,368,372,404-405,427,433,449,451,454,460-462,466,474-476,483-484,503,516,529-536,539,543-544,569,573,575-576,580,587,599,613,616-618,654,675
+ios/RunnerTests/CameraOperationPresentationAdapterTests.swift
+  b5f23dfb675582b7 1-26
+ios/Runner/CameraCore/Connection/CameraRememberedConnectionFlowDriver.swift
+  b5f23dfb675582b7 16-22,47
+ios/Runner/ProAccessController.swift
+  b5f23dfb675582b7 281-292,304-310,316
+ios/Runner/CameraCore/Connection/CameraLiveViewStream.swift
+  b5f23dfb675582b7 1-105
+ios/Runner/CameraVendorCatalogPolicy.swift
+  b5f23dfb675582b7 7,9-52,56-103,107-219,253-255,353-363,381-410,448-449,490,497-500,519-558
+ios/Runner/CameraCore/Connection/CameraProductionConnectionFacade.swift
+  b5f23dfb675582b7 1-92
+ios/Runner/CameraAdapters/Core/CameraGalleryTransportContracts.swift
+  b5f23dfb675582b7 1-772
+ios/RunnerTests/CameraLiveViewStreamTests.swift
+  b5f23dfb675582b7 1-161
+ios/Runner/FujifilmBleTransport.swift
+  0e721a9e45f03d8c 19,28-29,38-44,63-64,166,190-194,200,220-228,377-378,386-389,502,888-895,951,1015,1024-1039,1042-1046,1052,1440-1461,1785-1788,1790,1796-1797,1843-1844,1863-1868,2054,2094,2238-2290,2505-2507,2511-2512,2515-2517,2520-2522,2526-2529,2568,2657-2774,2832-2833,3016,3039,3069-3073,3086,3091-3092,3095,3098,3102-3103,3107,3165-3177,3179,3183-3186,3219-3225,3284-3293,3295-3297,3319,3325-3331,3451-3462,3477,3480,3580-3604,3606-3607,3621-3629,3631-3635,3637-3643,3646-3651,3724,3747,3751,3840,3991-4003,4005-4007,4070,4084,4124,4140,4149,4185-4192,4217,4358-4361,4364-4371,4380,4390-4394,4397-4401,4404,4409-4420,4427-4432,4434-4435,4445-4446,4462-4466,4473-4474,4482,4487-4496,4526-4541,4543-4562,4564-4596,4598-4604,4619,4623,4675-4678,4737,4924,4953-4975,5010,5065-5076,5086-5095,5101-5102,5143-5144,5147-5150,5392-5395,5405-5415,5427-5428,5481-5496,5513-5516,5527,5538-5549,5574,5589-5592,5599,5661,5672,5678-5679,5784-5789,5854-5857,5922-5923,5992,6050,6054,6122
+  b5f23dfb675582b7 2530
+ios/RunnerTests/RunnerTests.swift
+  b5f23dfb675582b7 999,1033,1038,1767,1785,2024,2048,2074,2088,2104,2125,2140,2155,2257,2281,2342,3426,3428,3490,3493,3638,3656-3699,3764,3773,3791,3811,3831,3842-3844,4018,4053,4063,4069,4076,4086,4097-4124,4352,4363,4391,4398,4407,4459-4462,4539,4604-4631,4884-4910,4932,4938-4945,4947,4952,4966-5005,5007-5008,5049,5084,5086-5089,5091,5168,5184,5189,5277,5296,5306,5323,5338,5345,5360-5371,5376,5379,5402,5405,5428,5444,5532,5536,5546-5549,5552-5557,5624-5683,5756-5757,5761-5763,5806,5810-5811,5813-5814,5843,6390,6396,6407-6408,6418-6419,6572-6588,6591,6597,6603,6650,6667,6726,6743,6865,6932,6952-7001,7065-7066,7082,7195-7255,7448,7465,7474,7488,7510,7521,7524,7527,7534,7541,7559-7560,7604,7606,7609,7613,7616,7620,7704,7720,7736,7750,7770-7772,7790,7801,7804,7829,7866,7882-7885,7893-7894,7896,7899,7938,7944,7949,7954-7958,7962,7967,7969,7972,7975-7977,7980,7984,7997,8000,8012,8021,8028-8029,8096,8157,8166,8179,8182,8188,8203,8206-8208,8210,8212,8214,8216,8225-8227,8334,8337-8338,8354,8356,8366,8386,8445,8453-8454,8460,8463,8465,8469-8470,8473,8482,8497,8538-8568,8722-8756,8867-8885,8908,8954-8955,9293-9388,9582-9587,9589-9592,9888,9938,9960,9962,10210-10224,10515-10589,10716-10752,10847-10848,10985-10986,10990-11000,11004-11015,11082,11090,11095,11108-11109,11281,11303,11323,11340,11358,11378,11396,11415,11446,11464,11481,11494,11515,11797,11807,12054-12281,12459,12465,12470,12472,12476-12487,12490-12498,12505-12506,12508,12519-12520,12533,12545-12546,12556,12561-12562,12570,12708-12729,12760-12774,12999,13003-13004,13010-13011,13014,13018,13020,13023,13108,13223,13229,13285-13286,13299-13300,13356-13357,13359,13362,13723-13729,13744-13752,13784-13792,13807-13815,14398,14420-14425,14508,14715,14818,14849,14883,15804,15819-15820,15827,15830-15832,15836-15839,15841-15842,15848-15897,15902-15903,15908,16012,16019,16049,16077,16437-16438,16441,16456-16457,16467,18067,18078-18079,18142,18210,18233,18261,18278,18294,18310,18334,18341,18351,18449-18450,18453,18466,18482,18490,18507-18508,18691,18693,18696,18727-18729,18734-18735,18753-18754,18756,18821,18831-18832,18834,18838,18951-18953,19044-19045,19047,19056,19173-19175,19184,19436,19800,19828,19890,19893,19897,20278,20365-20366,20388-20389,20391-20392,20398-20438,20443-20444,20455-20456,20467-20468,20484-20485,20846-20862,21223,21538,21822,21837-21838,21840,21848,21850,21863,21865,21883,21889,21899,21907,21918,21920,21923,21940,21942,22027,22057,22076,22097,22129,22199,22826-22857,22901-22987,23377-23381,23385,23410-23412,24000-24085,24239-24258,25707,25774,26108,26119,26280-26482,26493,26498-26503,26526-26527,26566,26569-26571,26578-26595,26612-26613,26673-26674,26881-26883,27423-27424,28205,28289,28297,28299,28309,28342,28877,28913,28941-28947,28949-28950,28980-29006,29020,29062,29069-29088,29162,29370-29439,29448,29453-29497,29507,29560-29561,29590,29622,29657,29681,29696,29770,29842,30165,30170,30195,30218,30605,30607,30616,30758,30787,30976,30996,31011,31057-31058,31061,31076-31089,31110,31115,31146-31152,31155-31157,31160-31161,31164-31175,31180,31195-31197,31209,31214,31216,31219,31226-31227,31332-31333,31337-31341,31344,31346,31452,31476-31519,31521,31561,31563,31576,31582-31583,31587,31594,31614,31622,31624,31637,31729,31731,31857,31870,31892,31926,32099,32114,32124,32140,32169,32171,32231-32301,32304,32306,32356,32358,32403,32439,32469-32470,32625-32626,32883,32887,32890,32911,33236,33238,33472-33514,33975,33997-34007,34019,34023,34028,34033,34202-35981
+ios/Runner/CameraCore/Connection/CameraVendorWifiPhaseAdapter.swift
+  b5f23dfb675582b7 1-91
+ios/Runner/CameraCore/Models/CameraCoreModels.swift
+  b5f23dfb675582b7 60,62-77
+ios/Runner/CameraSessionRecoveryStore.swift
+  b5f23dfb675582b7 94-95,103-107,110-125
+ios/Runner/CameraCore/Connection/FujifilmWifiHandoverCoordinator.swift
+  b5f23dfb675582b7 1-347
+ios/Runner/CameraTransportFailureDisposition.swift
+  b5f23dfb675582b7 82,127
+ios/Runner/CameraSessionRuntime.swift
+  b5f23dfb675582b7 26,39-51,67,74,295-366,369-370,372-425,429-510,517-520,647-650,711-714,733,778-782,818-822,848,898-920,922,927,953-954,1137-1139,1186,1308-1333,1335-1336,1374,1380,1470-1474,1482,1508-1510,1523-1530,1555-1557,1569-1571,1578-1613,1773-1775,1809-1811,1829-1835,1852,1859-1866,1902-1903,1965,2057,2086-2088,2128-2142,2150,2169-2176,2207-2211,2300,2327
+ios/Runner/CameraCore/Connection/CameraOperationPresentationAdapter.swift
+  b5f23dfb675582b7 1-37
+ios/Runner/CameraCore/Gallery/CameraGalleryCatalogModels.swift
+  b5f23dfb675582b7 116,125-151,157-159,166-170,173,194,199,222-224,231-235,239,243,305-309,316,391
+ios/Runner/CameraCore/Gallery/CameraGalleryCatalogRuntime.swift
+  b5f23dfb675582b7 103-118,277,302-307,318,327,339,344,374,384,389-393,400,407,409,424,436,438,447-478,631,664-729
+ios/Runner/CameraVendorWifiPolicy.swift
+  b5f23dfb675582b7 48-49,52,55,57,73-91,99-101,106-117,254-256,262-268,272,274-275,277,279-292,294-319
+ios/Runner/CameraCore/Connection/CameraConnectionEngineContracts.swift
+  b5f23dfb675582b7 1-1318
+ios/Runner/CameraVendorSecureHandshake.swift
+  b5f23dfb675582b7 98-106,117-118,122,128-153
+ios/Runner/NativePhotoPreviewViewController.swift
+  b5f23dfb675582b7 1286-1288
+ios/Runner/NativeAutoDownloadSettingsViewController.swift
+  b5f23dfb675582b7 79,143,148-149
+ios/Runner/FujifilmPtpObjectTransferAdapter.swift
+  b5f23dfb675582b7 3,90,109,133,158,162,211,221,237,241,259,275,300,342,443,494,508,525,645,657,770-771,829-830,832-833,982,995,1022,1056,1337-1357,1380
+ios/Runner/CameraCore/Connection/CameraConnectionStateMachine.swift
+  b5f23dfb675582b7 207-223
+ios/Runner/CameraCore/Orchestration/CameraConnectFlowRuntime.swift
+  b5f23dfb675582b7 17
+ios/Runner.xcodeproj/project.pbxproj
+  b5f23dfb675582b7 16-18,25,43,45-47,84,104-131,179-181,210-212,222,248,253,265-292,322,327,331-333,335-336,346-348,374-389,396,404-408,446,482-485,686-690,715-734,742,773,778,782-784,786-788,800-802
+ios/Runner/CameraAdapters/Fujifilm/FujifilmCompatibility.swift
+  b5f23dfb675582b7 141-142,152-154,171-172,186,192,269,747,750,759-760
+ios/Runner/CameraCore/Connection/CameraVendorWifiTransport.swift
+  b5f23dfb675582b7 1-183
+ios/Runner/FujifilmPtpSessionEngine.swift
+  b5f23dfb675582b7 1-768
+ios/Runner/CameraCore/Gallery/CameraDarkroomEngine.swift
+  b5f23dfb675582b7 1-58
+ios/Runner/CameraCore/Gallery/CameraGalleryThumbnailPipeline.swift
+  b5f23dfb675582b7 21-23,203,347-353,357-359,361-372
+ios/Runner/CameraCore/Connection/FujifilmActivationEngine.swift
+  b5f23dfb675582b7 1-96
+ios/Runner/FujifilmPtpGalleryProtocolAdapter.swift
+  b5f23dfb675582b7 1-1777
+ios/Runner/CameraCore/Connection/CameraRuntimeFactsStore.swift
+  b5f23dfb675582b7 1-288
+ios/Runner/CameraCore/Connection/FujifilmCaptureChannelAdapter.swift
+  b5f23dfb675582b7 1-117
+ios/Runner/CameraCore/Connection/CameraProductionEngineAdapters.swift
+  b5f23dfb675582b7 3-20,23-26,28-31,34-41,44-54,57,59-60,63-65,68-70,73-75,78-79
+ios/Runner/FujifilmPtpWireTransport.swift
+  0e721a9e45f03d8c 1-429,431-889,891,893-1749
+  b5f23dfb675582b7 430,890
+  8f87260e535a91c0 892
+ios/Runner/CameraCore/Connection/CameraConnectionFlowGuards.swift
+  b5f23dfb675582b7 14,25-26
+ios/Runner/CameraCore/Gallery/CameraLocalMediaAssetStore.swift
+  b5f23dfb675582b7 1-154
+ios/Runner/CameraCore/Gallery/CameraGallerySession.swift
+  b5f23dfb675582b7 23-24,39,92,97-98,103-131,133-135,141,158,199,218,254,260,313-314,316-321,344-347
+ios/Runner/CameraVendorPairingStore.swift
+  b5f23dfb675582b7 8,18,27,35-39,45-71,79-84,217-240,243,311-338,345-348,415-428,462-463
+ios/Runner/CameraVendorPtpSocket.swift
+  b5f23dfb675582b7 126-208,262-264,266-270,320-330,398-416,438-443,448-464
+ios/Runner/CameraAdapters/Fujifilm/FujifilmCameraAdapter.swift
+  b5f23dfb675582b7 12-18
+ios/Runner/CameraAutoDownloadRule.swift
+  b5f23dfb675582b7 25-26,46-50,63
+ios/Runner/CameraCore/Connection/CameraCaptureCoordinator.swift
+  b5f23dfb675582b7 1-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.0-codex",
+  "base_commit_sha": "510bec6481a47fa80df05e4e360e3bd50e8c34ec",
+  "prompts": {
+    "0e721a9e45f03d8c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27f51-1554-72b2-8f5e-977f85eae889",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 38821,
+      "total_deletions": 8256,
+      "accepted_lines": 18066,
+      "overriden_lines": 212,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/e4cb22d1a2bcf6601a100bfaadc4703dc0064f11aca10f252db18d9479507a6e"
+    },
+    "1834e0961ff3486f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0c2dc-9381-7b02-9f8d-bcf8096ce3b7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 813,
+      "overriden_lines": 27
+    },
+    "6bdfebe595ff64e5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21ff6-cdbc-7101-8db9-b4665541d990",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 10536,
+      "total_deletions": 1,
+      "accepted_lines": 10905,
+      "overriden_lines": 2
+    },
+    "7df010962126142e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17b69-4452-7f12-937f-68d20744fc67",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 1201,
+      "overriden_lines": 23,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/fa5fc70d2600f6ffc2999723288076185ce59e4e9e8461b17026d1482b78997e"
+    },
+    "8f87260e535a91c0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bbc2-0b22-7d92-831b-ac8c1492efc3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 1,
+      "total_deletions": 0,
+      "accepted_lines": 1,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/fa62bc21ff7bf38a5e637c82d6ab7be997521b24cdacd2949da59f603e622322"
+    },
+    "9d250d718cdf1f58": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26a94-2356-77a0-b54c-d58dbd54c9bf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 2161,
+      "total_deletions": 80,
+      "accepted_lines": 1879,
+      "overriden_lines": 79
+    },
+    "a39571aebe24991b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a195cd-a4b9-7d30-99c6-3b2a721ebda1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 42569,
+      "overriden_lines": 16
+    },
+    "a3ec4bdc2b442836": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a277a8-84e3-7370-9296-2e90ff5af919",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 1132,
+      "total_deletions": 0,
+      "accepted_lines": 0,
+      "overriden_lines": 0
+    },
+    "ae020be75dbd3bb8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bbf2-ed9b-7a31-88e7-d138ec5842a3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 3,
+      "total_deletions": 3,
+      "accepted_lines": 2,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/adc9086f98b55a3d9d07ae18f252446d1d385f85d0b02bf13d2c4e4507f28ae2"
+    },
+    "b5f23dfb675582b7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c06d-3c6a-7c41-9e2c-e77afcbc80da",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 20273,
+      "total_deletions": 9247,
+      "accepted_lines": 20270,
+      "overriden_lines": 0,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/84247768a64d05a61f8d860d008a0f71fa55fc5d30f3173380076931425d93ae"
+    },
+    "c1efbd2a82f7e79f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a11a5a-e8f6-7ad0-ab4c-dfd5e0d9f055",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 179149,
+      "overriden_lines": 484,
+      "messages_url": "https://codeaiapi.xinfei-inc.cn/cas/6ea6071e77eb3d9b19b3c616fcc80c2f935feef70fcafb4719c36f55dcbddb2a"
+    },
+    "e78a0a0e5c8fcbe2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1f8db-6855-7641-864d-3c140bdaf717",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 0,
+      "overriden_lines": 0
+    },
+    "f87ea94e6c69485d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1aad0-1a29-7041-aa9b-86e5736f6777",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "黄颀洪",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 95,
+      "overriden_lines": 0
+    }
+  }
+}
